@@ -1,0 +1,512 @@
+"""剪辑快照的数据边界。只处理内存对象，不探测媒体、不读写文件。"""
+
+import json
+import re
+from html import unescape
+from sys import float_info
+from urllib.parse import unquote
+
+
+_VERSION = 1
+_MAX_SEQ = 999_999_999
+_MAX_CLIPS = 50_000
+_MAX_PINS = 4096
+_MAX_STACK = 100  # 工程每个栈的硬上限；浏览器的保留条数不入档。
+_MAX_SNAP = 8 * 1024 * 1024
+_MAX_HISTORY = 32 * 1024 * 1024
+_TASK_ID = re.compile(r"task([1-9][0-9]{0,8})")
+_TRACK_ID = re.compile(r"t([1-9][0-9]{0,8})")
+# 描述和理由可来自多行文本框。其余字段连换行也不接受。
+_UNSAFE = re.compile(
+    r"[\x00-\x09\x0b-\x1f\x7f-\x9f\ud800-\udfff\u2028-\u202e\u2066-\u2069]"
+    r"|<[/!?a-z]|(?:javascript|vbscript)\s*:|\bon[a-z]+\s*="
+    r"|\\|[a-z]:/|(?:^|[\s=:：'\"(（])(?:\.{0,2}|~)/[^\s]|//|(?:^|/)\.\./"
+    r"|/(?:mnt|tmp|home|var|etc|root|Users)/|\b(?:runs|gradio|thumb_cache)/",
+    re.IGNORECASE,
+)
+# 先排除带用户信息的地址，再按中文标点划分主机边界。只识别紧随主机的 /home/。
+_WEB_PREFIX = re.compile(
+    r"(?ai:(?<![\w+.-])(?P<scheme>https?:))//(?![^\s/?#]*@)"
+    r"(?P<authority>[^\s/?#，。！？；、（）“”‘’\"']+)(?P<home>(?ai:/home)(?=/))?"
+)
+_HOST_LABEL = re.compile(r"[^\W_](?:[^\W_]|-){0,62}(?<!-)")
+_WEB_CREDENTIAL = re.compile(
+    r"(?<![a-z0-9])(?:api[_-]?key|(?:access|refresh)?token|(?:client)?secret|password|"
+    r"passwd|pwd|auth(?:orization)?|cookie|credentials?)\s*[:=]", re.IGNORECASE,
+)
+_FIELD = re.compile(r"[\w][\w.-]{0,63}")
+_RESERVED = re.compile(
+    r"^__|^(?:prototype|constructor)$|(?:^|[_.-])(?:api_?key|token|secret|password|"
+    r"authorization|cookie|credential[s]?|settings?|logs?|path|dir|video|thumbs|"
+    r"compilation|task_id|track_id)(?:$|[_.-])", re.IGNORECASE,
+)
+_CLIP = ('start', 'end', 'title', 'score', 'description', 'source', 'reason', 'scores', 'tags',
+         'seg_ids', 'physical', 'grades', 'views', 'auto_lines')
+_TRACK = {'id', 'kind', 'name', 'clips'}
+_TASK = {'id', 'name', 'duration', 'fps', 'tracks', 'active_track'}
+_VIEW = {'task_id', 'track_id', 't', 'zoom', 'scroll', 'rate', 'loop', 'sel', 'selSet', 'kfSel', 'mem'}
+SCENE_GRADES = ('综合', '完整性', '主体可辨度', '信息价值', '画面表现')
+STORED_SCENE_GRADES = frozenset((*SCENE_GRADES, '动作张力', '笑点', '特写表现'))
+SCENE_LEVELS = ('差', '比较差', '中等', '良好', '非常好')
+
+
+def _require(ok, message="项目快照结构无效"):
+    if not ok:
+        raise ValueError(message)
+
+
+def _fields(obj, required, optional=(), *, server=False):
+    # 只有 tl_state 可含未列出的运行时字段；构造输出时绝不整包复制它。
+    _require(type(obj) is dict and required <= obj.keys())
+    if not server:
+        _require(obj.keys() <= required.union(optional), "项目快照含未知字段")
+
+
+def _list(value, limit):
+    _require(type(value) is list and len(value) <= limit, "项目列表类型或长度无效")
+    return value
+
+
+def _number(value, low, high, *, integer=False):
+    # 同时拒绝 bool、NaN、Infinity 及超大整数；不把字符串转为数字。
+    _require((type(value) is int or (not integer and type(value) is float))
+             and low <= value <= high, "项目数值无效或越界")
+    return value
+
+
+def _checked_web_prefix(match):
+    raw = match['authority']
+    authority = raw.rstrip(',;!)')
+    host, sep, port = authority.removesuffix('.').partition(':')
+    # 限定为域名形式，不接受 user:password@host、空主机或非法端口。
+    _require('.' in host and len(host) <= 253 and all(_HOST_LABEL.fullmatch(s) for s in host.split('.'))
+             and (not sep or (re.fullmatch(r'[0-9]{1,5}', port) and 0 < int(port) <= 65535)),
+             "项目含不安全文本")
+    # 仅在检查副本去掉协议的 //，遮蔽合法首段 home。保留两侧斜杠，
+    # 不吞掉紧接的 /../、//、/mnt/ 等，也不豁免标点后的本地路径。
+    home = match['home'] or ''
+    return match['scheme'] + raw + ('/web' if home and raw == authority else home)
+
+
+def _text(value, limit, *, multiline=False):
+    _require(type(value) is str and len(value) <= limit, "项目文本类型或长度无效")
+    clean = value
+    if multiline and '://' in value:
+        clean = _WEB_PREFIX.sub(_checked_web_prefix, value)
+        # 额外检查编码后的内容和紧跟标点的路径，不替换原文或跳过网址后面的文字。
+        decoded = re.sub(r'[，。！？；、,;]', ' ', unescape(unquote(clean)))
+        _require('../' not in decoded and not _WEB_CREDENTIAL.search(decoded)
+                 and not _UNSAFE.search(decoded), "项目含不安全文本")
+    if '&' in clean:
+        clean = unescape(clean)
+    _require(not _UNSAFE.search(clean) and (multiline or '\n' not in clean), "项目含不安全文本")
+    return value
+
+
+def _name(value):
+    _require(_text(value, 128).strip(), "项目或轨道名称为空")
+    return value
+
+
+def _index(value, pattern):
+    match = type(value) is str and pattern.fullmatch(value)
+    _require(match, "项目或轨道标识无效")
+    return int(match[1])
+
+
+def _track_number(value):
+    return 0 if value == 'source' else _index(value, _TRACK_ID)
+
+
+def _points(values, duration):
+    pts = [_number(p, 0, duration + .001) for p in _list(values, 500_000)]
+    _require(all(a < b for a, b in zip(pts, pts[1:])), "关键帧未按时间递增")
+    return pts
+
+
+def _selection(data, count):
+    sel = _number(data.get('sel', -1), -1, count - 1, integer=True)
+    indices = [_number(i, 0, count - 1, integer=True)
+               for i in _list(data.get('selSet', []), count)]
+    _require(len(indices) == len(set(indices)), "选区含重复切片")
+    # 框选单片也可能是 sel=-1；旧的服务端快照则可能只有 sel。
+    _require(sel == -1 or not indices or sel in indices, "选区与当前切片不符")
+    return {'sel': sel, 'selSet': indices}
+
+
+def _annotations(values, *, scores):
+    # 保留自定义标签及旧评分键，但不接受嵌套对象、任意属性名或运行时字段。
+    _require(type(values) is dict and len(values) <= 128, "切片标注无效")
+    for key, value in values.items():
+        _require(type(key) is str and _FIELD.fullmatch(key) and not _RESERVED.search(key),
+                 "切片标注键无效")
+        if scores:
+            _number(value, 0, 10)
+        else:
+            _text(value, 1024)
+    return {key: values[key] for key in sorted(values)}
+
+
+def _scene_labels(values, *, physical):
+    if physical:
+        _fields(values, {'blur', 'motion', 'shake'})
+        levels = ('低', '中', '高', '未知')
+    else:
+        # 快照也包含未评完的状态。保留缺项和显式空档，不补分、不转为旧四维分。
+        _fields(values, set(), STORED_SCENE_GRADES)
+        levels = ('', *SCENE_LEVELS)
+    _require(all(type(k) is str and type(v) is str and v in levels for k, v in values.items()),
+             "切片物理标签或场景等级无效")
+    return values.copy()
+
+
+def _segment(value, *, scene):
+    # 场景切片使用从 1 开始的原始 idx；旧轨仍可含字符串或零起始编号。
+    if not scene and type(value) is str:
+        _require(_FIELD.fullmatch(value) and not _RESERVED.search(value), "来源分段编号无效")
+        return value
+    return _number(value, 1 if scene else 0, 2**53 - 1, integer=True)
+
+
+def checked_line_ids(values):
+    items = _list(values, 128)
+    _require(all(type(v) is str and re.fullmatch(r'[0-9a-f]{64}', v) for v in items), '描述记录无效')
+    return list(items)
+
+
+def _clips(values, duration, *, server=False):
+    result = []
+    last = 0
+    for raw in _list(values, _MAX_CLIPS):
+        _fields(raw, {'start', 'end'}, _CLIP, server=server)
+        c = {key: raw[key] for key in _CLIP if key in raw}
+        start = _number(c['start'], last, duration)
+        last = _number(c['end'], start, duration + .001)
+        _require(start < last, "切片起止时间无效")
+        for key in ('title', 'description', 'reason', 'source'):
+            if c.get(key) is not None:
+                multiline = key in ('description', 'reason')
+                _text(c[key], 65536 if multiline else 1024, multiline=multiline)
+        if c.get('score') is not None:
+            _number(c['score'], 0, 10)
+        if c.get('scores') is not None:
+            c['scores'] = _annotations(c['scores'], scores=True)
+        if 'tags' in c:
+            c['tags'] = _annotations(c['tags'], scores=False)
+        if 'physical' in c:
+            c['physical'] = _scene_labels(c['physical'], physical=True)
+        if 'grades' in c:
+            c['grades'] = _scene_labels(c['grades'], physical=False)
+        if 'auto_lines' in c:
+            c['auto_lines'] = checked_line_ids(c['auto_lines'])
+        if 'views' in c:
+            _number(c['views'], 1, 2**53 - 1, integer=True)
+        if 'seg_ids' in c:
+            scene = bool(c.get('physical') or c.get('grades') or c.get('source') == 'scene')
+            c['seg_ids'] = [_segment(i, scene=scene) for i in _list(c['seg_ids'], _MAX_CLIPS)]
+        result.append(c)
+    return result
+
+
+def _tracks(rows, active, duration, *, server=False, bridge=False):
+    tracks = []
+    ids, names = set(), set()
+    optional = {'sel', 'selSet', 'history_limit'}
+    if bridge:
+        # _tracks_undo_msg 携带只写不读的旧 Python undo_stack。真正的双栈在 mem，
+        # 不转存这个冗余、未经验证的 JSON 字符串列表。
+        optional.add('undo_stack')
+    for row in _list(rows, 256):
+        _fields(row, _TRACK, optional, server=server)
+        tid, name = row['id'], _name(row['name'])
+        number = _track_number(tid)
+        _require((number == 0) == (not tracks) and row['kind'] == ('edit' if number else 'source'),
+                 "首轨必须是唯一的源轨")
+        _require(tid not in ids and name not in names and '|' not in name, "轨道名或标识无效")
+        ids.add(tid)
+        names.add(name)
+        clips = _clips(row['clips'], duration, server=server)
+        _require(number or not clips, "源轨不能有切片")
+        track = {'id': tid, 'name': name, 'kind': row['kind'], 'clips': clips,
+                 **_selection(row, len(clips))}
+        limit = _number(row.get('history_limit', 0), 0, _MAX_CLIPS, integer=True)
+        if limit or len(clips) > 500:
+            track['history_limit'] = max(limit, len(clips))
+        tracks.append(track)
+    _require(type(active) is str and active in ids, "激活轨道不存在")
+    return tracks
+
+
+def scene_timing(raw, duration):
+    """仅保留净片与原片的时间关系，不含路径、任务引用、测量结果或分析凭据。"""
+    _fields(raw, {'orig_duration', 'clean_duration', 'good_intervals', 'seams', 'end'})
+    orig = _number(raw['orig_duration'], .000001, 10_000_000)
+    clean = _number(raw['clean_duration'], .000001, orig)
+    end = _number(raw['end'], .000001, duration + .001)
+    seams = _points(raw['seams'], end)
+    _require(not seams or (0 < seams[0] and seams[-1] < end))
+    good, total = [], 0.
+    for pair in _list(raw['good_intervals'], _MAX_CLIPS):
+        _require(len(_list(pair, 2)) == 2)
+        start = _number(pair[0], 0, orig)
+        stop = _number(pair[1], start, orig)
+        _require(start < stop and (not good or good[-1][1] < start))
+        if count := len(good):
+            # 原片端点和接缝各自舍入到毫秒；只给内部一致性检查留舍入量。
+            _require(len(seams) >= count and abs(seams[count - 1] - total) <= .001 * count + .000501)
+        good.append([start, stop])
+        total += stop - start
+    _require(good and (len(seams) == len(good) - 1 or good == [[0, orig]]))
+    _require(abs(total - end) <= .001 * len(good) + .000501 and abs(clean - end) <= .005001)
+    return dict(orig_duration=orig, clean_duration=clean, good_intervals=good, seams=seams, end=end)
+
+
+def _tasks(data, saving):
+    tasks = {}
+    for row in _list(data['tasks'], 128):
+        _fields(row, _TASK, {'track_seq', 'kept_pts', 'scene_timing', 'frame_pins'}, server=saving)
+        tid = row['id']
+        _index(tid, _TASK_ID)
+        _require(tid not in tasks, "项目标识重复")
+        duration = _number(row['duration'], .000001, 10_000_000)
+        fps = _number(row['fps'], .000001, 100_000)
+        active = row['active_track']
+        tracks = _tracks(row['tracks'], active, duration, server=saving)
+        high = max(_track_number(t['id']) for t in tracks)
+        seq = _number(row.get('track_seq', 0), 0, _MAX_SEQ, integer=True)
+        _require(saving or (seq >= high and 'track_seq' in row and 'kept_pts' in row),
+                 "项目轨道序号或关键帧缺失")
+        tasks[tid] = {'id': tid, 'name': _name(row['name']), 'duration': duration, 'fps': fps,
+                      'kept_pts': _points(row.get('kept_pts', []), duration), 'tracks': tracks,
+                      'active_track': active, 'track_seq': max(seq, high)}
+        if 'frame_pins' in row:
+            pins = [_number(t, 0, duration) for t in _list(row['frame_pins'], _MAX_PINS)]
+            _require(len(pins) == len(set(pins)), '图钉位置重复')
+            tasks[tid]['frame_pins'] = pins
+        key = '_scene_timing' if saving else 'scene_timing'
+        if key in row:
+            tasks[tid]['scene_timing'] = scene_timing(row[key], duration)
+    _require(type(data['active_task']) is str and data['active_task'] in tasks, "当前项目不存在")
+    high = max(_index(tid, _TASK_ID) for tid in tasks)
+    seq = _number(data.get('task_seq', 0), 0, _MAX_SEQ, integer=True)
+    _require(saving or seq >= high, "项目序号无效")
+    _require(max(seq, high) + len(tasks) <= _MAX_SEQ, "项目序号已超出分配范围")
+    return tasks, max(seq, high)
+
+
+def _unique_object(pairs):
+    obj = dict(pairs)
+    _require(len(obj) == len(pairs), "操作历史含重复字段")
+    return obj
+
+
+def _track_action(snap, task, owner, stack, saving):
+    _fields(snap, {'kind', 'task_id', 'track_id', 'before', 'after'})
+    for side in ('before', 'after'):
+        target = snap[side]
+        _fields(target, {'task_id', 'track_id', 'changed_id', 'active_track', 'tracks'})
+        _require(target['task_id'] == task['id'], "轨道历史跨项目")
+        target['tracks'] = _tracks(target['tracks'], target['active_track'], task['duration'],
+                                   bridge=saving)
+        _require(all(_track_number(t['id']) <= task['track_seq'] for t in target['tracks']),
+                 "轨道历史编号越界")
+    before, after = snap['before'], snap['after']
+    changed = before['changed_id']
+    _index(changed, _TRACK_ID)
+    _require(changed == after['changed_id'], "轨道历史变更标识不一致")
+    old, new = before['tracks'], after['tracks']
+    if len(new) > len(old):
+        _require(new[-1]['id'] == changed == after['active_track'] and new[:-1] == old,
+                 "新增轨道历史无效")
+    else:
+        destination = 'source' if before['active_track'] == changed else before['active_track']
+        _require(len(old) == len(new) + 1 and after['active_track'] == destination
+                 and new == [t for t in old if t['id'] != changed], "删除轨道历史无效")
+    # 顶层 track_id 永远是 after 的激活轨。撤销后同一条记录会移到
+    # before 激活轨的 redo 栈，不能简单按顶层 track_id 过滤。
+    _require(snap['track_id'] == before['track_id'] == after['active_track']
+             and after['track_id'] == before['active_track']
+             and owner == (before if stack == 'undo' else after)['track_id'], "轨道历史归属无效")
+
+
+def _snapshot(text, task, owner, stack, saving):
+    try:
+        snap = json.loads(text, object_pairs_hook=_unique_object)
+    except (ValueError, RecursionError, OverflowError):
+        raise ValueError("操作历史不是有效 JSON") from None
+    _require(type(snap) is dict and snap.get('task_id') == task['id'], "操作历史跨项目")
+    if snap.get('kind') == 'tracks':
+        _track_action(snap, task, owner, stack, saving)
+    elif snap.get('kind') == 'pin':
+        _fields(snap, {'kind', 'task_id', 'track_id', 'at', 'index', 'added'})
+        _require(snap['track_id'] == owner, "图钉历史跨轨道")
+        _require(_number(snap['at'], 0, task['duration']) < task['duration'], "图钉时间越界")
+        _number(snap['index'], 0, _MAX_PINS - 1, integer=True)
+        _require(type(snap['added']) is bool, "图钉操作无效")
+    elif snap.get('kind') == 'pin_move':
+        _fields(snap, {'kind', 'task_id', 'track_id', 'from_at', 'to_at'})
+        _require(snap['track_id'] == owner, "图钉历史跨轨道")
+        for key in ('from_at', 'to_at'):
+            _require(_number(snap[key], 0, task['duration']) < task['duration'], "图钉时间越界")
+        _require(snap['from_at'] != snap['to_at'], "图钉未移动")
+    else:
+        _fields(snap, {'task_id', 'track_id', 'edl', 'kf'}, {'sel', 'selSet', 'n'})
+        _require(snap['track_id'] == owner, "切片历史跨轨道")
+        if 'n' in snap:
+            _number(snap['n'], 1, 2**53 - 1, integer=True)
+        snap['edl'] = _clips(snap['edl'], task['duration'])
+        _require(owner != 'source' or not snap['edl'], "源轨历史不能有切片")
+        snap['kf'] = _points(snap['kf'], task['duration'])
+        snap.update(_selection(snap, len(snap['edl'])))
+    return snap
+
+
+def _history_size(text):
+    _require(type(text) is str and len(text) <= _MAX_SNAP, "操作历史类型或长度无效")
+    size = len(text.encode('utf-8'))
+    _require(size <= _MAX_SNAP, "单次操作历史过大")
+    return size
+
+
+def _memory(raw, tasks, saving):
+    _require(type(raw) is dict, "操作历史无效")
+    mem = {}
+    remaining = _MAX_HISTORY
+    for key, item in raw.items():
+        _require(type(key) is str, "操作历史标识无效")
+        tid, sep, owner = key.partition('|')
+        if saving and (not tid or not owner or tid not in tasks):
+            continue  # window.NLE.mem 也包含空时间轴和已关闭项目，不解析其数据。
+        _require(sep and tid in tasks and len(mem) < 4096, "操作历史项目无效")
+        task = tasks[tid]
+        # 已删除的轨道仍可能通过 before/after 恢复，按历史高水位而非当前轨道过滤。
+        _require(_track_number(owner) <= task['track_seq'], "操作历史轨道越界")
+        _fields(item, {'undo', 'redo'}, {'t'})
+        history = {}
+        if 't' in item:
+            history['t'] = _number(item['t'], 0, task['duration'] + .001)
+        for stack in ('undo', 'redo'):
+            history[stack] = []
+            for text in _list(item[stack], _MAX_STACK):
+                remaining -= _history_size(text)
+                _require(remaining >= 0, "项目操作历史过大")
+                history[stack].append(_snapshot(text, task, owner, stack, saving))
+        mem[key] = history
+    # tl_sync 以 max(500, history_limit) 校验 EDL。手动删片后当前片数可能
+    # 已低于原始片数；恢复已删除轨时也要能撤销它原来那份长 EDL。
+    def restore_limits(tid, tracks):
+        for track in tracks:
+            limit = limits.get(f"{tid}|{track['id']}", 0)
+            if limit > max(500, track.get('history_limit', 0)):
+                track['history_limit'] = limit
+
+    limits = {key: max((len(s.get('edl', [])) for s in h['undo'] + h['redo']), default=0)
+              for key, h in mem.items()}
+    for tid, task in tasks.items():
+        restore_limits(tid, task['tracks'])
+    for history in mem.values():
+        for snap in history['undo'] + history['redo']:
+            if snap.get('kind') == 'tracks':
+                for side in ('before', 'after'):
+                    restore_limits(snap['task_id'], snap[side]['tracks'])
+    return mem
+
+
+def _view(raw, active, tasks, saving):
+    _fields(raw, _VIEW)
+    _require(raw['task_id'] == active['id'] and raw['track_id'] == active['active_track'],
+             "当前项目或轨道已切换")
+    track = next(t for t in active['tracks'] if t['id'] == active['active_track'])
+    _require(type(raw['loop']) is bool, "循环播放状态无效")
+    rate = _number(raw['rate'], 0, float_info.max)
+    _require(rate > 0, "播放速度必须为正数")
+    selected = _selection(raw, len(track['clips']))
+    _require(saving or all(track[k] == v for k, v in selected.items()), "当前轨道选区不一致")
+    # 当前轨以保存瞬间的浏览器选区为准，首次服务端渲染也应展示同一张信息卡。
+    track.update(sel=selected['sel'], selSet=selected['selSet'].copy())
+    return {'task_id': active['id'], 'track_id': track['id'], **selected,
+            'kfSel': _number(raw['kfSel'], -1, len(active['kept_pts']) - 1, integer=True),
+            't': _number(raw['t'], 0, active['duration'] + .001),
+            'zoom': _number(raw['zoom'], 1, 8), 'scroll': _number(raw['scroll'], 0, float_info.max),
+            'rate': rate, 'loop': raw['loop'],
+            'mem': _memory(raw['mem'], tasks, saving)}
+
+
+def _encode_view(view, ids):
+    """仅改写已验证的引用，不对描述、名称等用户文本执行字符串替换。"""
+    mem = {}
+    remaining = _MAX_HISTORY
+    for key, item in view['mem'].items():
+        old, track = key.split('|')
+        new = ids[old]
+        for stack in ('undo', 'redo'):
+            for i, snap in enumerate(item[stack]):
+                snap['task_id'] = new
+                if snap.get('kind') == 'tracks':
+                    snap['before']['task_id'] = snap['after']['task_id'] = new
+                text = json.dumps(snap, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+                remaining -= _history_size(text)
+                _require(remaining >= 0, "项目操作历史过大")
+                item[stack][i] = text
+        mem[f'{new}|{track}'] = item
+    return {**view, 'task_id': ids[view['task_id']], 'mem': mem}
+
+
+def _path(value):
+    # Gradio 的 NamedString 仅允许出现在服务端媒体边界。
+    _require(isinstance(value, str) and value.strip() and '\x00' not in value, "项目缺少媒体")
+    return str(value)
+
+
+def pack(state, view) -> tuple[dict, dict]:
+    """从服务端 tl_state 分离媒体路径；浏览器只提供视图和操作历史。"""
+    _fields(state, {'tasks', 'active_task'}, server=True)
+    tasks, seq = _tasks(state, saving=True)
+    active = state['active_task']
+    validated = _view(view, tasks[active], tasks, saving=True)
+    media = {t['id']: _path(t.get('video_path')) for t in state['tasks']}
+    for t in state['tasks']:
+        if 'scene_timing' in tasks[t['id']]:
+            media['original_' + t['id']] = _path(t.get('_scene_input'))
+    source = state.get('_source') or {}
+    _require(type(source) is dict, "项目源无效")
+    media['source'] = _path(source.get('video') or media[active])
+    return {'version': _VERSION, 'tasks': list(tasks.values()), 'task_seq': seq,
+            'active_task': active, 'view': _encode_view(validated, {k: k for k in tasks})}, media
+
+
+def unpack(document, media, new_task_id) -> tuple[dict, dict]:
+    """先验证完整文档，再由 app._new_task_id 在新状态上分配项目 ID。"""
+    _fields(document, {'version', 'tasks', 'task_seq', 'active_task', 'view'})
+    _require(type(document['version']) is int and document['version'] == _VERSION, "项目版本不支持")
+    tasks, seq = _tasks(document, saving=False)
+    active = document['active_task']
+    view = _view(document['view'], tasks[active], tasks, saving=False)
+    # 额外媒体键只能由已验证的旧任务号派生，文档不能自行指定媒体名或引用另一标签。
+    originals = {'original_' + tid for tid, t in tasks.items() if 'scene_timing' in t}
+    _fields(media, {'source', *tasks, *originals})
+    paths = {key: _path(value) for key, value in media.items()}
+    _require(callable(new_task_id), "项目编号分配器无效")
+    state = {'tasks': [], 'task_seq': seq, '_source': {'video': paths['source']}}
+    ids = {}
+    for old, task in tasks.items():
+        new = new_task_id(state)
+        number = _index(new, _TASK_ID)
+        _require(new not in tasks and new not in ids.values(), "新项目标识冲突")
+        state['task_seq'] = max(state['task_seq'], number)
+        ids[old] = new
+        for track in task['tracks']:
+            track['undo_stack'] = []
+        if 'scene_timing' in task:
+            task['_scene_timing'] = task.pop('scene_timing')
+            task['_scene_input'] = paths['original_' + old]
+        else:
+            history = view['mem'].get(old + '|source', {})
+            if (task['track_seq'] or task['kept_pts'] or history.get('undo') or history.get('redo')
+                    or paths[old] != paths['source']):
+                # 旧工程仍可编辑、撤销、保存，但不能把来源不明的净片当原片再次拼接。
+                task['_scene_input'] = None
+        task.update(id=new, video_path=paths[old], thumbs=[], run_dir=None, compilation=None, clips=[])
+        state['tasks'].append(task)
+    state['active_task'] = ids[active]
+    return state, _encode_view(view, ids)

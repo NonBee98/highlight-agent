@@ -1,0 +1,345 @@
+"""一次性命令行入口。无 GUI、无项目历史；仅发布用户明确指定的文件。"""
+from __future__ import annotations
+
+import argparse
+import copy
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from fractions import Fraction
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+
+
+class CLIError(Exception):
+    """只放可直接公开的固定消息，不转发文件路径或上游异常。"""
+
+
+def _write(stream, text):
+    if hasattr(stream, 'buffer'):
+        stream.buffer.write(text.encode('utf-8'))
+        stream.buffer.flush()
+    else:
+        stream.write(text)
+
+
+class Parser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, add_help=False, allow_abbrev=False, **kwargs)
+        self._positionals.title = '位置参数'
+        self._optionals.title = '选项'
+        self.add_argument('-h', '--help', action='help', help='显示帮助并退出')
+
+    def print_help(self, file=None):
+        _write(file or sys.stdout, self.format_help().replace('usage:', '用法:', 1))
+
+    def error(self, message):
+        # argparse 的默认错误会原样回显参数，包括意外传入的密钥。
+        raise CLIError(f'参数缺失或冲突，请查看 {self.prog} --help。')
+
+
+def _parser():
+    p = Parser(prog='highlight', description='本地视频剪辑。时间单位为秒，输出文件必须不存在。')
+    commands = p.add_subparsers(dest='command', required=True, title='命令', metavar='命令')
+    for name, description in (
+        ('probe', '读取本地视频时长、分辨率、帧率和音轨信息'),
+        ('preprocess', '按场景变换切片，过滤黑屏、静止和模糊，导出净片'),
+        ('render', '按有序、无重叠的时间区间渲染；含起点，不含终点'),
+        ('auto', '预处理后按四维场景高光选片并渲染；无入选片段不生成视频'),
+    ):
+        cmd = commands.add_parser(name, description=description, help=description)
+        cmd.add_argument('video', metavar='VIDEO', help='本地视频文件')
+        if name != 'probe':
+            cmd.add_argument('-o', '--output', metavar='OUT.mp4', required=True,
+                             help='输出到已有目录，相对路径以当前工作目录为准')
+        if name == 'preprocess':
+            cmd.add_argument('--edl', metavar='CUTS.json', help='另存净片时间轴；请配合净片渲染，不要套用到原片')
+        if name == 'render':
+            source = cmd.add_mutually_exclusive_group(required=True)
+            source.add_argument('--range', action='append', metavar='START:END', help='可重复，如 --range 0:1.5 --range 3:4')
+            source.add_argument('--edl', metavar='CUTS.json', help='读取含 start、end 的数组或含 clips 数组的对象')
+        if name == 'auto':
+            mode = cmd.add_mutually_exclusive_group()
+            mode.add_argument('--allow-cloud', action='store_true', help='明确同意把采样画面和文本发送给所选云服务商，可能产生费用')
+            mode.add_argument('--wemm', action='store_true', help='仅使用已安装的非便携版 WSL 本地 WeMM，不回退云端')
+            cmd.add_argument('--provider', metavar='NAME', help='volcengine（默认）、kimi、dashscope、zhipu、openrouter，使用对应的服务商大写名_API_KEY 环境变量')
+            cmd.add_argument('--key-stdin', action='store_true', help='改从标准输入管道读取一行密钥，不接受命令行明文')
+    return p
+
+
+@contextmanager
+def _quiet():
+    # 旧预处理会 print，客户端调试日志可能包含请求正文。只让本入口写标准流。
+    previous = logging.root.manager.disable
+    report = os.environ.pop('FFREPORT', None)  # 禁止 FFmpeg 在调用目录额外写日志
+    try:
+        logging.disable(logging.CRITICAL)
+        with open(os.devnull, 'w', encoding='utf-8') as sink, redirect_stdout(sink), redirect_stderr(sink):
+            yield
+    finally:
+        logging.disable(previous)
+        if report is not None:
+            os.environ['FFREPORT'] = report
+
+
+@contextmanager
+def _route(args):
+    if args.command != 'auto':
+        yield None, None
+        return
+    if args.wemm:
+        if args.provider is not None or args.key_stdin:
+            raise CLIError('--wemm 不能与 --provider 或 --key-stdin 一起使用。')
+        if (os.environ.get('HIGHLIGHT_PORTABLE') == '1' or sys.platform != 'linux'
+                or 'microsoft' not in os.uname().release.lower()):
+            raise CLIError('--wemm 仅适用于已安装 WeMM 的非便携版 WSL。')
+        from agent.wemm_runtime import _PYTHON, _WORKER
+        if not _PYTHON.is_file() or not _WORKER.is_file():
+            raise CLIError('未安装 WeMM 独立运行环境。')
+        yield 'wemm', None
+        return
+    if not args.allow_cloud:
+        raise CLIError('云端分析会发送采样画面和文本；请显式指定 --allow-cloud。')
+    from agent import config
+    provider = args.provider if args.provider is not None else config.DEFAULT_PROVIDER
+    if provider not in config.PROVIDERS:
+        raise CLIError('未知云服务商，请查看 highlight auto --help。')
+    spec = config.PROVIDERS[provider]
+    key_name = spec['key_env']
+    if args.key_stdin:
+        if sys.stdin is None or sys.stdin.isatty():
+            raise CLIError('--key-stdin 仅接受管道输入，不能在终端明文输入密钥。')
+        key = sys.stdin.readline(8193).strip()
+    else:
+        key = os.environ.get(key_name, '').strip()
+    if not key or key.upper() == 'EMPTY' or len(key) > 8192:
+        raise CLIError(f'缺少有效云端密钥，请设置 {key_name} 或使用 --key-stdin。')
+    # 便携配置不继承 .env。只把显式选择的密钥放入本进程配置，不使用通用密钥、
+    # 跨服务商兜底或独立文本服务。执行外部媒体工具前移除该环境变量。
+    previous = config.current_provider()
+    keys = (key_name,) if config.PORTABLE else ('VLM_PROVIDER', 'VLM_API_KEY', 'DEEPSEEK_API_KEY')
+    old = {k: os.environ.get(k) for k in keys}
+    try:
+        config.set_provider(provider)
+        if config.PORTABLE:
+            os.environ.pop(key_name, None)
+            config.set_api_key(provider, key)
+        else:
+            os.environ['VLM_API_KEY'] = key
+            os.environ.pop('DEEPSEEK_API_KEY', None)
+        if (config.get_base_url().rstrip('/') != spec['base_url'].rstrip('/')
+                or config.current_provider() != provider or config.get_api_key() != key):
+            raise CLIError('云服务商或端点配置不一致，未发送请求。')
+        snapshot = config.portable_cloud(provider, config.get_model()) if config.PORTABLE else None
+        yield 'cloud', snapshot
+    finally:
+        if config.PORTABLE:
+            config.set_api_key(provider, '')
+            config.set_provider(previous)
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def _probe(video):
+    # 和轨道渲染器共用本地协议、封装白名单；先拒绝播放清单，后续才可做预处理。
+    from agent.track_video import _INPUT
+    try:
+        raw = subprocess.run([
+            'ffprobe', '-v', 'error', *_INPUT, '-of', 'json', '-show_entries',
+            'format=duration:stream=codec_type,width,height,r_frame_rate', str(video)],
+            check=True, stdin=subprocess.DEVNULL, capture_output=True, timeout=90)
+        info = json.loads(raw.stdout)
+        v = next(s for s in info['streams'] if s['codec_type'] == 'video')
+        duration = float(info['format']['duration'])
+        if not math.isfinite(duration) or duration <= 0 or min(v['width'], v['height']) <= 0:
+            raise ValueError
+        rate = v.get('r_frame_rate', '0/1')
+        return dict(duration=duration, width=v['width'], height=v['height'],
+                    fps=round(float(Fraction(rate)), 6) if rate != '0/0' else 0,
+                    has_audio=any(s['codec_type'] == 'audio' for s in info['streams']))
+    except FileNotFoundError:
+        raise CLIError('找不到 ffprobe，请检查安装。') from None
+    except Exception:
+        raise CLIError('无法读取本地视频，请检查格式、时长和视频流。') from None
+
+
+def _cuts(args, duration):
+    try:
+        if args.range:
+            rows = []
+            for spec in args.range:
+                a, b = spec.split(':')
+                if not all(re.fullmatch(r'(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)', x) for x in (a, b)):
+                    raise ValueError
+                rows.append(dict(start=float(a), end=float(b)))
+        else:
+            data = json.loads(Path(args.edl).read_text(encoding='utf-8-sig'))
+            rows = data['clips'] if isinstance(data, dict) else data
+        if not isinstance(rows, list) or not rows:
+            raise ValueError
+        result = []
+        last = 0
+        for row in rows:
+            a, b = row['start'], row['end']
+            if (any(type(x) not in (int, float) or not math.isfinite(x) for x in (a, b))
+                    or not last <= a < b <= duration):
+                raise ValueError
+            # EDL 只授权时间区间，不能指定媒体、文件路径或内部尾点豁免。
+            result.append(dict(start=a, end=b))
+            last = b
+        return result
+    except (ValueError, OSError, TypeError, KeyError, OverflowError):
+        raise CLIError('剪点或 EDL 无效：请用秒，按时间顺序给出片内非空、不重叠的区间。') from None
+
+
+def _destination(name, suffix):
+    path = Path(name).absolute()
+    if path.suffix.lower() != suffix or not path.parent.is_dir():
+        raise CLIError(f'输出须为 {suffix} 文件，且上级目录必须存在。')
+    if os.path.lexists(path):
+        raise CLIError('输出已存在，请另选文件名。')
+    return path
+
+
+def _publish(files):
+    # 工作区和用户目录可能跨磁盘。独占创建，不以 rename/replace 覆盖；失败撤回本次新建文件。
+    created = []
+    try:
+        for source, target in files:
+            with source.open('rb') as src, target.open('xb') as dst:
+                created.append((target, os.fstat(dst.fileno())))
+                shutil.copyfileobj(src, dst, 1024 * 1024)
+    except BaseException:
+        for target, original in reversed(created):
+            if os.path.lexists(target) and os.path.samestat(target.lstat(), original):
+                target.unlink()
+        raise
+
+
+def _select(stats, mode, root, cancel, settings):
+    from agent.scene_backend import analyze
+    import scene_ui
+    prepared = scene_ui.measure_final(stats, cancel)
+    result = analyze(prepared['video'], copy.deepcopy(prepared['clips']), mode=mode,
+                     run_dir=root / 'scene', seams=prepared['seams'], cancel_event=cancel,
+                     **({'cloud_settings': settings} if settings is not None else {}))
+    edl = scene_ui.checked_edl(result, prepared)
+    if mode == 'wemm' and edl:
+        approved = {r['scene_id']: r['idx'] for r in result['reviews'] if r['decision'] == '保留'}
+        mains = {r['scene_id']: r['main'] for r in result['anchors']}
+        if len(approved) != len(edl) or any(
+                c['seg_ids'] != [approved.get(r['scene_id'])] or c['seg_ids'] != [mains.get(r['scene_id'])]
+                for c, r in zip(edl, result['edl'], strict=True)):
+            raise CLIError('WeMM 主片校验失败，未生成视频。')
+    return edl, len(result['scenes'])
+
+
+def _process(args, video, info, output, sidecar, mode, root, settings):
+    from agent.track_video import render_track
+    cancel = threading.Event()
+    result = dict(command=args.command)
+    exports = []
+    if args.command == 'render':
+        clips = _cuts(args, info['duration'])
+    else:
+        from agent.preprocess import preprocess_video
+        try:
+            stats = preprocess_video(str(video), run_dir=str(root), strategy='scene_cut', cancel_event=cancel)
+        except Exception:
+            raise CLIError('预处理失败，请检查视频、质量筛选后是否有可用画面以及 FFmpeg 安装。') from None
+        video = Path(stats['proxy'])
+        merge = stats['merge']
+        result.update(strategy=stats['strategy'], removed_seconds=stats['removed_total'],
+                      segments=stats['n_segments'], merge_encoder=merge['encoder'],
+                      merge_fallback=bool(merge.get('fallback')))
+        if args.command == 'preprocess':
+            info = _probe(video)
+            if sidecar is not None:
+                rows = json.loads(Path(stats['clips_path']).read_text(encoding='utf-8'))
+                cuts = [dict(start=c['start'], end=c['end']) for c in rows]
+                # 原片探测取百分秒；净片的实际容器时长可能略短。
+                cuts[-1]['end'] = min(cuts[-1]['end'], info['duration'])
+                if cuts[-1]['end'] <= cuts[-1]['start']:
+                    raise CLIError('净片尾段无效，未导出。')
+                path = root / 'cuts.json'
+                path.write_text(json.dumps(dict(timebase='cleaned', clips=cuts), allow_nan=False), encoding='utf-8')
+                exports.append((path, sidecar))
+            _publish([(video, output), *exports])
+            return dict(result, **info, edl=sidecar is not None)
+        try:
+            clips, scenes = _select(stats, mode, root, cancel, settings)
+        except CLIError:
+            raise
+        except Exception:
+            raise CLIError('场景分析或剪点校验失败，请检查模型配置和视频内容。') from None
+        if not clips:
+            raise CLIError('没有入选的高光片段，未生成视频。')
+        result.update(mode=mode, scenes=scenes)
+    rendered = root / 'out.mp4'
+    try:
+        render_track(str(video), clips, str(rendered), cancel)
+    except Exception:
+        raise CLIError('渲染失败，请检查区间内是否有可用画面和 FFmpeg 版本。') from None
+    result.update(_probe(rendered), clips=len(clips))
+    _publish([(rendered, output)])
+    return result
+
+
+def _run(args):
+    # Windows 的 UNC 路径仅做 stat 就可能触发网络登录，必须先于文件操作拒绝。
+    for name in (args.video, getattr(args, 'edl', None), getattr(args, 'output', None)):
+        if name and ('://' in name or name.replace('\\', '/').startswith('//')):
+            raise CLIError('仅接受本地文件路径。')
+    with _route(args) as (mode, settings):
+        video = Path(args.video).absolute()
+        if not video.is_file():
+            raise CLIError('输入视频不存在或不是本地文件。')
+        if args.command == 'probe':
+            return dict(command='probe', **_probe(video))
+        output = _destination(args.output, '.mp4')
+        sidecar = None
+        if args.command == 'preprocess' and args.edl is not None:
+            sidecar = _destination(args.edl, '.json')
+        info = _probe(video)
+        runs = os.environ.get('HIGHLIGHT_RUNS_DIR') or None
+        if runs:
+            Path(runs).mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='cli-', dir=runs) as tmp:
+            return _process(args, video, info, output, sidecar, mode, Path(tmp).absolute(), settings)
+
+
+def main(argv: list[str]) -> int:
+    try:
+        args = _parser().parse_args(argv)
+        with _quiet():
+            result = _run(args)
+        _write(sys.stdout, json.dumps(dict(ok=True, **result), ensure_ascii=False, allow_nan=False) + '\n')
+        return 0
+    except SystemExit as exc:
+        return int(exc.code or 0)
+    except CLIError as exc:
+        message = str(exc)
+    except KeyboardInterrupt:
+        message = '操作已取消。'
+    except FileExistsError:
+        message = '目标文件已存在，未覆盖。'
+    except ImportError:
+        message = '缺少运行依赖，请检查安装。'
+    except Exception:
+        message = '处理失败，请检查文件权限、磁盘空间和运行环境。'
+    _write(sys.stderr, json.dumps(dict(ok=False, error=message), ensure_ascii=False) + '\n')
+    return 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main(sys.argv[1:]))

@@ -1,0 +1,336 @@
+"""净片 → ViCLIP-B/16。应用只做 CPU 解码；匿名缓冲区一次传至多四个切片。"""
+from collections import deque
+from contextlib import contextmanager
+from contextvars import ContextVar
+from fractions import Fraction
+import math
+import os
+from pathlib import Path
+from queue import Empty, Full, Queue
+import select
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+
+import numpy as np
+
+
+_ROOT = Path(__file__).resolve().parents[1]
+_PYTHON = _ROOT / '.venv-wemm/bin/python'
+_WORKER = _ROOT / 'agent/viclip_worker.py'
+_LOCK = Path('/mnt/e/cache/highlight_wemm/runtime/gpu.lock')
+_TIMEOUT = 3600
+_STATS = ContextVar('viclip_stats', default=None)
+
+
+def last_stats():
+    """同一调用上下文最近一次成功推理的设备和分配器峰值，非整卡统计。"""
+    return dict(_STATS.get() or {})
+
+
+def _environment(home, gpu):
+    return {
+        'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'HOME': home, 'TMPDIR': home,
+        'LD_LIBRARY_PATH': '/usr/lib/wsl/lib', 'XDG_CACHE_HOME': home, 'TORCH_HOME': home,
+        'HF_HOME': home, 'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1',
+        'HF_HUB_DISABLE_TELEMETRY': '1', 'HF_HUB_DISABLE_IMPLICIT_TOKEN': '1',
+        'PYTORCH_JIT': '0', 'TORCHDYNAMO_DISABLE': '1', 'TORCH_COMPILE_DISABLE': '1',
+        'CUDA_DISABLE_PTX_JIT': '1', 'CUDA_CACHE_DISABLE': '1',
+        'CUDA_VISIBLE_DEVICES': '0' if gpu else '',
+        'OMP_NUM_THREADS': '4', 'MKL_NUM_THREADS': '4', 'OPENBLAS_NUM_THREADS': '1',
+    }
+
+
+def _ranges(clips):
+    try:
+        spans = []
+        for clip in clips:
+            lo, hi = float(clip['start']), float(clip['end'])
+            if not 0 <= lo < hi or not math.isfinite(hi):
+                raise ValueError
+            spans.append((lo, hi))
+        return spans
+    except (ValueError, TypeError, KeyError, OverflowError):
+        raise ValueError('ViCLIP 切片时间异常') from None
+
+
+class _Window:
+    """每个目标取首个不早于它的段内 PTS。尾部不足时只从本段最后八帧补齐。"""
+
+    def __init__(self, start, end):
+        self.end = end
+        self.targets = [start + (end - start) * (k + .5) / 8 for k in range(8)]
+        self.chosen = {}
+        self.tail = deque(maxlen=8)
+
+    @staticmethod
+    def _rgb(frame):
+        import cv2
+        return cv2.resize(frame.to_ndarray(format='rgb24'), (224, 224), interpolation=cv2.INTER_LINEAR)
+
+    def add(self, t, frame):
+        n = len(self.chosen)
+        if n == 8:
+            return
+        if t >= self.targets[n]:
+            # 已命中的位置立即缩小，只保留最近的候补帧引用，不积累整段原图。
+            self.chosen[t] = self._rgb(frame)
+            if n == 7:
+                self.tail.clear()
+        else:
+            self.tail.append((t, frame))
+
+    def pixels(self):
+        if not self.tail and not self.chosen:
+            raise ValueError('ViCLIP 切片内没有可用画面，不能借用相邻切片的帧')
+        for t, frame in reversed(self.tail):
+            if len(self.chosen) == 8:
+                break
+            self.chosen[t] = self._rgb(frame)
+        # 够八帧时不重复；不足八帧时按时间顺序均匀重复段内帧。
+        images = [self.chosen[t] for t in sorted(self.chosen)]
+        return np.stack([images[(2 * k + 1) * len(images) // 16] for k in range(8)])
+
+
+def _samples(path, spans, check):
+    import av
+    pending = sorted(range(len(spans)), key=spans.__getitem__, reverse=True)
+    active = {}
+    # 只交给 libav 已打开的文件；不解析 URL、播放列表或外部媒体引用。
+    with path.open('rb') as fp, av.open(fp, format='mp4', options={'protocol_whitelist': 'none'}) as src:
+        if not src.streams.video:
+            raise ValueError('ViCLIP 净片没有视频流')
+        stream = src.streams.video[0]
+        stream.codec_context.thread_count = 2
+        origin = Fraction(src.start_time or 0, av.time_base)
+        previous = -math.inf
+        for frame in src.decode(stream):
+            check()
+            if frame.pts is None or frame.time_base is None or frame.is_corrupt:
+                raise ValueError('ViCLIP 帧损坏或缺少显示时间')
+            # 先减容器起点再转浮点，避免非零起点相减时把右端帧误收进来。
+            t = float(frame.pts * frame.time_base - origin)
+            if t <= previous:
+                raise ValueError('ViCLIP 帧显示时间没有递增')
+            previous = t
+            while pending and spans[pending[-1]][0] <= t:
+                i = pending.pop()
+                active[i] = _Window(*spans[i])
+            for i in tuple(active):
+                if t >= active[i].end:
+                    yield i, active.pop(i).pixels()
+                else:
+                    active[i].add(t, frame)
+            if not pending and not active:
+                return
+        if pending:
+            raise ValueError('ViCLIP 切片内没有可用画面，净片已结束')
+        for i, window in active.items():
+            check()
+            yield i, window.pixels()
+
+
+@contextmanager
+def _lease():
+    """只允许默认单卡。锁竞争、设备被屏蔽或锁不可用时直接走 CPU。"""
+    import fcntl
+    lease = None
+    try:
+        if os.environ.get('CUDA_VISIBLE_DEVICES', '0') == '0':
+            _LOCK.parent.mkdir(parents=True, exist_ok=True)
+            if _LOCK.resolve() == _LOCK:
+                lease = _LOCK.open('ab')
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        if lease is not None:
+            lease.close()
+        lease = None
+    try:
+        yield lease
+    finally:
+        if lease is not None:
+            lease.close()
+
+
+class _RetryCPU(Exception):
+    pass
+
+
+def _finish(proc, check):
+    while proc.poll() is None:
+        check()
+        time.sleep(.03)
+    check()
+    if proc.returncode == 21:
+        raise _RetryCPU
+    if proc.returncode:
+        reason = {20: '隔离启动失败', 22: '模型或源码 SHA256 校验失败',
+                  23: '视觉塔加载失败', 24: '模型推理失败'}.get(proc.returncode, '进程异常退出')
+        raise RuntimeError('ViCLIP ' + reason)
+
+
+def _exchange(proc, count, check):
+    # 严格一问一答。只写一个字节，读端即使只收到半条消息也能按时取消。
+    check()
+    try:
+        proc.stdin.write(bytes([count]))
+    except BrokenPipeError:
+        _finish(proc, check)
+        raise RuntimeError('ViCLIP 进程提前退出') from None
+    packet = bytearray()
+    size = 16 + count * 512 * 4
+    poll = select.poll()
+    poll.register(proc.stdout, select.POLLIN)
+    while len(packet) < size:
+        check()
+        if not poll.poll(100):
+            continue
+        chunk = os.read(proc.stdout.fileno(), size - len(packet))
+        if not chunk:
+            _finish(proc, check)
+            raise RuntimeError('ViCLIP 响应不完整')
+        packet.extend(chunk)
+    peaks = struct.unpack_from('<QQ', packet)
+    vectors = np.frombuffer(packet, '<f4', offset=16).reshape(count, 512)
+    if not np.isfinite(vectors).all() or (np.abs(np.linalg.norm(vectors, axis=1) - 1) > 1e-4).any():
+        raise RuntimeError('ViCLIP 切片向量异常')
+    return vectors, peaks
+
+
+@contextmanager
+def _prefetch(path, spans, check):
+    """CPU 顺序抽取原来的八帧，和子进程的冷启动、推理重叠。只缓存已缩小的图。"""
+    # 最多 64 组 8×224×224 RGB，不增加显存，不改变分批和样本顺序。
+    slots = Queue(maxsize=64)
+    stop = threading.Event()
+
+    def active():
+        if stop.is_set():
+            raise InterruptedError
+        check()
+
+    def send(value):
+        while not stop.is_set():
+            try:
+                slots.put(value, timeout=.05)
+                return
+            except Full:
+                continue
+
+    def produce():
+        try:
+            active()
+            for sample in _samples(path, spans, active):
+                active()
+                send(sample)
+        except BaseException as exc:
+            send(exc)
+        finally:
+            send(None)
+
+    def consume():
+        while True:
+            check()
+            try:
+                item = slots.get(timeout=.05)
+            except Empty:
+                continue
+            if item is None:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+
+    decoder = threading.Thread(target=produce, name='viclip-samples', daemon=True)
+    decoder.start()
+    try:
+        yield consume()
+    finally:
+        stop.set()
+        decoder.join()
+
+
+def _run(path, spans, lease, check):
+    gpu = lease is not None
+    result = np.empty((len(spans), 512), np.float32)
+    with tempfile.TemporaryDirectory(prefix='viclip-') as home, \
+            os.fdopen(os.memfd_create('viclip-rgb'), 'wb', buffering=0) as shared, \
+            _prefetch(path, spans, check) as samples:
+        fd = shared.fileno()
+        lock = lease.fileno() if gpu else -1
+        cmd = [str(_PYTHON), '-IB', str(_WORKER), str(os.getpid()), str(fd), str(lock)]
+        check()
+        with subprocess.Popen(cmd, cwd=home, env=_environment(home, gpu), start_new_session=True,
+                              pass_fds=(fd, lock) if gpu else (fd,), bufsize=0, close_fds=True,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL) as proc:
+            try:
+                indices = []
+                done = 0
+                for i, pixels in samples:
+                    check()
+                    if os.pwrite(fd, pixels, len(indices) * pixels.nbytes) != pixels.nbytes:
+                        raise RuntimeError('ViCLIP 采样传输失败')
+                    indices.append(i)
+                    if len(indices) == 4 or done + len(indices) == len(spans):
+                        vectors, peaks = _exchange(proc, len(indices), check)
+                        result[indices] = vectors
+                        done += len(indices)
+                        indices.clear()
+                proc.stdin.close()
+                _finish(proc, check)
+                if done != len(spans):
+                    raise RuntimeError('ViCLIP 缺少切片向量')
+                if gpu and not 0 < peaks[0] <= peaks[1] <= 3_000_000_000:
+                    raise RuntimeError('ViCLIP 显存统计异常')
+                if not gpu and peaks != (0, 0):
+                    raise RuntimeError('ViCLIP CPU 隔离异常')
+                return result, dict(device='cuda' if gpu else 'cpu', pid=proc.pid,
+                                    dtype='autocast_bf16' if gpu else 'float32',
+                                    batch=min(4, done), clips=done,
+                                    peak_allocated=peaks[0], peak_reserved=peaks[1])
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+
+
+def extract_centers(cleaned_path, clips, *, cancel_event=None) -> np.ndarray:
+    """返回与输入顺序一致的 float32 [N,512] 单位向量。GPU 受限时整批改用同塔 CPU。"""
+    _STATS.set(None)
+    deadline = time.monotonic() + _TIMEOUT
+
+    def check():
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError('ViCLIP 任务已取消')
+        if time.monotonic() >= deadline:
+            raise TimeoutError('ViCLIP 任务超时')
+
+    check()
+    spans = _ranges(clips)
+    if not spans:
+        return np.empty((0, 512), np.float32)
+    try:
+        path = Path(cleaned_path)
+        if not path.is_file():
+            raise ValueError('ViCLIP 需要可读的本地净片')
+        with _lease() as lease:
+            try:
+                output, stats = _run(path, spans, lease, check)
+            except _RetryCPU:
+                if lease is None:
+                    raise RuntimeError('ViCLIP CPU 设备异常') from None
+                output = None
+        if output is None:
+            check()
+            output, stats = _run(path, spans, None, check)
+        check()
+        _STATS.set(stats)
+        return output
+    except Exception as exc:
+        check()
+        if isinstance(exc, (ValueError, RuntimeError)) and str(exc).startswith('ViCLIP '):
+            raise
+        raise RuntimeError('ViCLIP 净片解码或独立进程运行失败') from None
