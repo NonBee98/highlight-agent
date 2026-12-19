@@ -26,12 +26,16 @@ def _arm(parent):
 def _command(port, fd):
     return [str(SERVER), '--offline', '--host', HOST, '--port', str(port),
             '--api-key-file', f'/proc/self/fd/{fd}', '--no-warmup', '--load-mode', 'none',
-            '-m', str(WEIGHTS), '--mmproj', str(MMPROJ), '-ngl', '99', '--fit', 'off',
+            '-m', str(WEIGHTS), '--mmproj', str(MMPROJ), '--device', 'CUDA0',
+            '-ngl', '99', '--fit', 'off',
             '-c', '4096', '--image-max-tokens', '512', '-t', '4', '--parallel', '1',
             '--no-webui', '--no-slots', '--cache-ram', '0', '--no-cache-prompt', '--log-disable']
 
 
 if __name__ == '__main__':
+    import runpy
     parent, port, fd = map(int, sys.argv[1:])
     _arm(parent)
+    # CUDA0 是进程内唯一可见的逻辑卡；禁止把宿主机默认设备交给引擎。
+    runpy.run_path(str(Path(__file__).with_name('model_devices.py')))['check_visible']()
     os.execv(SERVER, _command(port, fd))

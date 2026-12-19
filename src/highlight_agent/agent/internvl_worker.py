@@ -29,10 +29,12 @@ _WEIGHTS_SIZE = 4696790328
 _LOCAL = dict(trust_remote_code=False, local_files_only=True, token=False)
 _BLOCKED = ('triton', 'fla', 'causal_conv1d', 'kernels', 'flash_attn')
 _CLIP_TOKENS = 320
+_check_visible = runpy.run_path(str(Path(__file__).with_name('model_devices.py')))['check_visible']
 
 
 def _isolate(parent):
     # -I 下不加项目或模型路径到 sys.path，也不导入 agent 的应用入口。
+    _check_visible()
     shared = runpy.run_path(str(Path(__file__).with_name('wemm_worker.py')))
     shared['_isolate'](parent)
     if not sys.flags.isolated or not sys.flags.dont_write_bytecode:
@@ -110,7 +112,8 @@ def _load(budget_cls):
     with ExitStack() as stack, ThreadPoolExecutor(max_workers=1) as pool:
         staged = pool.submit(_stage_weights, dest, stack)
         import torch
-        if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(including_emulation=False):
+        _check_visible(torch.cuda)
+        if not torch.cuda.is_bf16_supported(including_emulation=False):
             raise RuntimeError('需要可用的 CUDA 和原生 BF16 支持')
         from transformers import InternVLForConditionalGeneration
         processor, labels = _processor(dest)

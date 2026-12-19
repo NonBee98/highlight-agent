@@ -1,7 +1,6 @@
 """Qwen3-VL 2B Q8：独占离线服务，双帧取 A/B 对数概率，切片评估独立生成文本。"""
 import base64
 import errno
-import fcntl
 import hashlib
 import http.client
 import json
@@ -12,19 +11,33 @@ import re
 import secrets
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 from time import monotonic as now, sleep
 
+from ..paths import wemm_python
+from . import acceleration as accel
 from .assessment_runtime import check_clip_prompt, check_clip_session, clip_text, evaluate_clip
 from .local_models import MANUAL_PAIR_PROMPT, QWEN_PAIR_PROMPT as PAIR_PROMPT
+from .model_devices import is_cuda_uuid, model_devices
 from .qwen_worker import DIST, HOST, MMPROJ, SERVER, WEIGHTS
 
 
-_ROOT = Path(__file__).resolve().parents[1]
-_PYTHON = _ROOT / '.venv/bin/python'
-_WORKER = _ROOT / 'agent/qwen_worker.py'
-_NVIDIA = _ROOT / '.venv-wemm/lib/python3.12/site-packages/nvidia'
+def _nvidia_dir():
+    # 独立环境的 Python 小版本可能与启动器不同。不运行解释器探测，也不搜索系统库。
+    lib = wemm_python().parent.parent / 'lib'
+    if ':' in str(lib) or ';' in str(lib):
+        raise ValueError('独立环境路径不能包含 LD_LIBRARY_PATH 分隔符')
+    roots = [p for p in lib.glob('python3.*/site-packages/nvidia')
+             if re.fullmatch(r'python3\.[0-9]+', p.parents[1].name) and p.is_dir()]
+    # 未安装或存在多版时仍使用原版的 3.12 布局。
+    return roots[0] if len(roots) == 1 else lib / 'python3.12/site-packages/nvidia'
+
+
+_PYTHON = Path(sys.executable)
+_WORKER = Path(__file__).with_name('qwen_worker.py').resolve()
+_NVIDIA = _nvidia_dir()
 _LOCK = Path('/mnt/e/cache/highlight_wemm/runtime/gpu.lock')
 _SMI = '/usr/lib/wsl/lib/nvidia-smi'
 # 整卡空闲量按整数 MiB 采样，十进制 8 GB 增量阈值向下取整，不是进程硬限额。
@@ -135,22 +148,34 @@ def _verify(cancel):
         raise RuntimeError('本地 Qwen 引擎不可执行')
 
 
-def _environment(home):
+def _environment(home, mask=''):
     return dict(PATH=home + '/bin', HOME=home, TMPDIR=home, TMP=home, TEMP=home, XDG_CACHE_HOME=home,
                 LD_LIBRARY_PATH=f'{DIST}:{_NVIDIA}/cublas/lib:{_NVIDIA}/cuda_runtime/lib:/usr/lib/wsl/lib',
+                CUDA_VISIBLE_DEVICES=mask,
                 HF_HUB_OFFLINE='1', CUDA_DISABLE_PTX_JIT='1', CUDA_DISABLE_JIT='1', CUDA_CACHE_DISABLE='1')
 
 
+class _GPUUnavailable(accel.DeviceError):
+    pass
+
+
 def _sample(env, gpu):
+    mask = env.get('CUDA_VISIBLE_DEVICES')
+    if not is_cuda_uuid(mask):
+        raise accel.DeviceError('本地 Qwen 需要指定唯一的 CUDA 显卡')
     try:
-        out = subprocess.run([_SMI, '--query-gpu=memory.total,memory.free', '--format=csv,noheader,nounits'],
+        out = subprocess.run([_SMI, '--id=' + mask, '--query-gpu=uuid,memory.total,memory.free',
+                              '--format=csv,noheader,nounits'],
                              env=env, check=True, capture_output=True, text=True, timeout=2,
                              stdin=subprocess.DEVNULL).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        raise RuntimeError('本地 Qwen 无法获取显存数据') from None
-    if not re.fullmatch(r'[0-9]+, *[0-9]+', out):
-        raise RuntimeError('本地 Qwen 需要单张显卡的有效显存数据')
-    total, free = map(int, out.split(','))
+    except subprocess.SubprocessError:
+        raise _GPUUnavailable('本地 Qwen 无法获取所选显卡的显存数据') from None
+    except OSError:
+        raise accel.DeviceError('本地 Qwen 无法启动显存检查') from None
+    identity, _, numbers = out.partition(',')
+    if identity.lower() != mask.lower() or not re.fullmatch(r' *[0-9]+, *[0-9]+', numbers):
+        raise accel.DeviceError('本地 Qwen 未返回所选显卡的有效显存数据')
+    total, free = map(int, numbers.split(','))
     if not 0 <= free <= total or total == 0:
         raise RuntimeError('本地 Qwen 显存数据异常')
     start = 'baseline_free_mib' not in gpu
@@ -158,7 +183,7 @@ def _sample(env, gpu):
     gpu['min_free_mib'] = min(gpu.get('min_free_mib', free), free)
     gpu['peak_delta_mib'] = base - gpu['min_free_mib']
     if start and free < 16 * 1024:
-        raise RuntimeError('本地 Qwen 启动需要至少 16 GiB 空闲显存')
+        raise _GPUUnavailable('本地 Qwen 启动需要至少 16 GiB 空闲显存')
     if free < 6 * 1024 or base - free > _MAX_DELTA_MIB:
         raise RuntimeError(f'本地 Qwen 触发显存保护，剩余 {free} MiB，增量 {base - free} MiB')
 
@@ -254,7 +279,6 @@ def _infer(images, lock_fd, env, cancel, stats, *, auto=False, evaluate=None):
     problems, results = [], []
     gpu = stats['gpu']
     key = secrets.token_hex(32)
-    _sample(env, gpu)
     start = now()
     deadline = start + _RUN_S
     _check(cancel, deadline)
@@ -326,6 +350,9 @@ def _infer(images, lock_fd, env, cancel, stats, *, auto=False, evaluate=None):
 
 def _run(pairs, run_dir, cancel_event, *, auto=False, evaluate=None):
     start = now()
+    _check(cancel_event)
+    devices = model_devices(cancel_event, cuda_only='Qwen')
+    import fcntl
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     stats = dict(status='error', load_s=None, pid=None, port=None, gpu=dict(poll_s=_POLL_S),
@@ -349,7 +376,21 @@ def _run(pairs, run_dir, cancel_event, *, auto=False, evaluate=None):
             stats['lock_wait_s'] = round(now() - start, 3)
             _verify(cancel_event)
             with tempfile.TemporaryDirectory(dir=run_dir, prefix='qwen-') as home:
-                results = _infer(images, lock.fileno(), _environment(home), cancel_event, stats,
+                # 只在启动前的单卡准入失败时尝试自动模式下一张卡；不重放请求。
+                for i, (device, mask) in enumerate(devices):
+                    _check(cancel_event)
+                    env = _environment(home, mask)
+                    gpu = dict(poll_s=_POLL_S)
+                    try:
+                        _sample(env, gpu)
+                    except _GPUUnavailable:
+                        _check(cancel_event)
+                        if i == len(devices) - 1:
+                            raise
+                        continue
+                    stats.update(device=device.label, gpu=gpu)
+                    break
+                results = _infer(images, lock.fileno(), env, cancel_event, stats,
                                  auto=auto, evaluate=evaluate)
         _check(cancel_event)
         if len(results) != len(images) or (evaluate is None and not all(math.isfinite(s) for s in results)):

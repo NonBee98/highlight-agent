@@ -12,6 +12,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import signal
 import sys
 import time
@@ -27,6 +28,40 @@ _GIB = 1 << 30
 _MIB = 1 << 20
 # 项目峰值按十进制 10 GB 计，留 2 GB 给 CUDA 上下文、池外分配、暂存和本项目其他进程。
 _MAX_ALLOCATOR_BYTES = 8_000_000_000
+
+
+class _CudaUnavailable(RuntimeError):
+    """只在 CUDA 探测、预算准入或加载权重到显卡失败时使用。"""
+
+
+class _CpuBudget:
+    """CPU 独立进程。限制地址空间增长，不把常驻内存计作显存。"""
+
+    def __init__(self):
+        import resource
+        # 原始 BF16 分片约 6.12 GiB；封存的 memfd 写入本身不计入地址空间。
+        # 先为它和运行库留足可用内存，再限制映射、临时张量和缓存，不抬高已有上限。
+        self._require_ram(8)
+        base = int(Path('/proc/self/statm').read_text().split()[0]) * os.sysconf('SC_PAGE_SIZE')
+        soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+        cap = base + 16 * _GIB
+        if soft == resource.RLIM_INFINITY or soft > cap:
+            resource.setrlimit(resource.RLIMIT_AS, (cap, hard))
+
+    @staticmethod
+    def _require_ram(gib):
+        for line in Path('/proc/meminfo').read_text().splitlines():
+            if line.startswith('MemAvailable:') and int(line.split()[1]) * 1024 < gib * _GIB:
+                raise RuntimeError(f'本地 WeMM CPU 此阶段至少需要 {gib} GiB 可用内存，请释放内存后重试')
+
+    def begin(self):
+        self._require_ram(1)  # 快照已在内存中；每次前向前复核临时张量余量。
+
+    def stats(self):
+        import resource
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return dict(total_mib=0, budget_mib=0, allocator_fraction=0., free_before_mib=0, free_after_mib=0,
+                    peak_allocated_mib=0, peak_reserved_mib=0, peak_rss_mib=math.ceil(rss / 1024))
 
 
 class _Budget:
@@ -123,13 +158,58 @@ def _verified_snapshot(destination, stack):
             raise RuntimeError(f'本地 WeMM 文件校验失败，拒绝加载：{name}')
 
 
+def _valid_mask(mask):
+    return isinstance(mask, str) and re.fullmatch(
+        r'GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', mask) is not None
+
+
+def _launch_device():
+    # -IBu 独立脚本，不能导入应用包。先验证租约再导入任何可能初始化 CUDA 的库。
+    if not sys.flags.isolated or not sys.flags.dont_write_bytecode:
+        raise RuntimeError('必须以 -IBu 启动独立进程')
+    mask = os.environ.get('CUDA_VISIBLE_DEVICES')
+    if sys.argv[2:] == ['cpu'] and mask == '':
+        return 'cpu'
+    if len(sys.argv) != 4 or sys.argv[2] != 'cuda' or not _valid_mask(mask):
+        raise RuntimeError('本地 WeMM 设备绑定无效')
+    import fcntl
+    fd = int(sys.argv[3])
+    if not os.path.samestat(os.fstat(fd), (Path.cwd().parent / 'gpu.lock').stat()):
+        raise RuntimeError('本地 WeMM 显卡锁文件不匹配')
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return 'cuda:0'
+
+
+def _cuda_budget(torch):
+    if torch.version.cuda is None:
+        raise _CudaUnavailable('当前 PyTorch 不含 CUDA 支持，请安装对应环境或选择 CPU')
+    try:
+        cuda = torch.cuda
+        if not cuda.is_available() or cuda.device_count() != 1:
+            raise _CudaUnavailable('所选显卡不可用，请检查 NVIDIA 驱动或选择 CPU')
+        actual = str(cuda.get_device_properties(0).uuid).lower().removeprefix('gpu-')
+        if actual != os.environ['CUDA_VISIBLE_DEVICES'][4:].lower():
+            raise _CudaUnavailable('CUDA 设备与所选显卡不匹配，已拒绝加载')
+        if not cuda.is_bf16_supported(including_emulation=False):
+            raise _CudaUnavailable('所选显卡不支持原生 BF16，请选择其他显卡或 CPU')
+    except _CudaUnavailable:
+        raise
+    except (RuntimeError, AssertionError, AttributeError) as exc:
+        raise _CudaUnavailable('无法初始化或核对所选 CUDA 显卡') from exc
+    return _Budget(cuda)
+
+
 def _load():
+    device = _launch_device()
     # WSL 挂载盘读取开销较大；与预编译库导入并行，验证通过前不执行模型代码。
     path = Path.cwd() / 'wemm_verified'
     import torch
-    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(including_emulation=False):
-        raise RuntimeError('本地 WeMM 需要支持 BF16 的 NVIDIA 显卡和可用的 CUDA 驱动')
-    budget = _Budget(torch.cuda)
+    if device == 'cpu':
+        torch.set_num_threads(min(4, os.cpu_count() or 1))
+        torch.set_num_interop_threads(1)
+        budget = _CpuBudget()
+    else:
+        budget = _cuda_budget(torch)
     with ExitStack() as stack, ThreadPoolExecutor(max_workers=1) as pool:
         checked = pool.submit(_verified_snapshot, path, stack)
         import av  # noqa: F401  启动时就报告缺失的解码依赖
@@ -137,11 +217,27 @@ def _load():
         checked.result()
         local = dict(trust_remote_code=True, local_files_only=True, token=False)
         processor = AutoProcessor.from_pretrained(str(path), **local)
-        budget.begin()
-        model = AutoModelForImageTextToText.from_pretrained(
-            str(path), **local, dtype=torch.bfloat16, device_map={'': 'cuda:0'},
-            attn_implementation='sdpa', use_safetensors=True,
-        ).eval()
+        try:
+            budget.begin()
+        except RuntimeError as exc:
+            if device == 'cpu':
+                raise
+            reason = str(exc) if str(exc).startswith('可用显存不足') else '所选显卡无法建立显存预算'
+            raise _CudaUnavailable(reason) from exc
+        # 原生音频塔的 Q-Former 和投影显式使用 BF16。CPU 版 torch 2.10 也支持
+        # BF16 卷积、unfold 和 SDPA；不创建第二份 FP32 权重或混用两种精度。
+        try:
+            model = AutoModelForImageTextToText.from_pretrained(
+                str(path), **local, dtype=torch.bfloat16, device_map={'': device},
+                attn_implementation='sdpa', use_safetensors=True,
+            ).eval()
+        except RuntimeError as exc:
+            if device == 'cuda:0' and ('CUDA out of memory' in str(exc) or 'CUDA error:' in str(exc)):
+                raise _CudaUnavailable('所选显卡加载失败，请检查可用显存与驱动') from exc
+            raise
+        if (model.device != torch.device(device) or model.dtype != torch.bfloat16
+                or any(p.device != model.device for p in model.parameters())):
+            raise RuntimeError('本地 WeMM 实际模型设备或精度不匹配')
     return torch, processor, model, budget
 
 
@@ -327,7 +423,8 @@ def _ask(torch, processor, model, budget, req):
         if req['video'] is not None:
             meta = inputs.media_metadata[0]
             if stats['mode'] in ('audio', 'video_audio') and (
-                    not meta.get('audio_tokens') or 'audio_feature' not in inputs or not inputs['audio_feature'].numel()):
+                    type(meta.get('audio_tokens')) is not int or meta['audio_tokens'] <= 0
+                    or 'audio_feature' not in inputs or not inputs['audio_feature'].numel()):
                 raise RuntimeError('本地 WeMM 未生成音频特征，拒绝静默降级')
             stats['audio_tokens'] = meta['audio_tokens']
             if audio_only:
@@ -442,7 +539,9 @@ def _main():
         started = time.monotonic()
         _isolate(int(sys.argv[1]))
         torch, processor, model, budget = _load()
-        ready = dict(pid=os.getpid(), gpu=torch.cuda.get_device_name(0), dtype=str(model.dtype),
+        device = str(model.device)
+        ready = dict(pid=os.getpid(), gpu=torch.cuda.get_device_name(0) if device == 'cuda:0' else '',
+                     device=device, dtype=str(model.dtype),
                      torch=torch.__version__, attention=model.config._attn_implementation,
                      offline='seccomp:socket,execve,execveat', load_s=round(time.monotonic() - started, 3),
                      **budget.stats())
@@ -456,10 +555,16 @@ def _main():
                 response = _compare_pair(torch, processor, model, budget, req)
             else:
                 response = _ask(torch, processor, model, budget, req)
+            if 'skip_reason' in response['stats']:
+                response['stats'].update(budget.stats())  # 短路不做前向，仍核对在驻模型设备。
+            response['stats'].update(device=str(model.device), dtype=str(model.dtype))
             print(json.dumps(response['stats'], ensure_ascii=False), file=sys.stderr)
             send(response)
     except Exception as exc:
         # 图片解码器和处理器的异常可能包含请求原文，不回传或写入任务日志。
+        if isinstance(exc, _CudaUnavailable):
+            send({'error': str(exc), 'device_error': 'cuda'})
+            return 1
         if stage == '图片比较':
             detail = type(exc).__name__
         else:
@@ -469,6 +574,9 @@ def _main():
             stage = '缺少依赖或依赖版本不匹配，请检查 .venv-wemm'
         elif isinstance(exc, FileNotFoundError) and stage == '加载模型':
             stage = f'缺少本地模型或运行文件，请检查 {_MODEL}'
+        elif sys.argv[2:] == ['cpu'] and (isinstance(exc, MemoryError) or any(
+                s in str(exc).lower() for s in ('out of memory', 'allocate memory', 'not enough memory'))):
+            stage = 'CPU 内存不足，已停止本地任务，请释放内存或减少抽帧后再试'
         elif 'out of memory' in str(exc).lower() or 'allowed memory' in str(exc).lower():
             stage = '显存预算不足，已停止本地任务，请释放显存或减少抽帧后再试'
         send({'error': f'本地 WeMM {stage}失败：{detail}'})

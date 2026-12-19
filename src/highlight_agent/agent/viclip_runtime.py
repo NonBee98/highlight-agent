@@ -1,6 +1,6 @@
 """净片 → ViCLIP-B/16。应用只做 CPU 解码；匿名缓冲区一次传至多四个切片。"""
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from fractions import Fraction
 import math
@@ -16,10 +16,13 @@ import time
 
 import numpy as np
 
+from ..paths import wemm_python
+from . import acceleration as accel
+from .model_devices import is_cuda_uuid, model_devices
 
-_ROOT = Path(__file__).resolve().parents[1]
-_PYTHON = _ROOT / '.venv-wemm/bin/python'
-_WORKER = _ROOT / 'agent/viclip_worker.py'
+
+_PYTHON = wemm_python()
+_WORKER = Path(__file__).with_name('viclip_worker.py').resolve()
 _LOCK = Path('/mnt/e/cache/highlight_wemm/runtime/gpu.lock')
 _TIMEOUT = 3600
 _STATS = ContextVar('viclip_stats', default=None)
@@ -31,6 +34,10 @@ def last_stats():
 
 
 def _environment(home, gpu):
+    # 保留原参数名，但 GPU 必须传完整 UUID，不能再把 True 解释为物理卡 0。
+    mask = gpu or ''
+    if mask and not is_cuda_uuid(mask):
+        raise accel.DeviceError('ViCLIP 需要指定唯一的 CUDA 显卡')
     return {
         'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'HOME': home, 'TMPDIR': home,
         'LD_LIBRARY_PATH': '/usr/lib/wsl/lib', 'XDG_CACHE_HOME': home, 'TORCH_HOME': home,
@@ -38,7 +45,7 @@ def _environment(home, gpu):
         'HF_HUB_DISABLE_TELEMETRY': '1', 'HF_HUB_DISABLE_IMPLICIT_TOKEN': '1',
         'PYTORCH_JIT': '0', 'TORCHDYNAMO_DISABLE': '1', 'TORCH_COMPILE_DISABLE': '1',
         'CUDA_DISABLE_PTX_JIT': '1', 'CUDA_CACHE_DISABLE': '1',
-        'CUDA_VISIBLE_DEVICES': '0' if gpu else '',
+        'CUDA_VISIBLE_DEVICES': mask,
         'OMP_NUM_THREADS': '4', 'MKL_NUM_THREADS': '4', 'OPENBLAS_NUM_THREADS': '1',
     }
 
@@ -134,27 +141,26 @@ def _samples(path, spans, check):
 
 @contextmanager
 def _lease():
-    """只允许默认单卡。锁竞争、设备被屏蔽或锁不可用时直接走 CPU。"""
+    """所有物理卡共用项目锁；只在 worker 完全退出后关闭父端。"""
     import fcntl
-    lease = None
     try:
-        if os.environ.get('CUDA_VISIBLE_DEVICES', '0') == '0':
-            _LOCK.parent.mkdir(parents=True, exist_ok=True)
-            if _LOCK.resolve() == _LOCK:
-                lease = _LOCK.open('ab')
-                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _LOCK.parent.mkdir(parents=True, exist_ok=True)
+        if _LOCK.resolve() != _LOCK:
+            raise accel.DeviceError('ViCLIP 显卡锁路径异常')
+        lease = _LOCK.open('ab')
     except OSError:
-        if lease is not None:
-            lease.close()
-        lease = None
-    try:
+        raise accel.DeviceError('ViCLIP 无法打开显卡锁') from None
+    with lease:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise _GPUUnavailable('ViCLIP 显卡正在使用中') from None
+        except OSError:
+            raise accel.DeviceError('ViCLIP 无法取得显卡锁') from None
         yield lease
-    finally:
-        if lease is not None:
-            lease.close()
 
 
-class _RetryCPU(Exception):
+class _GPUUnavailable(accel.DeviceError):
     pass
 
 
@@ -163,10 +169,12 @@ def _finish(proc, check):
         check()
         time.sleep(.03)
     check()
+    if proc.returncode == 20:
+        raise accel.DeviceError('ViCLIP 设备隔离启动失败')
     if proc.returncode == 21:
-        raise _RetryCPU
+        raise _GPUUnavailable('ViCLIP 所选显卡不可用、显存不足或不支持原生 BF16')
     if proc.returncode:
-        reason = {20: '隔离启动失败', 22: '模型或源码 SHA256 校验失败',
+        reason = {22: '模型或源码 SHA256 校验失败',
                   23: '视觉塔加载失败', 24: '模型推理失败'}.get(proc.returncode, '进程异常退出')
         raise RuntimeError('ViCLIP ' + reason)
 
@@ -252,8 +260,10 @@ def _prefetch(path, spans, check):
         decoder.join()
 
 
-def _run(path, spans, lease, check):
+def _run(path, spans, lease, check, *, mask=''):
     gpu = lease is not None
+    if gpu != bool(mask):
+        raise accel.DeviceError('ViCLIP 设备与显卡锁不匹配')
     result = np.empty((len(spans), 512), np.float32)
     with tempfile.TemporaryDirectory(prefix='viclip-') as home, \
             os.fdopen(os.memfd_create('viclip-rgb'), 'wb', buffering=0) as shared, \
@@ -262,7 +272,7 @@ def _run(path, spans, lease, check):
         lock = lease.fileno() if gpu else -1
         cmd = [str(_PYTHON), '-IB', str(_WORKER), str(os.getpid()), str(fd), str(lock)]
         check()
-        with subprocess.Popen(cmd, cwd=home, env=_environment(home, gpu), start_new_session=True,
+        with subprocess.Popen(cmd, cwd=home, env=_environment(home, mask), start_new_session=True,
                               pass_fds=(fd, lock) if gpu else (fd,), bufsize=0, close_fds=True,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL) as proc:
@@ -284,9 +294,9 @@ def _run(path, spans, lease, check):
                 if done != len(spans):
                     raise RuntimeError('ViCLIP 缺少切片向量')
                 if gpu and not 0 < peaks[0] <= peaks[1] <= 3_000_000_000:
-                    raise RuntimeError('ViCLIP 显存统计异常')
+                    raise accel.DeviceError('ViCLIP 显存统计异常')
                 if not gpu and peaks != (0, 0):
-                    raise RuntimeError('ViCLIP CPU 隔离异常')
+                    raise accel.DeviceError('ViCLIP CPU 隔离异常')
                 return result, dict(device='cuda' if gpu else 'cpu', pid=proc.pid,
                                     dtype='autocast_bf16' if gpu else 'float32',
                                     batch=min(4, done), clips=done,
@@ -298,7 +308,7 @@ def _run(path, spans, lease, check):
 
 
 def extract_centers(cleaned_path, clips, *, cancel_event=None) -> np.ndarray:
-    """返回与输入顺序一致的 float32 [N,512] 单位向量。GPU 受限时整批改用同塔 CPU。"""
+    """返回原顺序的 float32 [N,512] 单位向量。仅自动模式可换设备重跑同一视觉塔。"""
     _STATS.set(None)
     deadline = time.monotonic() + _TIMEOUT
 
@@ -316,19 +326,25 @@ def extract_centers(cleaned_path, clips, *, cancel_event=None) -> np.ndarray:
         path = Path(cleaned_path)
         if not path.is_file():
             raise ValueError('ViCLIP 需要可读的本地净片')
-        with _lease() as lease:
-            try:
-                output, stats = _run(path, spans, lease, check)
-            except _RetryCPU:
-                if lease is None:
-                    raise RuntimeError('ViCLIP CPU 设备异常') from None
-                output = None
-        if output is None:
+        devices = model_devices(cancel_event)
+        for i, (device, mask) in enumerate(devices):
             check()
-            output, stats = _run(path, spans, None, check)
+            try:
+                with _lease() if mask else nullcontext() as lease:
+                    output, stats = _run(path, spans, lease, check, mask=mask)
+            except _GPUUnavailable:
+                check()
+                if not mask or i == len(devices) - 1:
+                    raise
+                continue
+            check()
+            if cancel_event is not None:
+                accel.note(cancel_event, 'viclip', device)
+            _STATS.set(stats)
+            return output
+    except accel.DeviceError:
         check()
-        _STATS.set(stats)
-        return output
+        raise
     except Exception as exc:
         check()
         if isinstance(exc, (ValueError, RuntimeError)) and str(exc).startswith('ViCLIP '):

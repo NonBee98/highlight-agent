@@ -38,7 +38,8 @@ class _RouteRunner:
     route = "?"
     TODO_TEMPLATE = []
 
-    def __init__(self, run_id=None, runs_dir=RUNS_DIR):
+    def __init__(self, run_id=None, runs_dir=RUNS_DIR, cancel_event=None):
+        self._cancel = cancel_event
         self.run_id = run_id or f"{self.route}_{datetime.now():%Y%m%d_%H%M%S}"
         self.run_dir = os.path.join(runs_dir, self.run_id)
         os.makedirs(self.run_dir, exist_ok=True)
@@ -77,7 +78,8 @@ class _RouteRunner:
                           "result": summarize(result)})
         return result
 
-    def _start(self, video_path, params):
+    def _start(self, video_path, params, cancel_event=None):
+        self._cancel = T._render_event(self._cancel if cancel_event is None else cancel_event)
         self.state = "running"
         self.ctx["video_path"] = video_path
         self.ctx["params"] = params
@@ -90,7 +92,7 @@ class _RouteRunner:
         event = {"type": "done", "run_id": self.run_id,
                  "clips": self.ctx["clips"],
                  "compilation": self.ctx["compilation"],
-                 "edl_path": self.ctx["edl_path"]}
+                 "edl_path": self.ctx.get("edl_path")}
         event.update(extra or {})
         self.state = "done"
         return self._emit(event)
@@ -108,7 +110,7 @@ class _RouteRunner:
         有预处理结果时 EDL 已是原始时间码，从 render_video（原片）切保画质。"""
         src = self.ctx.get("render_video") or self.ctx["video_path"]
         r = T.render_clips(src, edl,
-                           os.path.join(self.run_dir, "clips"))
+                           os.path.join(self.run_dir, "clips"), cancel_event=self._cancel)
         self.ctx["clips"], self.ctx["compilation"] = r["clips"], r["compilation"]
         return {"clips": len(r["clips"]), "compilation": r["compilation"],
                 "edl_path": None}
@@ -245,7 +247,7 @@ class RouteA(_RouteRunner):
     def run(self, video_path, noise_db=-35.0, min_silence=0.5,
             min_clip_len=2.0, target_clips=4,
             analysis_video=None, render_video=None, mapping=None,
-            progress_cb=None, **_):
+            progress_cb=None, cancel_event=None, **_):
         # 有预处理结果时：检测/打分跑代理视频，EDL 映射回原始时间码后从原片渲染
         self.progress_cb = progress_cb
         av = analysis_video or video_path
@@ -254,7 +256,7 @@ class RouteA(_RouteRunner):
                   "min_silence": min_silence, "min_clip_len": min_clip_len,
                   "target_clips": int(target_clips),
                   "preprocessed": bool(mapping), "analysis_video": av}
-        yield self._start(video_path, params)
+        yield self._start(video_path, params, cancel_event)
         try:
             self._prog(0.02, "正在读取视频信息")
             probe = yield from self._step("probe", "probe_video",
@@ -518,14 +520,14 @@ class RouteB(_RouteRunner):
                      ("render", "渲染片段与合集")]
 
     def run(self, video_path, target_clips=4, asr_audio=None,
-            progress_cb=None, **_):
+            progress_cb=None, cancel_event=None, **_):
         # asr_audio：预处理导出的原片音轨（audio.wav），有则直接用它转录，
         # 不再从原片重复提取（时间码本来就是原始时间码，不映射）
         self.progress_cb = progress_cb
         params = {"video": video_path, "route": "b",
                   "asr_model": get_asr_model(), "asr_audio": asr_audio,
                   "target_clips": int(target_clips)}
-        yield self._start(video_path, params)
+        yield self._start(video_path, params, cancel_event)
         try:
             self._prog(0.02, "正在读取视频信息")
             probe = yield from self._step("probe", "probe_video",
@@ -637,7 +639,7 @@ class RouteC(_RouteRunner):
 
     def run(self, video_path, interval=0, target_clips=4,
             analysis_video=None, render_video=None, mapping=None,
-            progress_cb=None, **_):
+            progress_cb=None, cancel_event=None, **_):
         # 有预处理结果时：抽帧/打分跑代理视频，EDL 映射回原始时间码后从原片渲染
         self.progress_cb = progress_cb
         av = analysis_video or video_path
@@ -645,7 +647,7 @@ class RouteC(_RouteRunner):
         params = {"video": video_path, "route": "c", "interval": interval,
                   "target_clips": int(target_clips),
                   "preprocessed": bool(mapping), "analysis_video": av}
-        yield self._start(video_path, params)
+        yield self._start(video_path, params, cancel_event)
         try:
             self._prog(0.02, "正在读取视频信息")
             probe = yield from self._step("probe", "probe_video",
@@ -696,13 +698,13 @@ class RouteC(_RouteRunner):
 def run_route_d(video_path, interval=0, target_clips=4, target_duration=30,
                 run_id=None, auto=True,
                 analysis_video=None, render_video=None, mapping=None,
-                segments_path=None):
+                segments_path=None, cancel_event=None):
     """路线 D：分层多角色 prompt 流水线（编导总览→评审精评→剪辑师合并）。
     有预处理结果时传 segments_path（分段即最小单位，原始时间码）。"""
     from .core import HighlightAgent
 
     agent = HighlightAgent(
-        auto=auto,
+        auto=auto, cancel_event=cancel_event,
         run_id=run_id or f"d_{datetime.now():%Y%m%d_%H%M%S}")
     yield from agent.run(video_path, interval=interval,
                          target_clips=target_clips,

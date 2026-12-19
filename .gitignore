@@ -30,7 +30,10 @@
 *.onnx
 *.ckpt
 *.bin
-!assets/mobile_graph.bin
+!src/highlight_agent/assets/mobile_graph.bin
+*.whl
+ffmpeg
+ffprobe
 .venv*/
 __pycache__/
 *.py[cod]

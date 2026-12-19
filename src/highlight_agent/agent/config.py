@@ -9,8 +9,9 @@
 """
 import os
 
-# 项目根目录（agent/ 的上一级）
-ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from ..paths import data_root
+
+ROOT_DIR = str(data_root())
 RUNS_DIR = os.path.join(ROOT_DIR, "runs")
 PORTABLE = False  # The source edition uses the local WSL runtime.
 
@@ -79,8 +80,10 @@ def get_cheap_api_key():
 
 
 def load_env(path=None):
-    """手动解析项目 .env 文件（避免额外依赖），不覆盖已有环境变量。"""
+    """解析用户数据目录中的 .env，不覆盖已有环境变量。"""
     path = path or os.path.join(ROOT_DIR, ".env")
+    if not os.path.isabs(path):
+        raise ValueError(".env 必须使用绝对路径")
     if not os.path.exists(path):
         return
     with open(path, "r", encoding="utf-8") as f:
@@ -89,6 +92,9 @@ def load_env(path=None):
             if not line or line.startswith("#") or "=" not in line:
                 continue
             k, v = line.split("=", 1)
+            # 仅允许进程环境指定数据目录和可执行文件，不能由 .env 二次重定向。
+            if k.strip() in {"HOME", "HIGHLIGHT_HOME", "HIGHLIGHT_WEMM_PYTHON"}:
+                continue
             os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 
 

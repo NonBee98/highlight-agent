@@ -6,7 +6,7 @@ import subprocess
 import threading
 import uuid
 
-from agent.project_store import _directory
+from .agent.project_store import _directory
 
 
 _PICKER = '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'

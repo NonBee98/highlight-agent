@@ -5,10 +5,12 @@ import base64
 import json
 import math
 from pathlib import Path
+import threading
 import time
 
 from .assessment_runtime import check_clip_prompt, check_clip_session, clip_text, evaluate_clip
 from .local_models import INTERNVL, MANUAL_PAIR_PROMPT, PAIR_PROMPT
+from .model_devices import model_devices
 from . import wemm_runtime as shared
 
 _WORKER = Path(__file__).with_name('internvl_worker.py').resolve()
@@ -35,6 +37,12 @@ class _InternVLRuntime(shared.WeMMRuntime):
     _send_lease_fd = True
 
     def __init__(self, run_dir, cancel_event):
+        # 父类按同一事件创建单卡环境并托管租约；本模型并不具备 WeMM 的 CPU 路径。
+        if cancel_event is None:
+            cancel_event = threading.Event()
+        if cancel_event.is_set():
+            raise RuntimeError(f'本地 {INTERNVL} 任务已取消')
+        model_devices(cancel_event, cuda_only=INTERNVL)
         super().__init__(run_dir, cancel_event)
         self._worker = _WORKER
 

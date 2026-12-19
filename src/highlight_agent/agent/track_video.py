@@ -7,6 +7,9 @@ import tempfile
 from fractions import Fraction
 from pathlib import Path
 
+from . import acceleration as accel
+from . import hardware_video as hw
+
 
 # 只接收独立的本地媒体，不让清单、拼接脚本等间接打开别的输入。
 _INPUT = ['-protocol_whitelist', 'file', '-format_whitelist',
@@ -16,43 +19,26 @@ _US = 1_000_000
 
 
 def _check(cancel):
-    if cancel.is_set():
-        raise InterruptedError('视频导出已取消') from None
+    hw.check(cancel)
 
 
-def _run(cmd, cancel, stdout=subprocess.DEVNULL):
-    _check(cancel)
-    with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=stdout,
-                          stderr=subprocess.DEVNULL) as proc:
-        try:
-            while True:
-                _check(cancel)
-                try:
-                    data, _ = proc.communicate(timeout=0.1)
-                    break
-                except subprocess.TimeoutExpired:
-                    continue
-            _check(cancel)
-            if proc.returncode:
-                raise RuntimeError
-            return data
-        finally:
-            if proc.poll() is None:
-                # 未完成的 MP4 一律丢弃；不等编码器排空缓冲区。
-                proc.kill()
-                proc.wait()
+def _run(cmd, cancel, stdout=subprocess.DEVNULL, *, encoder=None):
+    return hw.run(cmd, cancel, stdout, encoder=encoder)
 
 
-def _probe(video, cancel):
+def _probe(video, cancel, *, dimensions=False):
     data = json.loads(_run([
         'ffprobe', '-v', 'error', *_INPUT, '-show_entries',
-        'format=start_time,duration:stream=codec_type,time_base,sample_rate',
+        'format=start_time,duration:stream=codec_type,time_base,sample_rate,width,height',
         '-of', 'json', video], cancel, subprocess.PIPE))
     fmt = data['format']
     video_stream = next(s for s in data['streams'] if s['codec_type'] == 'video')
     rate = next((int(s['sample_rate']) for s in data['streams'] if s['codec_type'] == 'audio'), None)
-    return (Fraction(fmt.get('start_time', '0')), Fraction(fmt['duration']),
+    info = (Fraction(fmt.get('start_time', '0')), Fraction(fmt['duration']),
             Fraction(video_stream['time_base']), rate)
+    if dimensions:
+        return info, (int(video_stream['width']), int(video_stream['height']))
+    return info
 
 
 def scene_tail_candidate(clip):
@@ -177,23 +163,14 @@ def _audio_filter(spans, origin, rate, duration):
     return ';'.join(graph)
 
 
-def _verify(path, anchors, length, cancel, min_last_pts=0):
+def _verify(path, anchors, length, cancel, min_last_pts=0, *, trace=None):
     # ffmpeg 对某一段没有可用帧也可能返回成功；确认成片中每个接缝都有实际视频包。
     with tempfile.TemporaryFile(dir=path.parent) as pts:
         _run(['ffprobe', '-v', 'error', *_INPUT, '-select_streams', 'v:0',
-              '-show_entries', 'packet=pts,duration', '-of', 'csv=p=0', str(path)], cancel, pts)
+              '-show_entries', 'packet=pts,dts,duration:stream=codec_name,has_b_frames,time_base',
+              '-of', 'csv=p=1', str(path)], cancel, pts)
         pts.seek(0)
-        position = 0
-        timestamp = -1
-        for line in pts:
-            _check(cancel)
-            timestamp, duration = map(int, line.split(b','))
-            if timestamp != position or duration <= 0:
-                raise ValueError
-            anchors.discard(timestamp)
-            position += duration
-        if anchors or position != length or timestamp < min_last_pts:
-            raise ValueError
+        hw.verify_packets(pts, anchors, length, cancel, min_last_pts, trace)
 
 
 def render_track(video, clips, output, cancel_event):
@@ -204,7 +181,8 @@ def render_track(video, clips, output, cancel_event):
             raise ValueError
         if os.path.lexists(output):
             raise FileExistsError
-        origin, duration, unit, rate = _probe(video, cancel_event)
+        accel.bind(cancel_event)
+        (origin, duration, unit, rate), size = _probe(video, cancel_event, dimensions=True)
         spans = _spans(clips, duration)
         tail_start = Fraction(str(clips[-1]['start'])) if spans[-1][1] > duration else None
         graph, anchors, length, min_last_pts = _video_filter(spans, origin, unit, duration, tail_start)
@@ -214,27 +192,22 @@ def render_track(video, clips, output, cancel_event):
         if rate:
             graph += ';' + _audio_filter(spans, origin, rate, duration)
             audio = ['-map', '[a]', '-c:a', 'aac', '-threads:a', '1', '-b:a', '192k']
-        with tempfile.TemporaryDirectory(dir=Path(output).parent) as tmp:
-            script = Path(tmp) / 'cuts.ffscript'
-            result = Path(tmp) / 'track.mp4'
-            with script.open('x', encoding='ascii') as f:
-                f.write(graph)
-            _run(['ffmpeg', '-nostdin', '-v', 'error', '-n', '-xerror',
-                  '-abort_on', 'empty_output_stream', '-copyts', '-filter_threads', '1',
-                  '-filter_complex_threads', '1', '-hwaccel', 'none', *_INPUT, '-i', video,
-                  '-/filter_complex', str(script), '-map', '[v]', *audio,
-                  '-map_metadata', '-1', '-map_chapters', '-1', '-c:v', 'libx264',
-                  '-threads:v', '2', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p',
-                  '-bf', '0', '-fps_mode:v', 'passthrough', '-enc_time_base:v', '1:1000000',
-                  '-bsf:v', timing, '-video_track_timescale', str(_US),
-                  '-movflags', '+faststart', str(result)],
-                 cancel_event)
-            _verify(result, anchors, length, cancel_event, min_last_pts)
-            _check(cancel_event)
-            # 同一文件系统原子发布。即使渲染中有人创建了目标也不会覆盖。
-            os.link(result, output)
+
+        def attempt(encoder):
+            # 不复用失败的目标、剪点集合或时间戳文件。发布仍由文件系统原子拒绝覆盖。
+            with tempfile.TemporaryDirectory(dir=Path(output).parent) as tmp:
+                result, trace = hw.encode(_run, encoder, cancel_event, Path(tmp),
+                                          [*_INPUT, '-i', video], graph, audio, timing)
+                _verify(result, anchors.copy(), length, cancel_event, min_last_pts, trace=trace)
+                _check(cancel_event)
+                os.link(result, output)
+
+        hw.render(cancel_event, size, attempt)
     except FileExistsError:
         raise FileExistsError('视频导出目标已存在') from None
+    except accel.DeviceError:
+        _check(cancel_event)
+        raise
     except Exception:
         _check(cancel_event)
         raise RuntimeError('无法导出切片视频，请检查原视频与切片范围') from None

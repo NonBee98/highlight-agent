@@ -5,10 +5,13 @@ import json
 import os
 import re
 import subprocess
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 from openai import OpenAI
 
+from . import acceleration as accel
+from . import hardware_video as hw
 from .config import get_api_key, get_base_url, get_model
 
 # 打分四维度
@@ -277,35 +280,51 @@ def _fallback_edl(scores, target_clips, duration):
     return picked
 
 
-def _render_ranges(video, items, path):
+def _render_event(cancel_event=None):
+    """按任务冻结设备；上游已绑定时复用同一份选择、取消信号和执行记录。"""
+    if cancel_event is None:
+        cancel_event = threading.Event()
+    accel.bind(cancel_event)
+    return cancel_event
+
+
+def _render_ranges(video, items, path, cancel_event=None):
     """所有入口共用原时间基的半开区间；不通过 GOP 拷贝猜测首尾帧。"""
-    import threading
     from .track_video import render_track
-    render_track(os.path.abspath(video), items, path, threading.Event())
+    if cancel_event is None:
+        cancel_event = _render_event()
+    hw.check(cancel_event)
+    render_track(os.path.abspath(video), items, path, cancel_event)
+    hw.check(cancel_event)
 
 
-def render_clips(video, edl, out_dir):
+def render_clips(video, edl, out_dir, cancel_event=None):
     """分片与合集分别从原片按真实 PTS 渲染，避免拼接时复制接缝帧。"""
+    cancel_event = _render_event(cancel_event)
     os.makedirs(out_dir, exist_ok=True)
     clips = []
     for i, item in enumerate(edl):
         out = os.path.join(out_dir, f"clip_{i + 1:02d}.mp4")
-        _render_ranges(video, [item], out)
+        _render_ranges(video, [item], out, cancel_event)
         clips.append(out)
     comp = os.path.join(out_dir, "compilation.mp4")
-    _render_ranges(video, edl, comp)
+    _render_ranges(video, edl, comp, cancel_event)
     return {"clips": clips, "compilation": comp}
 
 
-def render_previews(video, edl, out_dir):
+def render_previews(video, edl, out_dir, cancel_event=None):
     """人审预览也只显示实际入选的帧；单段不可渲染时跳过。"""
+    cancel_event = _render_event(cancel_event)
     os.makedirs(out_dir, exist_ok=True)
     previews = []
     for i, item in enumerate(edl):
         out = os.path.join(out_dir, f"clip_{i + 1:02d}.mp4")
         try:
-            _render_ranges(video, [item], out)
+            _render_ranges(video, [item], out, cancel_event)
+        except (accel.DeviceError, InterruptedError):
+            raise
         except (OSError, RuntimeError):
+            hw.check(cancel_event)
             continue
         previews.append({"path": out, "start": item["start"], "end": item["end"],
                          "title": str(item.get("title", "")),

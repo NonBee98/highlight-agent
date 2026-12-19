@@ -32,60 +32,99 @@ from pathlib import Path
 _GPU_LOCK = Path("/mnt/e/cache/highlight_wemm/runtime/gpu.lock")
 
 
+class _TransNetUnavailable(Exception):
+    """只标记 CUDA 准入/分配故障，不能把坏输入或模型异常当作换卡理由。"""
+
+
+def _transnet_worker_init(parent, lease_fd):
+    if not sys.flags.isolated or not sys.flags.dont_write_bytecode or lease_fd < -1:
+        raise RuntimeError("智能镜头切进程未隔离")
+    if sys.platform == "linux":
+        import ctypes
+        if ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0) or os.getppid() != parent:
+            raise RuntimeError("智能镜头切父进程已退出或无法设置退出保护")
+    _check_visible(cpu=lease_fd == -1)
+    if lease_fd == -1:
+        return
+    import fcntl
+    os.set_inheritable(lease_fd, False)  # 不向后续解码进程传递
+    if (_GPU_LOCK.resolve(strict=True) != _GPU_LOCK or
+            not os.path.samestat(os.fstat(lease_fd), _GPU_LOCK.stat())):
+        raise RuntimeError("智能镜头切显卡锁不匹配")
+    fcntl.flock(lease_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 @contextmanager
-def _transnet_device(torch):
-    """仅在独立子进程中设置显存上限；纯 CPU 不依赖锁文件或 fcntl。"""
-    if not torch.cuda.is_available():
+def _transnet_device(torch, *, lease_fd=-1):
+    """仅在子进程设置单卡显存上限；CPU 路径不查询 CUDA。"""
+    if lease_fd == -1:
         yield "cpu"
         return
-
-    import fcntl
-    _GPU_LOCK.parent.mkdir(parents=True, exist_ok=True)
-    with _GPU_LOCK.open("a") as lease:
-        deadline = time.monotonic() + 600
-        while True:
-            try:
-                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("智能镜头切等待本地 GPU 超时")
-                time.sleep(.1)
-        # 给 CUDA 上下文、工作区和系统留余量。预算只约束本次 TransNetV2。
+    try:
+        _check_visible(torch.cuda)
         free, total = torch.cuda.mem_get_info(0)
         budget = min(4 * 1024 ** 3, free - 1024 ** 3)
         if budget < 512 * 1024 ** 2:
-            raise RuntimeError("智能镜头切可用显存不足，请释放显存后重试")
+            raise _TransNetUnavailable
         torch.cuda.set_per_process_memory_fraction(budget / total, device=0)
-        try:
-            yield "cuda"
-        finally:
-            torch.cuda.empty_cache()
+    except (RuntimeError, OSError, AttributeError, AssertionError):
+        raise _TransNetUnavailable from None
+    try:
+        yield "cuda:0"
+    finally:
+        torch.cuda.empty_cache()
 
 
-def _transnet_frames(video, threshold):
+def _transnet_frames(video, threshold, *, lease_fd=-1):
     import torch
-    with _transnet_device(torch) as device:
+    with _transnet_device(torch, lease_fd=lease_fd) as device:
         from transnetv2_pytorch import TransNetV2
-        model = TransNetV2().to(device).eval()
+        model = TransNetV2()
         try:
+            try:
+                model.to(device)
+            except RuntimeError:
+                if lease_fd >= 0:
+                    raise _TransNetUnavailable from None
+                raise
+            model.eval()
             with torch.no_grad():
                 shots = model.detect_scenes(video, threshold=threshold)
             return [float(s["start_frame"]) for s in (shots or [])[1:]
                     if s.get("start_frame", 0) > 0]
+        except RuntimeError as exc:
+            if lease_fd >= 0 and isinstance(exc, torch.cuda.OutOfMemoryError):
+                raise _TransNetUnavailable from None
+            raise
         finally:
             del model
 
 
-# 只运行独立的模型入口，不导入应用、配置或 UI。退出后才允许下一阶段启动。
+# 独立入口不导入 agent、配置或 UI；先验租约和设备掩码，再导入 torch。
 if __name__ == "__main__":
-    with redirect_stdout(sys.stderr):
-        frames = _transnet_frames(sys.argv[1], float(sys.argv[2]))
+    import runpy
+    _check_visible = runpy.run_path(str(Path(__file__).with_name("model_devices.py")))["check_visible"]
+    if len(sys.argv) == 3:  # 兼容原来的独立入口；没有租约只能在这个子进程使用 CPU。
+        parent, lease_fd = os.getppid(), -1
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    else:
+        parent, lease_fd = map(int, sys.argv[1:3])
+    try:
+        _transnet_worker_init(parent, lease_fd)
+    except (RuntimeError, OSError):
+        raise SystemExit(20) from None
+    try:
+        with redirect_stdout(sys.stderr):
+            frames = _transnet_frames(sys.argv[-2], float(sys.argv[-1]), lease_fd=lease_fd)
+    except _TransNetUnavailable:
+        raise SystemExit(21) from None
     print(json.dumps(frames, allow_nan=False))
     raise SystemExit(0)
 
+from . import acceleration as accel
 from . import tools as T
 from .config import RUNS_DIR
+from .model_devices import check_visible as _check_visible, model_devices
 
 # 预切片方式
 STRATEGIES = ["scene_cut", "keyframe_cut", "smart_cut", "motion_cut"]
@@ -98,25 +137,60 @@ def _check_cancel(cancel_event):
         raise InterruptedError("预处理已取消")
 
 
-def extract_transnet_cuts(video, threshold=0.5, *, cancel_event=None):
-    """沿用 detect_scenes 的起始帧 / fps；独立进程回收 CUDA 上下文和租约。"""
+@contextmanager
+def _transnet_lease(cancel_event):
+    import fcntl
+    _GPU_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    if _GPU_LOCK.resolve() != _GPU_LOCK:
+        raise accel.DeviceError("智能镜头切显卡锁路径异常")
+    with _GPU_LOCK.open("a") as lease:
+        deadline = time.monotonic() + 600
+        while True:
+            _check_cancel(cancel_event)
+            try:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("智能镜头切等待本地 GPU 超时")
+                time.sleep(.1)
+        # 父子共用同一打开文件描述，双方只关 FD，绝不提前 LOCK_UN。
+        yield lease.fileno()
+
+
+def _transnet_attempt(video, threshold, mask, cancel_event):
     _check_cancel(cancel_event)
     env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR", "LD_LIBRARY_PATH",
-                                     "CUDA_VISIBLE_DEVICES", "OMP_NUM_THREADS",
+                                     "OMP_NUM_THREADS",
                                      "OPENBLAS_NUM_THREADS", "SYSTEMROOT") if k in os.environ}
-    cmd = [sys.executable, "-I", "-B", os.path.abspath(__file__), video, str(threshold)]
-    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=True, errors="replace", env=env, start_new_session=True) as proc:
+    env.update(CUDA_VISIBLE_DEVICES=mask, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
+    with ExitStack() as stack:
+        # 最后才退父端租约，包含启动异常、取消、wait 和正常回收。
+        fd = -1
+        if mask:
+            try:
+                fd = stack.enter_context(_transnet_lease(cancel_event))
+            except (InterruptedError, TimeoutError):
+                raise
+            except OSError:
+                raise accel.DeviceError("智能镜头切无法取得显卡锁") from None
+        _check_cancel(cancel_event)
+        cmd = [sys.executable, "-I", "-B", os.path.abspath(__file__),
+               str(os.getpid()), str(fd), video, str(threshold)]
+        proc = stack.enter_context(subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, errors="replace", env=env, start_new_session=True,
+            pass_fds=(fd,) if fd >= 0 else ()))
         try:
             while True:
                 _check_cancel(cancel_event)
                 try:
-                    stdout, stderr = proc.communicate(timeout=.2)
+                    stdout, _ = proc.communicate(timeout=.2)
                     break
                 except subprocess.TimeoutExpired:
                     continue
         finally:
-            # 包括等待租约、解码和推理过程中的取消。只回收本次新建的进程组。
+            # 只回收本次新建的进程组。
             if proc.poll() is None:
                 try:
                     if os.name == "posix":
@@ -125,16 +199,35 @@ def extract_transnet_cuts(video, threshold=0.5, *, cancel_event=None):
                         proc.kill()
                 except ProcessLookupError:
                     pass
-                proc.wait()
+            proc.wait()
     _check_cancel(cancel_event)
+    if proc.returncode == 20:
+        raise accel.DeviceError("智能镜头切设备隔离启动失败")
+    if proc.returncode == 21 and mask:
+        raise _TransNetUnavailable
     if proc.returncode:
-        raise RuntimeError(f"智能镜头切失败：{stderr.strip()[-500:]}")
-    frames = json.loads(stdout)
-    if not frames:
-        return []
-    probe = T.probe_video(video)
-    fps = probe.get("fps") or 25.0
-    return sorted(set(round(frame / fps, 3) for frame in frames))
+        raise RuntimeError("智能镜头切失败，请检查本地模型、依赖和视频")
+    return json.loads(stdout)
+
+
+def extract_transnet_cuts(video, threshold=0.5, *, cancel_event=None):
+    """先取任务设备快照；沿用 detect_scenes 的起始帧 / fps。"""
+    _check_cancel(cancel_event)
+    for device, mask in model_devices(cancel_event):
+        try:
+            frames = _transnet_attempt(video, threshold, mask, cancel_event)
+        except _TransNetUnavailable:
+            _check_cancel(cancel_event)
+            continue
+        cuts = []
+        if frames:
+            fps = T.probe_video(video).get("fps") or 25.0
+            cuts = sorted(set(round(frame / fps, 3) for frame in frames))
+        _check_cancel(cancel_event)
+        if cancel_event is not None:
+            accel.note(cancel_event, "transnet", device)
+        return cuts
+    raise accel.DeviceError("智能镜头切所选显卡不可用或显存不足")
 
 # 固定产物目录（每次重跑先清空再生成，UI「送入剪辑」引用这里）
 PREPROCESS_DIR = os.path.join(RUNS_DIR, "preprocess_latest")
@@ -636,8 +729,10 @@ def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimu
                 features = extract(raw_path, [dict(c) for c in clips])
                 if len(features) != len(clips) or sum(f is not None for f in features) < 2:
                     raise ValueError("可供比较的片段特征不足")
+                if cancel_event is not None:
+                    accel.note(cancel_event, "mobile", accel.Device("cpu", "CPU", "cpu", -1))
             except Exception as exc:
-                if reporting or isinstance(exc, InterruptedError):
+                if reporting or isinstance(exc, (InterruptedError, accel.DeviceError)):
                     raise
                 fallback = f"{type(exc).__name__}: {exc}"
                 features = None
@@ -663,7 +758,7 @@ def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimu
                                merge_threshold=merge_threshold,
                                centers=load_centers if merge_encoder == "viclip" else None)
         except Exception as exc:
-            if reporting or isinstance(exc, InterruptedError):
+            if reporting or isinstance(exc, (InterruptedError, accel.DeviceError)):
                 raise
             fallback = f"{type(exc).__name__}: {exc}"
     _check_cancel(cancel_event)
@@ -724,6 +819,8 @@ def preprocess_video(video, run_dir=None, strategy="scene_cut",
         raise ValueError("参数矛盾：max_clip_d > 0 时，"
                          "min_clip_d 不能大于 max_clip_d")
     _check_cancel(cancel_event)
+    device_event = cancel_event if cancel_event is not None else threading.Event()
+    accel.bind(device_event)
     run_dir = prepare_preprocess_dir(run_dir)
 
     def report(frac, desc):
@@ -807,7 +904,7 @@ def preprocess_video(video, run_dir=None, strategy="scene_cut",
                 video, os.path.join(out_dir, "frames_scene"),
                 scene_threshold, extract_jpg=False)
         elif strategy == "smart_cut":
-            cut_pts = extract_transnet_cuts(video, threshold=smart_threshold, cancel_event=cancel_event)
+            cut_pts = extract_transnet_cuts(video, threshold=smart_threshold, cancel_event=device_event)
         else:
             cut_pts = M.motion_cuts(motion_result)
         _check_cancel(cancel_event)
@@ -824,7 +921,7 @@ def preprocess_video(video, run_dir=None, strategy="scene_cut",
     initial, clips, merge, note = _render_and_merge(
         video, cleaned_path, good, probe["has_audio"], initial, seams, min_clip_d, max_clip_d,
         report=report, merge_threshold=merge_threshold, merge_encoder=merge_encoder,
-        cancel_event=cancel_event)
+        cancel_event=device_event)
     _check_cancel(cancel_event)
     mode = "视觉合并" if merge["visual"] else "片长校验"
     message = f"{mode}完成：{len(initial)} → {len(clips)} 段，耗时 {merge['elapsed_ms']:.1f} ms"

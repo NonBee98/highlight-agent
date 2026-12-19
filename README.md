@@ -2,7 +2,9 @@
 
 把一段长视频剪成可逐片复查的时间轴。可以自己标记起止帧，也可以先按场景或关键帧切片，再让模型从当前剪辑轨选出高光。分析结果默认写入新轨道，方便对照、修剪和撤销。
 
-**1.0.0 源码版** · 浏览器界面与命令行 · 面向 Windows + WSL2。仓库不含模型权重、视频素材、历史工程或打包好的运行环境。
+**1.1.0 源码版** · 浏览器界面与命令行 · WSL2 / Linux x86-64 · Python 3.12
+
+[直接安装](#直接安装) · [第一次剪辑](#用时间轴剪第一条视频) · [命令行](#命令行) · [可选模型](#可选模型) · [项目结构](#项目结构)
 
 | 你想做什么 | 从哪里开始 | 是否需要模型 |
 | --- | --- | --- |
@@ -11,21 +13,38 @@
 | 判断相邻镜头能否合并 | 预处理设置中的「合并模型」 | MobileNet 或 ViCLIP |
 | 按事件筛选高光 | 选中有切片的剪辑轨，运行「高级处理」 | 本地 WeMM 或自行配置的云端服务 |
 
-## 启动源码版
+## 直接安装
 
-在 **WSL2 的 x86-64 Linux 终端**中操作，准备 Python 3.12、`venv`、Git，以及能从 `PATH` 调用的 `ffmpeg` 和 `ffprobe`。建议使用带 `libx264` 和 AAC 编码器的 FFmpeg 9 系列。只使用命令行时不需要启动 Web 服务。
+在 **WSL2 的 x86-64 Linux 终端**中操作。已有 Python 3.12 虚拟环境、pip 和 Git 时，激活环境后执行：
+
+```sh
+python -m pip install git+https://github.com/NonBee98/highlight-agent.git
+highlight-agent
+```
+
+打开 [http://127.0.0.1:7860/](http://127.0.0.1:7860/)。`highlight-agent` 启动浏览器界面，`highlight` 是独立的命令行工具。程序只监听本机回环地址，不要通过反向代理或端口转发对外开放。
+
+基础安装会拉取 Python 依赖和 [FFmpeg、ffprobe 离线工具包](https://pypi.org/project/portable-ffmpeg-full/)，不用再手动配置系统 `PATH`。首次处理媒体时会解压工具。基础安装不包含 CUDA、模型权重或示例视频，手工剪辑无需 API 密钥。安装来源是本仓库，不是 PyPI 上的同名项目。
+
+### 没有虚拟环境，或打算修改源码
+
+准备 Python 3.12、`venv`、pip 和 Git。安装脚本会在仓库中创建 `.venv`，不改系统 Python。
 
 ```sh
 git clone https://github.com/NonBee98/highlight-agent.git
 cd highlight-agent
-ffmpeg -version
-ffprobe -version
-python3.12 -m venv .venv
-.venv/bin/python -m pip install --only-binary=:all: -r requirements.txt
-.venv/bin/python app.py
+bash scripts/install.sh
+source .venv/bin/activate
+highlight-agent
 ```
 
-打开 [http://127.0.0.1:7860/](http://127.0.0.1:7860/)。服务默认只监听本机回环地址，不要通过反向代理或端口转发对外开放。手工编辑、场景切片、按关键帧切片和渲染都不需要大语言模型。可选的智能镜头切片另需在主环境安装 `transnetv2-pytorch` 和匹配的 PyTorch。
+已在源码根目录并激活虚拟环境时，也可直接 `python -m pip install .`。开发时用 `python -m pip install -e .`，修改 Python 文件后重启即可。只用命令行时不需要启动 Web 服务。
+
+### 界面与设备
+
+- 首次启动不需要显卡。没有安装智能镜头切片依赖时，默认按场景变换切，已有的有效选择会保留。
+- 在 **设置 → 通用 → 加速设备** 选择自动、指定显卡或 CPU。自动模式优先用各阶段支持的 GPU，不可用时可用 CPU。任务启动后不会跟随下拉框切换。指定卡失效时不换到另一张卡。预处理的部分步骤和 MobileNet 仍使用 CPU，硬件编码不代表模型已启用 GPU。
+- 界面按原版网页缩放 125% 的显示大小适配。时间轴上左右滚轮或 Shift 加纵向滚轮用于平移，普通纵向滚轮缩放时间轴。
 
 ## 用时间轴剪第一条视频
 
@@ -39,15 +58,17 @@ python3.12 -m venv .venv
 
 ## 命令行
 
-在仓库根目录运行以下命令。把 `input.mp4` 换成本地视频路径。输出目录必须已存在，输出文件不能已存在。成功时标准输出为一行 JSON，失败时从标准错误读取原因。
+激活安装时的虚拟环境后，可以在任意目录操作。把 `input.mp4` 换成本地视频路径。输出目录必须已存在，输出文件不能已存在。处理成功时标准输出为一行 JSON，失败时从标准错误读取原因。
+
+用 `highlight devices` 查看设备。渲染命令可加 `--device cpu` 强制使用 CPU，或把 `cpu` 替换为设备列表中的 `key`。省略时默认自动选择。
 
 ### 直接按时间段剪辑
 
 以下示例使用一条至少 4 秒的视频，保留开头 1.5 秒和第 3 秒到第 4 秒之间的画面。单位为秒，包含起点、不含终点。多个区间按时间排列，不能交叠。
 
 ```sh
-.venv/bin/python highlight_cli.py probe input.mp4
-.venv/bin/python highlight_cli.py render input.mp4 --range 0:1.5 --range 3:4 -o sample.mp4
+highlight probe input.mp4
+highlight render input.mp4 --range 0:1.5 --range 3:4 -o sample.mp4
 ```
 
 ### 先切片，再按剪点渲染
@@ -55,8 +76,8 @@ python3.12 -m venv .venv
 `preprocess` 按场景变换切片，生成净片和可编辑的 JSON 剪点表。可从 `cuts.json` 的 `clips` 数组删除不想保留的区间，然后渲染。**务必使用同一次生成的 `clean.mp4`**：如果原片开头删掉了几秒黑屏，净片的第 0 秒就不再是原片的第 0 秒。
 
 ```sh
-.venv/bin/python highlight_cli.py preprocess input.mp4 -o clean.mp4 --edl cuts.json
-.venv/bin/python highlight_cli.py render clean.mp4 --edl cuts.json -o highlights.mp4
+highlight preprocess input.mp4 -o clean.mp4 --edl cuts.json
+highlight render clean.mp4 --edl cuts.json -o highlights.mp4
 ```
 
 ### 自动选片
@@ -64,11 +85,11 @@ python3.12 -m venv .venv
 先查看参数。第二条命令需要完成下方的 WeMM 配置；如果没有片段入选，不会生成空视频。
 
 ```sh
-.venv/bin/python highlight_cli.py auto --help
-.venv/bin/python highlight_cli.py auto input.mp4 --wemm -o auto.mp4
+highlight auto --help
+highlight auto input.mp4 --wemm -o auto.mp4
 ```
 
-命令行的云端模式需要显式指定 `--allow-cloud`。通过 `--provider` 选择服务商，用服务商对应的环境变量或 `--key-stdin` 提供密钥。`--wemm` 与 `--allow-cloud` 不能同时使用。云端服务会收到采样画面和文本，可能产生费用。只处理有权使用的素材，不要在命令行参数、日志或仓库中粘贴密钥。服务商配置见 [agent/config.py](agent/config.py)。
+命令行的云端模式需要显式指定 `--allow-cloud`。通过 `--provider` 选择服务商，用服务商对应的环境变量或 `--key-stdin` 提供密钥。`--wemm` 与 `--allow-cloud` 不能同时使用。云端服务会收到采样画面和文本，可能产生费用。只处理有权使用的素材，不要在命令行参数、日志或仓库中粘贴密钥。服务商配置见 [agent/config.py](src/highlight_agent/agent/config.py)。
 
 ## 可选模型
 
@@ -76,22 +97,62 @@ python3.12 -m venv .venv
 
 | 功能 | 模型及位置 |
 | --- | --- |
-| 相邻切片快速合并 | MobileNetV3-Small 特征，`assets/shot_features.onnx`。仓库内 `mobile_graph.bin` 是转换所需的图结构，不是模型权重。 |
+| 相邻切片快速合并 | MobileNetV3-Small，保存在应用数据目录的 `assets/shot_features.onnx`。仓库里的 `mobile_graph.bin` 只是转换用的图结构。 |
 | 精细合并 | [ViCLIP-B/16](https://huggingface.co/OpenGVLab/ViCLIP-B-16-hf)，`/mnt/e/cache/highlight_viclip_runtime`。只在可合并候选通过边界检查后才调用。 |
 | 本地高级处理 | [WeMM-Video-2B](https://huggingface.co/tencent/WeMM-Video-2B)，`/mnt/e/models/WeMM-Video-2B`。 |
 
-ViCLIP 和 WeMM 使用仓库下独立的 `.venv-wemm` 和固定的 E 盘目录，需要 `/mnt/e` 可写并安装 `libseccomp.so.2`。WeMM 还需要支持 BF16 的 NVIDIA GPU、可用的 WSL2 GPU 驱动和匹配的 CUDA 运行库。以下示例适用于驱动支持 CUDA 12.9 的环境：
+**按需安装本地推理环境。** ViCLIP 和 WeMM 使用独立的 Python 环境，避免和界面依赖冲突。安装脚本面向 WSL2，需要 `/mnt/e` 可写和 `libseccomp.so.2`。检测到兼容 CUDA 12.9 且支持原生 BF16 的 NVIDIA 显卡时优先安装 CUDA 版，否则安装 CPU 版。可加 `--cpu` 指定 CPU 运行库。基础剪辑不需要此步骤。在源码根目录执行：
 
 ```sh
-python3.12 -m venv .venv-wemm
-.venv-wemm/bin/python -m pip install --only-binary=:all: --index-url https://download.pytorch.org/whl/cu129 torch==2.10.0 torchvision==0.25.0
-.venv-wemm/bin/python -m pip install --only-binary=:all: -r requirements-wemm.txt
+bash scripts/install-ai.sh
 ```
 
-ViCLIP 还需要下面两个依赖。只对空的 `vendor` 目录执行一次，不要混装其他版本。
+该脚本只安装推理依赖，模型权重仍需在界面中自行选择安装。智能镜头切片是另一项可选功能，需要在主环境中另装 `transnetv2-pytorch` 和匹配的 PyTorch。
+
+## 项目结构
+
+```text
+highlight-agent/
+├── pyproject.toml               包信息、构建配置、两个命令行入口
+├── requirements.txt             基础依赖
+├── requirements-wemm.txt        独立推理环境的依赖
+├── scripts/
+│   ├── install.sh               创建虚拟环境并安装编辑器
+│   └── install-ai.sh            按需安装本地推理依赖
+├── src/highlight_agent/
+│   ├── entrypoints.py           启动界面与命令行
+│   ├── app.py                   Gradio 界面与任务调度
+│   ├── highlight_cli.py         参数检查、批处理与文件输出
+│   ├── nle_assets.py            时间轴交互和样式
+│   ├── ui_scale.py              网页缩放和紧凑布局
+│   ├── clip_gallery.py          切片缩略图
+│   ├── scene_ui.py              场景分析与剪辑轨衔接
+│   ├── weight_manager.py        模型下载和完整性校验
+│   ├── agent/
+│   │   ├── acceleration.py      设备枚举与任务选卡
+│   │   ├── hardware_video.py    视频编码与设备校验
+│   │   ├── preprocess.py        质量筛选与切片
+│   │   ├── shot_merge.py        相邻切片合并
+│   │   ├── scene_highlight.py   场景识别、主片选择与复核
+│   │   ├── scene_backend.py     本地和云端模型调用
+│   │   ├── project_store.py     工程存取
+│   │   └── track_video.py       按剪点渲染成片
+│   └── assets/                  内置图标与模型转换图结构
+├── tests/                       安装与剪辑冒烟测试
+└── THIRD_PARTY_NOTICES.txt      第三方图标声明
+```
+
+代码入口：[界面](src/highlight_agent/app.py) · [CLI](src/highlight_agent/highlight_cli.py) · [预处理](src/highlight_agent/agent/preprocess.py) · [选片](src/highlight_agent/agent/scene_highlight.py) · [渲染](src/highlight_agent/agent/track_video.py)
+
+**数据和代码分开。** 默认数据目录为 `~/.local/share/highlight-agent`。启动前可将 `HIGHLIGHT_HOME` 指向可写的绝对路径。已有独立推理环境时，可以用 `HIGHLIGHT_WEMM_PYTHON` 指定它的 Python 解释器绝对路径。不要把工程、密钥或权重放进 `site-packages`。从旧源码布局升级时，保留原来的工作目录和工程媒体，新版不会自动搬移这些文件。
+
+## 安装验证
+
+在源码根目录激活虚拟环境，运行下列命令。界面脚本测试需要 Node.js；未安装时会跳过这部分测试，编辑器本身不需要 Node.js。
 
 ```sh
-.venv-wemm/bin/python -m pip install --only-binary=:all: --no-deps --target /mnt/e/cache/highlight_viclip_runtime/vendor einops==0.8.1 timm==1.0.22
+python -m pip check
+python -m unittest discover -s tests -v
 ```
 
 ## 常见问题
@@ -100,15 +161,8 @@ ViCLIP 还需要下面两个依赖。只对空的 `vendor` 目录执行一次，
 | --- | --- |
 | 预处理没有调用 ViCLIP | 先看日志。没有满足片长和边界条件的相邻候选时，不需要运行视觉模型。 |
 | 视频能导入，但预览无法播放 | 确认浏览器支持视频和音频编码，试用 H.264 + AAC 的 MP4。 |
-| 导出报错 | 确认 `ffmpeg`、`ffprobe` 在同一终端可执行，输出目录可写，文件系统支持硬链接。命令行输出文件请使用新名字。 |
+| 找不到 `highlight` | 激活安装时的虚拟环境。运行 `python -m pip show highlight-agent` 检查安装位置。 |
+| 导出报错 | 确认虚拟环境可写、输出目录可写且文件系统支持硬链接。命令行输出文件请使用新名字。 |
 | 保存的工程找不到素材 | 检查 `.hproj` 旁边的 `project_media/` 是否完整，里面的目录和文件名是否保持原样。 |
-
-## 源码入口
-
-- [app.py](app.py) 和 [nle_assets.py](nle_assets.py)：浏览器界面、时间轴交互与任务调度。
-- [highlight_cli.py](highlight_cli.py)：命令行参数、剪点检查和输出文件管理。
-- [agent/preprocess.py](agent/preprocess.py) 和 [agent/shot_merge.py](agent/shot_merge.py)：质量筛选、切片与相邻片合并。
-- [agent/scene_highlight.py](agent/scene_highlight.py) 和 [agent/scene_backend.py](agent/scene_backend.py)：场景分析与模型调用。
-- [agent/project_store.py](agent/project_store.py) 和 [agent/track_video.py](agent/track_video.py)：工程存取与剪辑轨渲染。
 
 下载前请阅读各模型、依赖及媒体工具的许可和使用条件。图标声明见 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)。

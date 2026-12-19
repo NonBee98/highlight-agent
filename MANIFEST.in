@@ -1,0 +1,7 @@
+include README.md THIRD_PARTY_NOTICES.txt
+include requirements.txt requirements-wemm.txt
+include app.py highlight_cli.py
+include scripts/install.sh scripts/install-ai.sh
+include tests/test_package.py
+include src/highlight_agent/assets/icons/*.svg
+include src/highlight_agent/assets/mobile_graph.bin

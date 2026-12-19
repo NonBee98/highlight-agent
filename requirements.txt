@@ -1,4 +1,4 @@
-# Python 3.12, WSL2 x86-64. Install ffmpeg and ffprobe on PATH separately.
+# Python 3.12, WSL2/Linux x86-64. Includes offline FFmpeg and ffprobe.
 av==19.1.0
 fastapi==0.165.0
 gradio==6.32.0
@@ -7,4 +7,5 @@ numpy==2.5.5
 openai==3.61.0
 opencv-python-headless==5.1.0.95
 pillow==13.0.0
+portable-ffmpeg-full==0.5.0
 uvicorn==0.55.0

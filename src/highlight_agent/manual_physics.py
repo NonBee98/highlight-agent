@@ -4,8 +4,8 @@ import threading
 from bisect import bisect_right
 from collections import OrderedDict
 
-import scene_ui
-from agent import scene_physics
+from . import scene_ui
+from .agent import scene_physics
 
 
 _CACHE_LIMIT = 1024

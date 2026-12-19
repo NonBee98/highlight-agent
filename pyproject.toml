@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "highlight-agent"
+version = "1.1.0"
+description = "Local video editing and highlight selection for WSL2 and Linux x86-64"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+license-files = ["THIRD_PARTY_NOTICES.txt"]
+classifiers = [
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Video :: Non-Linear Editor",
+]
+dynamic = ["dependencies"]
+
+[project.scripts]
+highlight = "highlight_agent.entrypoints:cli"
+highlight-agent = "highlight_agent.entrypoints:gui"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+packages = ["highlight_agent", "highlight_agent.agent"]
+include-package-data = false
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements.txt"]}
+
+[tool.setuptools.package-data]
+highlight_agent = ["assets/icons/*.svg", "assets/mobile_graph.bin"]

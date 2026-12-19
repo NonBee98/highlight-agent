@@ -5,9 +5,11 @@ from pathlib import Path
 
 import numpy as np
 
+from .config import ROOT_DIR
+
 
 # MobileNetV3-Small ImageNet，去掉分类头。输出全局平均池化的 576 维特征。
-_MODEL = Path(__file__).resolve().parents[1] / 'assets' / 'shot_features.onnx'
+_MODEL = Path(ROOT_DIR) / 'assets' / 'shot_features.onnx'
 _SHA = '3308ff3e78f0219ebd5432f4bbf7ebf182d4750478f695c9f5df32842b20ccc9'
 _SHAPE = (96, 160, 3)
 _BYTES = math.prod(_SHAPE)

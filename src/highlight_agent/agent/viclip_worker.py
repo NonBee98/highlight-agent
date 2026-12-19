@@ -1,4 +1,5 @@
 """ViCLIP 离线视觉塔。仅由 viclip_runtime 通过 .venv-wemm/bin/python -IB 启动。"""
+from contextlib import nullcontext
 import ctypes
 import errno
 import fcntl
@@ -6,6 +7,7 @@ import hashlib
 import os
 from pathlib import Path
 import resource
+import runpy
 import signal
 import struct
 import sys
@@ -20,6 +22,7 @@ _VISION_SHA = 'd4098f7dce2b572cdab8c02feb4e325e5e1f0891a4243dff5f5ea109c8ff04fd'
 # viclip_vision.py + einops 0.8.1 / timm 1.0.22 的全部 .py，按相对路径排序。
 _SOURCE_SHA = '5074eb19dcb6aca03c73395ab16752a9d117cf9780d59400e4bb4f7df7c08b3c'
 _BUDGET = 3_000_000_000
+_check_visible = runpy.run_path(str(Path(__file__).with_name('model_devices.py')))['check_visible']
 
 
 def _isolate(parent, lock):
@@ -28,8 +31,9 @@ def _isolate(parent, lock):
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     if not sys.flags.isolated or not sys.flags.dont_write_bytecode:
         raise RuntimeError
-    if os.environ.get('CUDA_VISIBLE_DEVICES') != ('0' if lock >= 0 else ''):
+    if lock < -1:
         raise RuntimeError
+    _check_visible(cpu=lock == -1)
     if lock >= 0:
         if _LOCK.resolve(strict=True) != _LOCK or not os.path.samestat(os.fstat(lock), _LOCK.stat()):
             raise RuntimeError
@@ -167,31 +171,37 @@ def _load(code, weights):
                 any(t.dtype != torch.float32 for t in state.values())):
             raise ValueError
         model.load_state_dict(state, strict=True)
-    if code in sys.path or torch.cuda.is_initialized():
+    if code in sys.path or (os.environ['CUDA_VISIBLE_DEVICES'] and torch.cuda.is_initialized()):
         raise RuntimeError
     return model.eval()
 
 
 def _preflight():
-    """先看整卡（含其它进程），没把握容纳上下文、分配器和额外开销就不初始化 CUDA。"""
+    """NVML 不受 CUDA_VISIBLE_DEVICES 重排影响，必须按完整 UUID 查询所选整卡。"""
+    target = _check_visible().encode('ascii')
     nv = ctypes.CDLL('libnvidia-ml.so.1')
     if nv.nvmlInit_v2():
         raise RuntimeError
     try:
         device = ctypes.c_void_p()
+        identity = ctypes.create_string_buffer(96)
         memory = (ctypes.c_uint64 * 3)()  # nvmlMemory_t: total, free, used
-        if (nv.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(device)) or
+        if (nv.nvmlDeviceGetHandleByUUID(target, ctypes.byref(device)) or
+                nv.nvmlDeviceGetUUID(device, identity, len(identity)) or
+                identity.value.lower() != target.lower() or
                 nv.nvmlDeviceGetMemoryInfo(device, ctypes.byref(memory))):
             raise RuntimeError
         total, free, used = memory
-        if max(used, total - free) >= 5_350_000_000 or free < _BUDGET + 1_650_000_000:
+        if (free > total or max(used, total - free) >= 5_350_000_000
+                or free < _BUDGET + 1_650_000_000):
             raise RuntimeError
     finally:
         nv.nvmlShutdown()
 
 
 def _configure(cuda):
-    if cuda.device_count() != 1 or not cuda.is_bf16_supported(including_emulation=False):
+    _check_visible(cuda)
+    if not cuda.is_bf16_supported(including_emulation=False):
         raise RuntimeError
     total = cuda.get_device_properties(0).total_memory
     # 分数接口有浮点舍入，向下多留一页；绝不向上放宽字节上限。
@@ -202,12 +212,16 @@ def _configure(cuda):
     _headroom(cuda)
 
 
+class _GPUUnavailable(Exception):
+    pass
+
+
 def _headroom(cuda):
     free, total = cuda.mem_get_info(0)
     left = _BUDGET - cuda.memory_reserved(0)
     if (left < 0 or free < left + 750_000_000 or total - free + left >= 9_250_000_000
             or cuda.max_memory_reserved(0) > _BUDGET):
-        raise RuntimeError
+        raise _GPUUnavailable
 
 
 def _encode(model, pixels, device, mean, std):
@@ -224,13 +238,19 @@ def _serve(model, fd, gpu, output):
     import numpy as np
     import torch
     device = 'cuda:0' if gpu else 'cpu'
-    if gpu:
-        _preflight()
-        _configure(torch.cuda)
-    model.to(device)
-    mean = torch.tensor([.485, .456, .406], device=device)
-    std = torch.tensor([.229, .224, .225], device=device)
-    with torch.inference_mode(), torch.autocast('cuda', dtype=torch.bfloat16, enabled=gpu):
+    try:
+        if gpu:
+            _preflight()
+            _configure(torch.cuda)
+        model.to(device)
+        mean = torch.tensor([.485, .456, .406], device=device)
+        std = torch.tensor([.229, .224, .225], device=device)
+    except (RuntimeError, OSError, AttributeError, AssertionError):
+        if gpu:
+            raise _GPUUnavailable from None
+        raise
+    precision = torch.autocast('cuda', dtype=torch.bfloat16) if gpu else nullcontext()
+    with torch.inference_mode(), precision:
         while request := sys.stdin.buffer.read(1):
             n = request[0]
             if not 1 <= n <= 4:
@@ -240,13 +260,16 @@ def _serve(model, fd, gpu, output):
                 raise ValueError
             if gpu:
                 _headroom(torch.cuda)
-            vectors = _encode(model, pixels, device, mean, std)
+            try:
+                vectors = _encode(model, pixels, device, mean, std)
+            except RuntimeError as exc:
+                if gpu and isinstance(exc, torch.cuda.OutOfMemoryError):
+                    raise _GPUUnavailable from None
+                raise
             if gpu:
                 _headroom(torch.cuda)
                 peaks = torch.cuda.max_memory_allocated(0), torch.cuda.max_memory_reserved(0)
             else:
-                if torch.cuda.is_initialized():
-                    raise RuntimeError
                 peaks = 0, 0
             output.write(struct.pack('<QQ', *peaks))
             output.write(vectors.tobytes())
@@ -255,7 +278,7 @@ def _serve(model, fd, gpu, output):
 
 def _main():
     # 错误只用退出码传递，库输出和异常信息不进入应用。GPU 失败必须等进程退出，
-    # 由父进程重新拉起仅 CPU 的同一视觉塔，不能留着 CUDA 上下文继续推理。
+    # 自动模式由父进程重启同一视觉塔，不能留着 CUDA 上下文继续推理。
     stage = 20
     try:
         parent, fd, lock = map(int, sys.argv[1:])
@@ -278,7 +301,7 @@ def _main():
                     verified = pool.submit(_snapshot, code, weights)
                     stage = 23
                     import torch
-                    if torch.cuda.is_initialized():
+                    if lock >= 0 and torch.cuda.is_initialized():
                         raise RuntimeError
                     stage = 22
                     source, checkpoint = verified.result()
@@ -287,10 +310,8 @@ def _main():
             stage = 24
             try:
                 _serve(model, fd, lock >= 0, output)
-            except (RuntimeError, OSError, AttributeError, AssertionError):
-                if lock >= 0:
-                    return 21
-                raise
+            except _GPUUnavailable:
+                return 21
         return 0
     except Exception:
         return stage

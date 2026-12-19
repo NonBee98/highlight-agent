@@ -12,6 +12,7 @@ from datetime import datetime
 
 from openai import OpenAI
 
+from . import acceleration as accel
 from . import tools as T
 from .config import (RUNS_DIR, get_api_key, get_base_url, get_model,
                      cheap_available, get_cheap_api_key,
@@ -71,7 +72,7 @@ class HighlightAgent:
                  cancel_event=None):
         self.auto = auto
         # build69：项目关闭即取消——步骤边界检查，LLM 单次调用不可中断
-        self._cancel = cancel_event
+        self._cancel = T._render_event(cancel_event)
         self.run_id = run_id or datetime.now().strftime("%Y%m%d_%H%M%S")
         self.run_dir = os.path.join(runs_dir, self.run_id)
         os.makedirs(self.run_dir, exist_ok=True)
@@ -969,7 +970,11 @@ class HighlightAgent:
             try:
                 previews = T.render_previews(
                     c["render_video"], c["edl"],
-                    os.path.join(self.run_dir, "previews"))
+                    os.path.join(self.run_dir, "previews"), cancel_event=self._cancel)
+            except (accel.DeviceError, InterruptedError) as e:
+                self.state = "error"
+                yield self._emit({"type": "error", "message": str(e)})
+                return
             except Exception as e:
                 previews = []
                 yield self._emit({"type": "error",
@@ -1006,7 +1011,7 @@ class HighlightAgent:
                                    {"clips": len(c["edl"])})
             t0 = time.time()
             r = T.render_clips(c["render_video"], c["edl"],
-                               os.path.join(self.run_dir, "clips"))
+                               os.path.join(self.run_dir, "clips"), cancel_event=self._cancel)
             c["clips"], c["compilation"] = r["clips"], r["compilation"]
             yield self._step_done("render", "render_clips",
                                   {"clips": len(r["clips"])}, t0)

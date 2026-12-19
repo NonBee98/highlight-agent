@@ -3,9 +3,10 @@ NLE_JS：时间轴全部交互 JS（r-string，含反斜杠正则，勿改普通
 NLE_CSS：深色主题 CSS。NLE_HEAD 仍在 app.py 组装（依赖 _svg/TRANSPORT_HTML）。
 改动这里的字符串与改 app.py 内联完全等价。"""
 
-from editor_dialog import EDITOR_DIALOG_CSS, EDITOR_DIALOG_JS
-from clip_gallery import GALLERY_CSS, GALLERY_JS
-from project_ui import PROJECT_CSS, PROJECT_JS
+from .editor_dialog import EDITOR_DIALOG_CSS, EDITOR_DIALOG_JS
+from .clip_gallery import GALLERY_CSS, GALLERY_JS
+from .project_ui import PROJECT_CSS, PROJECT_JS
+from .ui_scale import with_ui_scale
 
 NLE_JS = r"""
 window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
@@ -307,38 +308,80 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
   }
   // 外尺和轨道共用时间坐标；只有内层格线吸附在视口上。缩放、平移只换读数。
   var rulerViewport, activeRuler, rulerScroll = 0, deferredScroll;
+  var rulerLayout, rulerFrame = false;
   var rulerResize = typeof ResizeObserver === 'function' ? new ResizeObserver(refreshRuler) : null;
   function refreshRuler() {
     var w = q('.tl-wrap');
     if (w) renderRuler(w);
   }
   window.addEventListener('resize', refreshRuler);
+  // 滚轮和原生滚动条共用一帧。target 保留触控板的小数位，读数用浏览器实际落点。
+  function rulerTarget() { return rulerFrame && rulerLayout ? rulerLayout.target : rulerScroll; }
+  function queueRulerScroll() {
+    if (rulerFrame) return;
+    rulerFrame = true;
+    if (window.requestAnimationFrame) window.requestAnimationFrame(flushRulerScroll);
+    else flushRulerScroll();
+  }
+  function flushRulerScroll() {
+    rulerFrame = false;
+    var view = rulerLayout, vp = rulerViewport;
+    if (!view || vp.isConnected === false) return;
+    if (view.target !== rulerScroll) {
+      hideHover();  // 排帧后到落点前，鼠标可能又在旧坐标上触发了悬浮
+      vp.scrollLeft = view.target;
+      rulerScroll = vp.scrollLeft;
+    }
+    if (view.painted !== rulerScroll) paintRulerLabels(view);
+  }
   document.addEventListener('scroll', function (e) {
-    if (e.target === rulerViewport) refreshRuler();
+    if (e.target !== rulerViewport || !rulerLayout) return;
+    var left = rulerViewport.scrollLeft;
+    if (left === rulerScroll) return;  // 自己平移或缩放产生的 scroll 回声
+    rulerLayout.target = rulerScroll = left;
+    editScrollLeft = 0;
+    queueRulerScroll();
   }, true);
-  function renderRuler(w) {
+  function panRuler(vp, delta, mode) {
+    var view = rulerLayout;
+    if (!view || vp !== rulerViewport || !view.max) return;
+    // 左栏定位等也能改变 scrollLeft，其原生通知可能还没送达。
+    if (!rulerFrame && vp.scrollLeft !== rulerScroll) view.target = rulerScroll = vp.scrollLeft;
+    var pixels = delta * (mode === 1 ? 16 : mode === 2 ? view.page : 1);
+    var next = Math.max(0, Math.min(view.max, view.target + pixels));
+    if (next === view.target && view.painted === rulerScroll) return;
+    view.target = next;
+    editScrollLeft = 0;
+    queueRulerScroll();
+  }
+  function renderRuler(w, positioned) {
     var ruler = q('.tl-ruler', w), vp = q('.tl-vp', w);
     if (!ruler || !vp) return;
+    var target = !positioned && vp === rulerViewport ? rulerTarget() : rulerScroll;
     if (vp !== rulerViewport && rulerResize) {
       rulerResize.disconnect();
       rulerResize.observe(vp);
     }
     rulerViewport = vp; activeRuler = ruler;
     var width = vp.getBoundingClientRect().width, full = ruler.getBoundingClientRect().width;
-    if (!(width > 0 && full > 0)) return;
+    if (!(width > 0 && full > 0)) { rulerLayout = null; return; }
     // Gradio 隐藏挂载时浏览器不接受 scrollLeft，等有布局再恢复一次。
     if (deferredScroll && deferredScroll.vp === vp) vp.scrollLeft = deferredScroll.left;
     deferredScroll = null;
-    var d = dur(w), gaps = d > 0 ? Math.max(1, Math.floor(width / 104)) : 0;
-    rulerScroll = vp.scrollLeft;
-    // 视口和轨道实宽可含小数，滚动条极值则有取整误差；最右一格对齐片尾。
-    var last = Math.max(0, full - width);
-    var left = rulerScroll >= vp.scrollWidth - vp.clientWidth ? last : Math.max(0, Math.min(rulerScroll, last));
-    var start = d * left / full, end = left === last ? d : d * (left + width) / full;
-    var step = gaps ? (end - start) / gaps : 0;
-    var digits = step > 0 && step < .001 ? Math.min(9, Math.ceil(-Math.log10(step))) : 3;
-    var scale = q('.tl-ruler-scale', ruler);
-    if (!scale || scale.children.length !== gaps + 1) {
+    var d = dur(w), gaps = d > 0 ? Math.max(1, Math.floor(width / (104 * nleUiScale))) : 0;
+    var scale = q('.tl-ruler-scale', ruler), view = rulerLayout;
+    var build = !scale || scale.children.length !== gaps + 1;
+    var page = vp.clientWidth, max = Math.max(0, vp.scrollWidth - page), offset = vp.scrollLeft;
+    // 网页倍率改变后，保留横滚到的时间位置，而不是沿用旧视口的 CSS 像素数。
+    if (!positioned && view && view.scale === scale && view.ui !== nleUiScale) {
+      target = Math.min(max, target * full / view.full);
+    }
+    if (!build && view && view.ui === nleUiScale && view.scale === scale && view.width === width && view.full === full
+        && view.d === d && view.max === max && offset === rulerScroll) return;
+    // 刚好遇到改尺寸或局部换尺，不能丢掉已接收但还没来得及画的平移。
+    if (target !== rulerScroll) { vp.scrollLeft = target; offset = vp.scrollLeft; }
+    rulerScroll = offset;
+    if (build) {
       scale = document.createElement('div');
       scale.className = 'tl-ruler-scale';
       for (var i = 0; i <= gaps; ++i) {
@@ -348,10 +391,23 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
         mark.appendChild(document.createElement('span'));
         scale.appendChild(mark);
       }
-      ruler.replaceChildren(scale);
     }
     var pixels = Number(width.toFixed(3)) + 'px';
     if (scale.style.width !== pixels) scale.style.width = pixels;
+    rulerLayout = {scale, width, full, d, gaps, max, page, target:offset, ui:nleUiScale};
+    paintRulerLabels(rulerLayout);
+    // 先在离线节点上填好读数，只产生一次挂载通知。
+    if (build) ruler.replaceChildren(scale);
+  }
+  function paintRulerLabels(view) {
+    var {scale, width, full, d, gaps, max} = view;
+    view.painted = rulerScroll;
+    // 视口和轨道实宽可含小数，滚动条极值则有取整误差；最右一格对齐片尾。
+    var last = Math.max(0, full - width);
+    var left = rulerScroll >= max ? last : Math.max(0, Math.min(rulerScroll, last));
+    var start = d * left / full, end = left === last ? d : d * (left + width) / full;
+    var step = gaps ? (end - start) / gaps : 0;
+    var digits = step > 0 && step < .001 ? Math.min(9, Math.ceil(-Math.log10(step))) : 3;
     for (var j = 0; j <= gaps; ++j) {
       var label = scale.children[j].firstElementChild;
       var t = j === gaps ? end : start + step * j;
@@ -388,11 +444,11 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
     img.style.display = src ? 'block' : 'none';
     canvas.style.display = 'none';
     hoverEl.style.display = src ? 'block' : 'none';
-    hoverEl.style.left = Math.max(8, Math.min(innerWidth - 186, x - 86)) + 'px';
+    hoverEl.style.left = Math.max(8 * nleUiScale, Math.min(innerWidth - 186 * nleUiScale, x - 86 * nleUiScale)) + 'px';
     // 缩略图始终在标尺上方，不能压住切片右上角的删除按钮或图钉。
     var ruler = q('.tl-ruler',w);
     var top = ruler && ruler.getBoundingClientRect ? ruler.getBoundingClientRect().top : y;
-    hoverEl.style.top = Math.max(8, Math.min(y, top) - 145) + 'px';
+    hoverEl.style.top = Math.max(8 * nleUiScale, Math.min(y, top) - 145 * nleUiScale) + 'px';
     // 先给稀疏缩略图，指针停稳后才对独立的静音解码器 seek。主视频不动。
     if (!url || !monitor.readyState || Math.abs(monitor.duration - dur(w)) > .15) return;
     hoverTimer = setTimeout(function () {
@@ -420,7 +476,7 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
     }, 105);
   }
   function hideHover() {
-    if (!hoverEl) return;
+    if (!hoverFrame) return;
     clearTimeout(hoverTimer); hoverFrame = null; hoverEl.style.display = 'none';
   }
   // Ctrl+A 只属于鼠标所在或最近点中的轨道和标尺。同轨重绘可延续点击，切轨或点到别处即清除。
@@ -2101,23 +2157,30 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
     // 鼠标相对视口的像素偏移与其在整条轨道上的比例不同，尤其是已经平移后。
     var box = vp.getBoundingClientRect(), before = track.getBoundingClientRect();
     var x = Number.isFinite(clientX) ? Math.max(0, Math.min(box.width, clientX - box.left)) : box.width / 2;
-    var ratio = (box.left + x - before.left) / before.width;
+    // 若同一帧先横滚后缩放，把待平移量计入鼠标锚点，不额外写一次滚动条。
+    var pending = vp === rulerViewport ? rulerTarget() - rulerScroll : 0;
+    var ratio = (box.left + x - before.left + pending) / before.width;
     window.NLE.zoom = z;
     applyZoomWidth(w, z);
     deferredScroll = null;
     vp.scrollLeft = z === 1 ? 0 : ratio * track.getBoundingClientRect().width - x;
     editScrollLeft = 0;
-    renderRuler(w);
+    renderRuler(w, true);
   }
-  // ---------- 时间轴滚轮缩放：上滚放大下滚缩小（×1.15 小步），
-  // 缩放中心 = 鼠标位置（保持鼠标下的时间点不动），钳制 [1, 8] ----------
+  // 横滚或 Shift+纵滚只平移，斜向手势只取主轴；纵滚仍以鼠标为锚点缩放。
   document.addEventListener('wheel', function (e) {
+    if (e.ctrlKey || e.metaKey) return;  // 浏览器页面缩放或触控板捏合，不是时间轴缩放。
     var vp = e.target.closest && e.target.closest('.tl-vp');
-    if (!vp) return;
+    if (!vp || e.defaultPrevented || editorDialog || projectOp || restorePending
+        || q('.pop-wrap:not(.pop-hidden)') || q('dialog[open]')) return;
     var w = e.target.closest('.tl-wrap');
-    if (!w || !dur(w)) return;
-    e.preventDefault();
-    if (e.deltaY) zoomAt(w, window.NLE.zoom * (e.deltaY < 0 ? 1.15 : 1 / 1.15), e.clientX);
+    if (!w || !(dur(w) > 0)) return;
+    var mode = e.deltaMode, dx = e.deltaX || 0, dy = e.deltaY || 0;
+    if ((!dx && !dy) || !Number.isFinite(dx) || !Number.isFinite(dy)) return;
+    e.preventDefault();  // 到达边界或 1× 时也不能让浏览器接管前进/后退
+    var pan = Math.abs(dx) >= Math.abs(dy) ? dx : e.shiftKey ? dy : 0;
+    if (pan) panRuler(vp, pan, mode);
+    else zoomAt(w, window.NLE.zoom * (dy < 0 ? 1.15 : 1 / 1.15), e.clientX);
   }, {passive: false});
   // ---------- zoom 保持（build71 用户：放大状态拖动切片后服务器重渲染
   // 把轨道宽度重置回 100%，缩放被莫名复原）——tl_html 任何重渲染后
@@ -2139,13 +2202,13 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
     var changed = tr.style.width !== want || vp !== rulerViewport;
     if (changed || (ruler && ruler.style.width !== want)) applyZoomWidth(w, z);
     if (vp && (changed || restoring)) {
-      var left = z === 1 ? 0 : restoring ? restorePending.view.scroll : editScrollLeft || rulerScroll;
+      var left = z === 1 ? 0 : restoring ? restorePending.view.scroll : editScrollLeft || rulerTarget();
       vp.scrollLeft = left;
       deferredScroll = left && vp.clientWidth === 0 ? {vp:vp, left:left} : null;
       editScrollLeft = 0;
     }
     // 同宽也可能只替换了尺内的 0s 骨架；必须在恢复滚动之后刷新。
-    renderRuler(w);
+    renderRuler(w, changed || restoring);
   }
   var _zoomObs = null, zoomHost;
   function armZoomKeeper() {
@@ -2156,8 +2219,11 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
     if (!host) return;
     if (typeof MutationObserver === 'function') {
       _zoomObs = new MutationObserver(function (records) {
-        // 播放时间码每 50ms 写一次，不需要重挂。
-        if (!records || records.some(r => !r.target.closest('.tl-status'))) reapplyZoom();
+        // 自己装入的格线、播放时间码及工具栏文字不代表时间轴重挂。
+        if (!records || records.some(function (r) {
+          if (r.target === activeRuler && rulerLayout && r.addedNodes?.[0] === rulerLayout.scale) return false;
+          return !r.target.closest('.tl-status, .tl-toolbar');
+        })) reapplyZoom();
       });
       _zoomObs.observe(host, {childList: true, subtree: true, attributes: true,
                               attributeFilter: ['data-duration', 'data-thumbs', 'data-task-id']});
@@ -2543,7 +2609,7 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
         ? d : (v.duration || d);
     if (cm) total = d;
     qa('.tl-playhead', w).forEach(function (p) {
-      p.style.left = 'clamp(0px, ' + (tDisp / total * 100) + '%, 100% - 2px)';
+      p.style.left = 'clamp(0px, ' + (tDisp / total * 100) + '%, 100% - ' + (2 * nleUiScale) + 'px)';
     });
     var bar = q('.nle-tc');
     if (bar) updTc(tDisp, total, f);
@@ -2753,7 +2819,7 @@ NLE_CSS = """
           justify-content: center; width: 28px; height: 28px;
           padding: 0 !important; line-height: 1 !important; }
 .tl-toolbar .tl-btn svg { display: block; width: 16px; height: 16px; }
-.tl-vp { overflow-x: auto; display: flex !important;
+.tl-vp { overflow-x: auto; overscroll-behavior-x: none; display: flex !important;
          flex-direction: column; }   /* 轨道行 flex:1 纵向填满视口 */
 .tl-ruler { flex: 0 0 auto; }        /* 刻度尺固定顶部不动 */
 /* 单选选中态：实心 #f5a623 高饱和填充 + 文字 #141414 + 2px 浅描边发光；
@@ -4542,4 +4608,6 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
 #general_pop_wrap #weight_actions { gap: 8px; flex-wrap: wrap !important; }
 #general_pop_wrap #weight_actions button { height: 34px; font-size: 13px; }
 """ + PROJECT_CSS + EDITOR_DIALOG_CSS + GALLERY_CSS
+
+NLE_JS, NLE_CSS = with_ui_scale(NLE_JS, NLE_CSS)
 

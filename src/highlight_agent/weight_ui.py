@@ -7,7 +7,7 @@ import threading
 
 import gradio as gr
 
-from agent import shot_features
+from .agent import shot_features
 
 _LABELS = {'mobile': 'MobileNet · 相邻切片合并', 'viclip': 'ViCLIP · 精细合并',
            'wemm': 'WeMM 2B · 高级处理与评估'}
@@ -35,8 +35,8 @@ def mobile_status():
 
 
 def _mobile(progress, cancel):
-    from mobile_restore import restore
-    import weight_manager as wm
+    from .mobile_restore import restore
+    from . import weight_manager as wm
     target = shot_features._MODEL
     if target.resolve() != target or target.is_symlink() or target.exists():
         return mobile_status()
@@ -68,7 +68,7 @@ def _mobile(progress, cancel):
 
 
 def _summary(keys):
-    import weight_manager as wm
+    from . import weight_manager as wm
     return '\n\n'.join(mobile_status() if k == 'mobile' else wm.status(k) for k in keys)
 
 
@@ -81,7 +81,7 @@ def panel(local_editor):
     def refresh(request: gr.Request):
         if not allowed(request):
             return '仅允许在本机打开设置。', gr.skip()
-        import weight_manager as wm
+        from . import weight_manager as wm
         summary = _summary(keys)
         missing = [k for k in keys if '缺少' in (mobile_status() if k == 'mobile' else wm.status(k))]
         return summary, gr.update(value=missing[0]) if missing else gr.skip()
@@ -89,7 +89,7 @@ def panel(local_editor):
     def fetch(key, request: gr.Request, progress=gr.Progress()):
         if not allowed(request) or type(key) is not str or key not in keys:
             return gr.skip(), '请在本机编辑器选择模型。'
-        import weight_manager as wm
+        from . import weight_manager as wm
         event = threading.Event()
         with _guard:
             if _active:
