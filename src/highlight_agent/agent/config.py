@@ -93,7 +93,7 @@ def load_env(path=None):
                 continue
             k, v = line.split("=", 1)
             # 仅允许进程环境指定数据目录和可执行文件，不能由 .env 二次重定向。
-            if k.strip() in {"HOME", "HIGHLIGHT_HOME", "HIGHLIGHT_WEMM_PYTHON"}:
+            if k.strip().upper() in {"HOME", "HIGHLIGHT_HOME", "HIGHLIGHT_WEMM_PYTHON", "HIGHLIGHT_RUNTIME_ROOT"}:
                 continue
             os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 

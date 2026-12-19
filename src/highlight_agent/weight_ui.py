@@ -2,12 +2,14 @@
 import hashlib
 import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
 
 import gradio as gr
 
 from .agent import shot_features
+from . import bootstrap
 
 _LABELS = {'mobile': 'MobileNet · 相邻切片合并', 'viclip': 'ViCLIP · 精细合并',
            'wemm': 'WeMM 2B · 高级处理与评估'}
@@ -16,9 +18,15 @@ _RAW = '047dcff4addef86ea5bc2eff13c9614dc11f47ab1160d0a71a25e7db994f4e1f'
 _SIZE = 10306551
 _guard = threading.Lock()
 _active = {}
+_RUNTIME_NOTE = ('智能镜头切、WeMM 和 ViCLIP 需要独立运行库。点击后联网从 PyPI 和 PyTorch 下载并校验，'
+                 '自动选择 CPU 或 CUDA，保留离线包。含智能镜头切模型，不下载 WeMM 或 ViCLIP 权重。'
+                 '请预留数 GB 磁盘空间，CUDA 版建议预留 30 GB。安装不能取消，完成后请重启编辑器。')
 
 
 def mobile_status():
+    if sys.platform == 'win32':
+        from . import weight_manager as wm
+        return wm.status('mobile')
     target = shot_features._MODEL
     try:
         if target.resolve() != target or target.is_symlink():
@@ -35,8 +43,10 @@ def mobile_status():
 
 
 def _mobile(progress, cancel):
-    from .mobile_restore import restore
     from . import weight_manager as wm
+    if sys.platform == 'win32':
+        return wm.install('mobile', progress, cancel)
+    from .mobile_restore import restore
     target = shot_features._MODEL
     if target.resolve() != target or target.is_symlink() or target.exists():
         return mobile_status()
@@ -67,13 +77,20 @@ def _mobile(progress, cancel):
     return 'MobileNet 下载完成，' + mobile_status()
 
 
-def _summary(keys):
+def _status(key):
+    if key == 'mobile':
+        return mobile_status()
     from . import weight_manager as wm
-    return '\n\n'.join(mobile_status() if k == 'mobile' else wm.status(k) for k in keys)
+    return wm.status(key)
+
+
+def _summary(keys):
+    return '\n\n'.join(_status(key) for key in keys)
 
 
 def panel(local_editor):
-    keys = ('mobile',) if os.getenv('HIGHLIGHT_PORTABLE') == '1' else tuple(_LABELS)
+    basic = sys.platform in ('darwin', 'win32')
+    keys = ('mobile',) if basic or os.getenv('HIGHLIGHT_PORTABLE') == '1' else tuple(_LABELS)
 
     def allowed(request):
         return request and request.session_hash and local_editor(request)
@@ -81,9 +98,9 @@ def panel(local_editor):
     def refresh(request: gr.Request):
         if not allowed(request):
             return '仅允许在本机打开设置。', gr.skip()
-        from . import weight_manager as wm
-        summary = _summary(keys)
-        missing = [k for k in keys if '缺少' in (mobile_status() if k == 'mobile' else wm.status(k))]
+        statuses = {key: _status(key) for key in keys}
+        summary = '\n\n'.join(statuses.values())
+        missing = [key for key, text in statuses.items() if '缺少' in text]
         return summary, gr.update(value=missing[0]) if missing else gr.skip()
 
     def fetch(key, request: gr.Request, progress=gr.Progress()):
@@ -93,6 +110,8 @@ def panel(local_editor):
         event = threading.Event()
         with _guard:
             if _active:
+                if None in _active.values():
+                    return gr.skip(), '正在安装独立 AI 运行库，请稍后再下载模型。'
                 return gr.skip(), '已有模型正在下载或校验。'
             _active[request.session_hash] = event
         try:
@@ -113,11 +132,45 @@ def panel(local_editor):
         if not allowed(request):
             return gr.skip()
         with _guard:
+            if None in _active.values():
+                return '「取消下载」只用于模型权重，不能取消运行库安装。'
             event = _active.get(request.session_hash)
             if event is not None:
                 event.set()
                 return '正在取消，已安装的文件不会删除。'
         return '当前没有下载任务。'
+
+    def install_runtime(request: gr.Request, progress=gr.Progress()):
+        if not allowed(request):
+            return gr.skip(), '仅允许在本机编辑器安装。'
+        with _guard:
+            if _active:
+                return gr.skip(), '已有安装或下载任务，请等候完成。'
+            if not bootstrap.can_install_ai():
+                return gr.update(visible=False), '本机不适用或已有独立环境，未修改。'
+            # None denotes a non-cancellable dependency install, not a weight transfer.
+            _active[request.session_hash] = None
+        try:
+            progress(None, desc='正在安装独立 AI 运行库，请保持编辑器运行…')
+            mode = bootstrap.install_ai()
+            return gr.update(visible=False), (
+                f'{mode.upper()} 运行库已就位，请重启编辑器。WeMM 和 ViCLIP 权重仍需按需下载。')
+        except Exception:
+            # Never reflect pip arguments, server paths or remote errors into Markdown.
+            return gr.update(visible=bootstrap.can_install_ai()), (
+                '独立运行库安装失败，请检查网络、磁盘空间、目录权限和已有环境。' + _RUNTIME_NOTE)
+        finally:
+            with _guard:
+                _active.pop(request.session_hash, None)
+
+    def refresh_runtime(request: gr.Request):
+        # Another browser tab or the CLI may have installed it since page load.
+        if not allowed(request):
+            return gr.skip(), gr.skip()
+        with _guard:
+            if None in _active.values() or bootstrap.can_install_ai():
+                return gr.skip(), gr.skip()
+            return gr.update(visible=False), '检测到独立环境或已有安装目录，请重启编辑器后检查。'
 
     gr.Markdown('**本地模型**　只补缺失文件，不上传视频。', elem_id='weight_title')
     summary = gr.Markdown('正在检查本地文件…', elem_id='weight_status')
@@ -127,8 +180,16 @@ def panel(local_editor):
         download = gr.Button('校验并下载', elem_id='weight_install', variant='primary', min_width=90)
         check = gr.Button('重新检查', elem_id='weight_refresh', min_width=70)
         cancel = gr.Button('取消下载', elem_id='weight_cancel', min_width=70)
-    note = gr.Markdown('下载源：PyTorch、Hugging Face。仅点击下载时联网。', elem_id='weight_note')
+    note = gr.Markdown('本平台仅支持 MobileNet。点击下载时才连接 PyTorch；WeMM 和 ViCLIP 需要 Linux。'
+                       if basic else '下载源：PyTorch、Hugging Face。仅点击下载时联网。', elem_id='weight_note')
     check.click(refresh, None, [summary, picker], queue=False, show_progress='hidden', api_name=False)
     download.click(fetch, picker, [summary, note], concurrency_limit=2, api_name=False)
     cancel.click(stop, None, note, queue=False, show_progress='hidden', api_name=False)
+    if bootstrap.can_install_ai():
+        runtime_note = gr.Markdown(_RUNTIME_NOTE, elem_id='ai_runtime_note', elem_classes=['modal-desc'])
+        runtime = gr.Button('安装独立 AI 运行库', elem_id='ai_runtime_install')
+        runtime.click(install_runtime, None, [runtime, runtime_note], api_visibility='private',
+                      concurrency_limit=2, show_progress='minimal')
+        check.click(refresh_runtime, None, [runtime, runtime_note], api_visibility='private',
+                    queue=False, show_progress='hidden')
     return check

@@ -4,13 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "highlight-agent"
-version = "1.1.0"
-description = "Local video editing and highlight selection for WSL2 and Linux x86-64"
+version = "1.2.0"
+description = "Video editing for Windows, Linux, WSL2 and Intel Macs, with optional AI highlight selection"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 license-files = ["THIRD_PARTY_NOTICES.txt"]
 classifiers = [
     "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS :: MacOS X",
+    "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3.12",
     "Topic :: Multimedia :: Video :: Non-Linear Editor",
 ]
@@ -29,4 +31,4 @@ include-package-data = false
 dependencies = {file = ["requirements.txt"]}
 
 [tool.setuptools.package-data]
-highlight_agent = ["assets/icons/*.svg", "assets/mobile_graph.bin"]
+highlight_agent = ["assets/icons/*.svg", "assets/mobile_graph.bin", "requirements-wemm.txt"]

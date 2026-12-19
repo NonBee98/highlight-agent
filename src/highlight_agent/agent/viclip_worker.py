@@ -2,11 +2,9 @@
 from contextlib import nullcontext
 import ctypes
 import errno
-import fcntl
 import hashlib
 import os
 from pathlib import Path
-import resource
 import runpy
 import signal
 import struct
@@ -14,8 +12,11 @@ import sys
 import zipfile
 
 
-_MODEL = Path('/mnt/e/cache/highlight_viclip_runtime')
-_LOCK = Path('/mnt/e/cache/highlight_wemm/runtime/gpu.lock')
+_ROOT = os.environ.get('HIGHLIGHT_RUNTIME_ROOT')
+if _ROOT is not None and (not Path(_ROOT).is_absolute() or '..' in Path(_ROOT).parts):
+    raise ValueError('HIGHLIGHT_RUNTIME_ROOT 必须是绝对路径，且不能包含 ..')
+_MODEL = Path(_ROOT) / 'viclip' if _ROOT is not None else Path('/mnt/e/cache/highlight_viclip_runtime')
+_LOCK = Path(_ROOT) / 'runtime/gpu.lock' if _ROOT is not None else Path('/mnt/e/cache/highlight_wemm/runtime/gpu.lock')
 # OpenGVLab/ViCLIP-B-16-hf @ 8484a9cb5b1b86e43c3ded53abe7485f52d8b789
 _WEIGHTS_SHA = 'af9cfba8b30a4d62fec6bf7a033f748514ae86d04bd53b3a47f17dd4c7af2741'
 _VISION_SHA = 'd4098f7dce2b572cdab8c02feb4e325e5e1f0891a4243dff5f5ea109c8ff04fd'
@@ -26,6 +27,10 @@ _check_visible = runpy.run_path(str(Path(__file__).with_name('model_devices.py')
 
 
 def _isolate(parent, lock):
+    if sys.platform != 'linux':
+        raise RuntimeError('ViCLIP 仅支持 Linux。')
+    import fcntl
+    import resource
     if ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0) or os.getppid() != parent:
         raise RuntimeError
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -39,7 +44,7 @@ def _isolate(parent, lock):
             raise RuntimeError
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     # 连原生库也不能连网、开服务或运行编译器。隔离规则安装失败则拒绝启动。
-    sec = ctypes.CDLL('libseccomp.so.2')
+    sec = runpy.run_path(str(Path(__file__).with_name('seccomp_loader.py')))['load_seccomp']()
     sec.seccomp_init.restype = ctypes.c_void_p
     ctx = ctypes.c_void_p(sec.seccomp_init(0x7fff0000))
     if not ctx:
@@ -56,6 +61,7 @@ def _isolate(parent, lock):
 
 
 def _seal(file):
+    import fcntl
     file.flush()
     fcntl.fcntl(file, fcntl.F_ADD_SEALS, fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK |
                 fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL)
@@ -103,6 +109,16 @@ def _vision_tower():
 
     width = 768
 
+    # 仅用于严格加载完整快照的评估塔。保留各层本来的形状和前向，省去
+    # 即将被全部覆盖的大矩阵随机初始化；不改全局 torch 初始化函数。
+    class CheckpointLinear(nn.Linear):
+        def reset_parameters(self):
+            pass
+
+    class CheckpointAttention(nn.MultiheadAttention):
+        def _reset_parameters(self):
+            pass
+
     class QuickGELU(nn.Module):
         def forward(self, x):
             return x * torch.sigmoid(1.702 * x)
@@ -110,11 +126,11 @@ def _vision_tower():
     class ResidualAttentionBlock(nn.Module):
         def __init__(self):
             super().__init__()
-            self.attn = nn.MultiheadAttention(width, 12)
+            self.attn = CheckpointAttention(width, 12)
             self.ln_1 = nn.LayerNorm(width)
             self.mlp = nn.Sequential(OrderedDict(
-                c_fc=nn.Linear(width, width * 4), gelu=QuickGELU(),
-                c_proj=nn.Linear(width * 4, width)))
+                c_fc=CheckpointLinear(width, width * 4), gelu=QuickGELU(),
+                c_proj=CheckpointLinear(width * 4, width)))
             self.ln_2 = nn.LayerNorm(width)
 
         def forward(self, x):
@@ -170,7 +186,9 @@ def _load(code, weights):
         if (state.keys() != model.state_dict().keys() or
                 any(t.dtype != torch.float32 for t in state.values())):
             raise ValueError
-        model.load_state_dict(state, strict=True)
+        # 直接持有已封印 memfd 的 CPU 张量，免去额外的整塔主存副本。
+        # safe_open 关闭后底层映射由张量持有；照常由 strict 检查所有形状。
+        model.load_state_dict(state, strict=True, assign=True)
     if code in sys.path or (os.environ['CUDA_VISIBLE_DEVICES'] and torch.cuda.is_initialized()):
         raise RuntimeError
     return model.eval()
@@ -200,8 +218,7 @@ def _preflight():
 
 
 def _configure(cuda):
-    _check_visible(cuda)
-    if not cuda.is_bf16_supported(including_emulation=False):
+    if cuda.device_count() != 1 or not cuda.is_bf16_supported(including_emulation=False):
         raise RuntimeError
     total = cuda.get_device_properties(0).total_memory
     # 分数接口有浮点舍入，向下多留一页；绝不向上放宽字节上限。
@@ -212,7 +229,7 @@ def _configure(cuda):
     _headroom(cuda)
 
 
-class _GPUUnavailable(Exception):
+class _GPUUnavailable(RuntimeError):
     pass
 
 
@@ -241,6 +258,7 @@ def _serve(model, fd, gpu, output):
     try:
         if gpu:
             _preflight()
+            _check_visible(torch.cuda)
             _configure(torch.cuda)
         model.to(device)
         mean = torch.tensor([.485, .456, .406], device=device)

@@ -45,6 +45,12 @@ class Parser(argparse.ArgumentParser):
         raise CLIError(f'参数缺失或冲突，请查看 {self.prog} --help。')
 
 
+def _target_clips(text):
+    if not re.fullmatch(r'0*[0-9]{1,4}', text):
+        raise CLIError('--target-clips 必须是 0 到 9999 之间的整数。')
+    return int(text.lstrip('0') or '0')
+
+
 def _parser():
     p = Parser(prog='highlight', description='本地视频剪辑。时间单位为秒，输出文件必须不存在。')
     commands = p.add_subparsers(dest='command', required=True, title='命令', metavar='命令')
@@ -62,6 +68,9 @@ def _parser():
                              help='auto（默认，GPU 优先）、cpu 或 highlight devices 列出的显卡标记')
             cmd.add_argument('-o', '--output', metavar='OUT.mp4', required=True,
                              help='输出到已有目录，相对路径以当前工作目录为准')
+        if name in ('preprocess', 'auto'):
+            cmd.add_argument('--target-clips', metavar='N', type=_target_clips, default=0,
+                             help='预处理目标切片数，1–9999 按视觉相似度合并，不跨剔除接缝；0（默认）按阈值合并。不是高光片数。')
         if name == 'preprocess':
             cmd.add_argument('--edl', metavar='CUTS.json', help='另存净片时间轴；请配合净片渲染，不要套用到原片')
         if name == 'render':
@@ -71,7 +80,7 @@ def _parser():
         if name == 'auto':
             mode = cmd.add_mutually_exclusive_group()
             mode.add_argument('--allow-cloud', action='store_true', help='明确同意把采样画面和文本发送给所选云服务商，可能产生费用')
-            mode.add_argument('--wemm', action='store_true', help='仅使用已安装的非便携版 WSL 本地 WeMM，不回退云端')
+            mode.add_argument('--wemm', action='store_true', help='仅使用已安装的 Linux / WSL 本地 WeMM，不回退云端')
             cmd.add_argument('--provider', metavar='NAME', help='volcengine（默认）、kimi、dashscope、zhipu、openrouter，使用对应的服务商大写名_API_KEY 环境变量')
             cmd.add_argument('--key-stdin', action='store_true', help='改从标准输入管道读取一行密钥，不接受命令行明文')
     return p
@@ -98,11 +107,16 @@ def _route(args):
         yield None, None
         return
     if args.wemm:
+        if sys.platform in ('darwin', 'win32'):
+            raise CLIError('macOS 和 Windows 不支持本地 WeMM，不会自动转云。可用 preprocess、render 进行本地剪辑。')
         if args.provider is not None or args.key_stdin:
             raise CLIError('--wemm 不能与 --provider 或 --key-stdin 一起使用。')
+        root = os.environ.get('HIGHLIGHT_RUNTIME_ROOT')
+        if root is not None and (not Path(root).is_absolute() or '..' in Path(root).parts):
+            raise CLIError('HIGHLIGHT_RUNTIME_ROOT 必须是绝对路径，且不能包含 ..')
         if (os.environ.get('HIGHLIGHT_PORTABLE') == '1' or sys.platform != 'linux'
-                or 'microsoft' not in os.uname().release.lower()):
-            raise CLIError('--wemm 仅适用于已安装 WeMM 的非便携版 WSL。')
+                or (root is None and 'microsoft' not in os.uname().release.lower())):
+            raise CLIError('--wemm 需要 WSL 或已设置 HIGHLIGHT_RUNTIME_ROOT 的 Linux 独立运行环境。')
         from .agent.wemm_runtime import _PYTHON, _WORKER
         if not _PYTHON.is_file() or not _WORKER.is_file():
             raise CLIError('未安装 WeMM 独立运行环境。')
@@ -264,9 +278,11 @@ def _process(args, video, info, output, sidecar, mode, root, settings):
         clips = _cuts(args, info['duration'])
     else:
         from .agent.preprocess import preprocess_video
+        target = getattr(args, 'target_clips', 0)
+        options = {'target_clips': target} if target else {}
         try:
             stats = preprocess_video(str(video), run_dir=str(root), strategy=device_ui.DEFAULT_STRATEGY,
-                                     cancel_event=cancel)
+                                     cancel_event=cancel, **options)
         except Exception as exc:
             if device_ui.device_error(exc):
                 raise CLIError(device_ui.CLI_NOT_READY) from None
@@ -276,6 +292,9 @@ def _process(args, video, info, output, sidecar, mode, root, settings):
         result.update(strategy=stats['strategy'], removed_seconds=stats['removed_total'],
                       segments=stats['n_segments'], merge_encoder=merge['encoder'],
                       merge_fallback=bool(merge.get('fallback')))
+        if target:
+            # 仅返回固定的中文说明，不公开异常详情、路径或其他模型日志。
+            result.update(target_clips=merge['target_clips'], target_note=merge['target_note'])
         if args.command == 'preprocess':
             info = _probe(video)
             if sidecar is not None:

@@ -40,7 +40,9 @@ class InstalledPackage(unittest.TestCase):
         for command in ('highlight', 'highlight-agent'):
             self.assertTrue(scripts[command].startswith('highlight_agent.'))
             self.assertTrue(os.access(self.bin / command, os.X_OK))
-        assets = resources.files('highlight_agent') / 'assets'
+        package = resources.files('highlight_agent')
+        self.assertIn('transformers==', (package / 'requirements-wemm.txt').read_text(encoding='utf-8'))
+        assets = package / 'assets'
         self.assertTrue((assets / 'icons' / 'play.svg').is_file())
         self.assertTrue((assets / 'mobile_graph.bin').is_file())
         self.assertFalse((assets / 'shot_features.onnx').is_file())

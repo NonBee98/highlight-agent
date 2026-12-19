@@ -17,7 +17,10 @@ from ..paths import wemm_python
 
 _PYTHON = wemm_python()
 _WORKER = Path(__file__).with_name('wemm_worker.py').resolve()
-_CACHE = Path('/mnt/e/cache/highlight_wemm/runtime')
+_ROOT = os.environ.get('HIGHLIGHT_RUNTIME_ROOT')
+if _ROOT is not None and (not Path(_ROOT).is_absolute() or '..' in Path(_ROOT).parts):
+    raise ValueError('HIGHLIGHT_RUNTIME_ROOT 必须是绝对路径，且不能包含 ..')
+_CACHE = Path(_ROOT) / 'runtime' if _ROOT is not None else Path('/mnt/e/cache/highlight_wemm/runtime')
 _LOAD_TIMEOUT = 300
 _ASK_TIMEOUT = 240
 _QUEUE_TIMEOUT = 600
@@ -56,6 +59,7 @@ def _device_stats(stats, kind):
 def _environment(home):
     # 白名单而非复制父进程环境：不传项目密钥、代理、用户 HF 配置或 PYTHONPATH。
     return {
+        **({'HIGHLIGHT_RUNTIME_ROOT': _ROOT} if _ROOT is not None else {}),
         'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'HOME': home, 'TMPDIR': home,
         'HF_HOME': home + '/hf', 'HF_MODULES_CACHE': home + '/modules',
         'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1', 'HF_HUB_DISABLE_TELEMETRY': '1',
@@ -190,6 +194,9 @@ class WeMMRuntime:
             )
         self.pid, self.returncode = self._proc.pid, None
         ready = self._exchange(None, _CPU_LOAD_TIMEOUT if mask == '' else _LOAD_TIMEOUT)['ready']
+        self._accept_ready(ready, mask)
+
+    def _accept_ready(self, ready, mask):
         if self._wemm_device is not None:
             _device_stats(ready, self._wemm_device.kind)
             if (type(ready.get('pid')) is not int or ready['pid'] != self.pid
@@ -373,3 +380,21 @@ class WeMMRuntime:
 
     def __exit__(self, *_):
         self.close()
+
+
+def prefetch_wemm():
+    """显式、异步预读；不接收任何任务参数或素材。"""
+    from .wemm_pool import pool
+    pool.prefetch()
+
+
+def discard_wemm():
+    """异步驱逐预读和空闲快照，借出的快照在任务结束后驱逐。"""
+    from .wemm_pool import pool
+    pool.discard()
+
+
+def warm_session(run_dir, cancel_event=None):
+    """UI 单任务上下文；未预读或不适用时沿用正常冷启动。"""
+    from .wemm_pool import pool
+    return pool.session(run_dir, cancel_event)

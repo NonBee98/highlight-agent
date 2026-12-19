@@ -567,7 +567,7 @@ def _anchor_pick(session, scene, anchor, rows, source, seams):
         session.warnings.append(f'事件{sid}没有匹配的可用原片，不补选')
         return None
     if main is None:
-        reason = '两两比较未定出唯一主片，需人工复核'
+        reason = '双向比选未能确定唯一主片，需人工复核'
         session.warnings.append(f'事件{sid}：{reason}')
         for row in rows:
             row.update(decision='待复核', reason=reason)

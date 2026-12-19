@@ -1,0 +1,71 @@
+name: Intel Mac source installation
+on:
+  push:
+    branches: ['qa/intel-mac-1.2.0']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  editor:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    env:
+      GRADIO_ANALYTICS_ENABLED: 'False'
+      HF_HUB_OFFLINE: '1'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Install and test the native editor
+        run: |
+          set -eu
+          test "$(uname -m)" = x86_64
+          python -m venv "$RUNNER_TEMP/editor"
+          source "$RUNNER_TEMP/editor/bin/activate"
+          python -m pip install --only-binary=:all: .
+          python -m pip check
+          python -m unittest discover -s tests -p 'test_package.py' -v
+          cd "$RUNNER_TEMP"
+          export HIGHLIGHT_HOME="$RUNNER_TEMP/editor-data"
+          python -I - <<'PY'
+          import json, os, platform, shutil, subprocess, sys, time, urllib.request
+          from pathlib import Path
+          from importlib.metadata import version
+          import cv2, numpy, av
+          assert platform.machine() == 'x86_64' and sys.platform == 'darwin'
+          print(platform.platform(), version('highlight-agent'), cv2.__version__, numpy.__version__, av.__version__)
+          server = subprocess.Popen(['highlight-agent'])
+          try:
+              for attempt in range(120):
+                  if server.poll() is not None:
+                      raise RuntimeError('Editor exited before readiness')
+                  try:
+                      with urllib.request.urlopen('http://127.0.0.1:7860/config', timeout=3) as r:
+                          ui = json.load(r)
+                      break
+                  except OSError:
+                      time.sleep(1)
+              else:
+                  raise TimeoutError('Editor did not start')
+              assert {'video_src', 'accel_device', 'target_clips'} <= {c['props'].get('elem_id') for c in ui['components']}
+              print('GUI ready', len(ui['components']))
+              subprocess.run(['highlight','devices'], check=True)
+              ffmpeg, = (Path(os.environ['HIGHLIGHT_HOME']) / 'media-tools').glob('*/ffmpeg')
+              subprocess.run([ffmpeg,'-v','error','-f','lavfi','-i','testsrc2=size=320x180:rate=25:duration=4','-f','lavfi','-i','sine=frequency=800:duration=4','-c:v','libx264','-c:a','aac','input.mp4'],check=True)
+              subprocess.run(['highlight','preprocess','input.mp4','--device','cpu','-o','clean.mp4','--edl','edit.json'],check=True)
+              subprocess.run(['highlight','render','clean.mp4','--device','cpu','--edl','edit.json','-o','final.mp4'],check=True)
+              subprocess.run([ffmpeg,'-v','error','-xerror','-i','final.mp4','-map','0:v','-map','0:a','-f','null','-'],check=True)
+          finally:
+              server.terminate()
+              try:
+                  server.wait(timeout=15)
+              except subprocess.TimeoutExpired:
+                  server.kill()
+                  server.wait()
+          PY

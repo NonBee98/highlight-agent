@@ -1,0 +1,11 @@
+# Optional local AI worker only; separate Python 3.12 environment .venv-wemm.
+# Install torch 2.10.0 and torchvision 0.25.0 for CPU or CUDA 12.9 first.
+accelerate==1.16.0
+av==19.1.0
+numpy==2.2.6
+pillow==12.3.0
+safetensors==0.8.0
+scipy==1.18.1
+soundfile==0.14.0
+tokenizers==0.22.2
+transformers==5.2.0

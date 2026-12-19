@@ -1,4 +1,4 @@
-"""Use only the verified Linux x86-64 payload supplied by portable-ffmpeg-full 0.5.0."""
+"""Verify the offline x86-64 payload supplied by portable-ffmpeg-full 0.5.0."""
 from contextlib import ExitStack, contextmanager, redirect_stdout
 import hashlib
 from importlib import metadata, resources
@@ -7,13 +7,27 @@ import os
 from pathlib import Path
 import platform
 import stat
+import sys
 import tarfile
 import tempfile
 
 
-_SHA256 = {
-    'ffmpeg': '384742b75419584d065bbf372613f9f7e8ccf22525b421c16a2ee679a78ee748',
-    'ffprobe': 'ae9051af68f52e7ad5706b442577689c74c02da618ca1590caf1ac7199f2931c',
+# Pin each wheel's cache ID, ffmpeg.tar.xz and both uncompressed binaries.
+_PAYLOADS = {
+    'linux': ('b6cf22b9a0bf7ff4', 'f78d9e9833dc773cd45ef03f20368b8cd67fd353fd8e85bb61c6aabb69ef0148', {
+        'ffmpeg': '384742b75419584d065bbf372613f9f7e8ccf22525b421c16a2ee679a78ee748',
+        'ffprobe': 'ae9051af68f52e7ad5706b442577689c74c02da618ca1590caf1ac7199f2931c',
+    }),
+    'osx': ('b1da83aa4e7e3c46', '8b28cf14b576fa4485fe50d9f2fbc5d8fdafa14ca4d2adff85a6e52af84f4597', {
+        'ffmpeg': 'b25689cf2211c0582d317e849912769a1f1c93904fe102c485b5364a425633d1',
+        'ffprobe': 'b5df9964b0c2048318fafedcd4e3bbafbc561033cee77de8da1840685d8a9d0d',
+    }),
+    # PyPI portable_ffmpeg_full-0.5.0-py3-none-win_amd64.whl, SHA-256
+    # cfeb70fbde4582cef12b930ba5fa6cba10657c3bf23a1b36f0baeee089fc0c64
+    'windows': ('1643a4825efd33e6', '0e9e40b1e0305c84904163de7215b9c879f9a6aa74196045a5060cd1ca093e73', {
+        'ffmpeg.exe': 'c930b63cb1ee8b7e2eaf9c15161160edd5c9acad34f0303b5855c8eb142a7e8d',
+        'ffprobe.exe': '075848c1bbb8b4e2e0b0ecba06e8ad06c889a8902ed219d6a9f5758c417ca108',
+    }),
 }
 _REINSTALL = 'FFmpeg 离线包缺失或损坏，请重新安装 portable-ffmpeg-full==0.5.0。'
 _BAD_CACHE = 'FFmpeg/ffprobe 缓存不完整或校验失败。请移走用户数据目录中的 media-tools 后重试。'
@@ -23,7 +37,29 @@ class StartupError(Exception):
     """An actionable startup error, safe to print without disclosing paths."""
 
 
+def media_platform() -> str:
+    machine = platform.machine().lower()
+    if sys.platform == 'win32':
+        import sysconfig
+        if (os.name == 'nt' and machine == 'amd64' and sys.implementation.name == 'cpython'
+                and sys.version_info[:2] == (3, 12) and sysconfig.get_platform() == 'win-amd64'):
+            return 'windows'
+        raise StartupError('Windows 仅支持 x64 系统和 AMD64 版 CPython 3.12。')
+    if sys.platform == 'linux' and machine in ('x86_64', 'amd64'):
+        return 'linux'
+    if sys.platform == 'darwin' and machine == 'x86_64':
+        major = platform.mac_ver()[0].split('.')[0]
+        if major.isdecimal() and int(major) >= 13:
+            return 'osx'
+    raise StartupError('此版本需要 WSL2、Linux x86-64 或 Intel Mac（macOS 13 及以上，x86_64 Python）。')
+
+
 def private_dir(path: Path) -> None:
+    if sys.platform == 'win32':
+        from .win_media import pin_directory
+        with ExitStack() as stack:
+            pin_directory(stack, path, create=True)
+        return
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = path.lstat()
     # DrvFS without metadata reports 0777 regardless of mode; Windows ACLs apply.
@@ -51,54 +87,60 @@ def _sha256(path: Path) -> str:
 
 
 def _verified_dir(cache: Path) -> Path:
-    import portable_ffmpeg
     from portable_ffmpeg import Architectures, OperatingSystems, core
 
     if any(metadata.version(p) != '0.5.0' for p in ('portable-ffmpeg-full', 'portable-ffmpeg')):
         raise StartupError(_REINSTALL)
-    # Import the full package first: get_ffmpeg() would otherwise try the network.
+    system = media_platform()
+    cache_id, archive_sha, binaries = _PAYLOADS[system]
+    config = core.DOWNLOAD_URLS[OperatingSystems(system)][Architectures.AMD64]
     archive = resources.files('portable_ffmpeg_full').joinpath('ffmpeg.tar.xz')
-    config = core.DOWNLOAD_URLS[OperatingSystems.LINUX][Architectures.AMD64]
-    if (not isinstance(archive, Path) or archive.is_symlink() or not archive.is_file()
-            or _sha256(archive) != config.sha256):
+    if (config.cache_id != cache_id or config.sha256 != archive_sha or config.binary_sha256 != binaries
+            or not isinstance(archive, Path) or archive.is_symlink() or not archive.is_file()
+            or _sha256(archive) != archive_sha):
         raise StartupError(_REINSTALL)
-    directory = cache / f'linux-amd64-{config.cache_id}'
-    paths = tuple(directory / name for name in _SHA256)
-    # The upstream helper deletes incomplete caches. Never let it replace unexpected files.
-    if os.path.lexists(directory):
-        if directory.is_symlink() or not directory.is_dir():
-            raise StartupError(_BAD_CACHE)
-        for path in paths:
-            _executable(path)
-
-    # 0.5.0 otherwise writes inside site-packages and prints download progress even for file://.
-    previous = core.CACHE_DIR
-    try:
-        core.CACHE_DIR = cache
-        with redirect_stdout(io.StringIO()):
-            result = portable_ffmpeg.get_ffmpeg()
-    finally:
-        core.CACHE_DIR = previous
-    if result != paths or directory.is_symlink():
+    directory = cache / f'{system}-amd64-{cache_id}'
+    if not os.path.lexists(directory):
+        # Never call get_ffmpeg(): it can delete an incomplete cache or fall back to HTTPS.
+        # Use only the preverified wheel payload; publish both tools together under the lock.
+        with tempfile.TemporaryDirectory(dir=cache) as tmp:
+            staging = Path(tmp) / 'binaries'
+            staging.mkdir(mode=0o700)
+            with redirect_stdout(io.StringIO()):
+                config.download_files(staging, archive_url=archive.resolve(strict=True).as_uri())
+            staging.rename(directory)
+    if directory.is_symlink() or not directory.is_dir():
         raise StartupError(_BAD_CACHE)
-    # A cache hit upstream checks size only. Verify both executables on every launch.
-    for path in paths:
+    for name, digest in binaries.items():
+        path = directory / name
         _executable(path)
-        if _sha256(path) != _SHA256[path.name]:
+        if _sha256(path) != digest:
             raise StartupError(_BAD_CACHE)
     return directory
 
 
 @contextmanager
 def media_path(root: Path):
+    if sys.platform == 'win32':
+        from .win_media import windows_media
+        media_platform()
+        with windows_media(root):
+            yield
+        return
     import fcntl
 
     cache = root / 'media-tools'
     with ExitStack() as stack:
         try:
             private_dir(cache)
-            fd = os.open(cache, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            if sys.platform == 'darwin':
+                # Do not depend on flock supporting directories on macOS filesystems.
+                fd = os.open(cache / '.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            else:
+                fd = os.open(cache, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
+                if sys.platform == 'darwin' and not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise StartupError(_BAD_CACHE)
                 fcntl.flock(fd, fcntl.LOCK_EX)
                 directory = _verified_dir(cache)
             finally:
@@ -106,10 +148,14 @@ def media_path(root: Path):
             # The legacy editor calls tools by name. If one disappears mid-run, stop
             # PATH lookup before it reaches a similarly named, unverified executable.
             guard = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='.media-guard-', dir=root)))
-            for name in _SHA256:
-                (guard / name).symlink_to('/bin/false')
-                if not os.access(guard / name, os.X_OK):
-                    raise StartupError('无法保护 FFmpeg 的执行路径，请检查 /bin/false 和数据目录的执行权限。')
+            for name in ('ffmpeg', 'ffprobe'):
+                stop = guard / name
+                # /bin/sh is present on both systems; /bin/false is not.
+                with stop.open('xb') as script:
+                    script.write(b'#!/bin/sh\nexit 1\n')
+                stop.chmod(0o700)
+                if not os.access(stop, os.X_OK):
+                    raise StartupError('无法保护 FFmpeg 的执行路径，请检查数据目录的执行权限。')
         except (ImportError, ValueError, tarfile.TarError) as exc:
             raise StartupError(_REINSTALL) from exc
         except OSError as exc:

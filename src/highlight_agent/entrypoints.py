@@ -2,19 +2,21 @@
 import json
 import os
 from pathlib import Path
-import platform
 import runpy
 import sys
 
-from .media_tools import StartupError, media_path, private_dir
+from .media_tools import StartupError, media_path, media_platform, private_dir
 from .paths import data_root
 
 
 def _prepare_data() -> Path:
-    if sys.platform != 'linux' or platform.machine().lower() not in ('x86_64', 'amd64'):
-        raise StartupError('此版本需要 WSL2 或 Linux x86-64。')
+    media_platform()  # Reject unsupported hosts before creating any directories.
     try:
         root = data_root()
+        if sys.platform == 'win32':
+            from .win_media import prepare_data
+            prepare_data(root)
+            return root
         if (root.anchor != '/' or '..' in root.parts or os.pathsep in str(root)
                 or any(p.is_symlink() for p in (root, *root.parents))
                 or root.is_relative_to(Path(__file__).resolve().parents[1])
@@ -22,6 +24,10 @@ def _prepare_data() -> Path:
             raise StartupError('请将 HIGHLIGHT_HOME 指向安装目录外、不含符号链接和冒号的私有目录。')
         for directory in (root, root / 'assets', root / 'runs'):
             private_dir(directory)
+        if sys.platform == 'linux' and 'HIGHLIGHT_WEMM_PYTHON' not in os.environ:
+            # Fresh pip installs keep model data and GPU leases under one root.
+            # Existing external WSL workers retain their original paths.
+            os.environ.setdefault('HIGHLIGHT_RUNTIME_ROOT', str(root))
     except (OSError, ValueError) as exc:
         raise StartupError('无法建立用户数据目录，请检查 HIGHLIGHT_HOME 的绝对路径及写入权限。') from exc
     return root
@@ -49,16 +55,25 @@ def cli() -> int:
 
 
 def gui() -> int:
+    if sys.platform == 'win32':
+        # Redirected Windows consoles may otherwise reject Chinese diagnostics.
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, 'reconfigure'):
+                stream.reconfigure(encoding='utf-8')
     if sys.argv[1:] in (['-h'], ['--help']):
-        print('用法: highlight-agent\n启动本地视频剪辑器：http://127.0.0.1:7860/\n命令行剪辑请用 highlight --help。')
+        print('用法: highlight-agent [--port 端口]\n默认地址：http://127.0.0.1:7860/\n命令行剪辑请用 highlight --help。')
         return 0
-    if sys.argv[1:]:
+    port = 7860
+    if (len(sys.argv) == 3 and sys.argv[1] == '--port' and sys.argv[2].isascii()
+            and sys.argv[2].isdigit() and len(sys.argv[2]) <= 5 and 1024 <= int(sys.argv[2]) <= 65535):
+        port = int(sys.argv[2])
+    elif sys.argv[1:]:
         print('参数无效，请查看 highlight-agent --help。', file=sys.stderr)
         return 2
     try:
         with media_path(_prepare_data()):
             os.environ.setdefault('GRADIO_ANALYTICS_ENABLED', 'False')
-            runpy.run_module('highlight_agent.app', run_name='__main__')
+            runpy.run_module('highlight_agent.app', init_globals={'_LISTEN_PORT': port}, run_name='__main__')
     except StartupError as exc:
         print(f'highlight-agent: {exc}', file=sys.stderr)
         return 2

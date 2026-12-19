@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
-# install-ai.sh 只复用下面的环境准备函数，不运行基础安装。
+# 可选的源码开发环境。已使用 pip 安装的用户无需运行。
 set -euo pipefail
 
 fail() { printf '安装停止：%s\n' "$*" >&2; exit 1; }
 
 prepare() {
-    local script
-    script=$(realpath -e -- "${BASH_SOURCE[0]}")
-    repo=${script%/scripts/install.sh}
     unset CDPATH VIRTUAL_ENV PYTHONHOME PYTHONPATH __PYVENV_LAUNCHER__
     # 保留索引、离线 wheel 目录和缓存设置，但不接受外部安装目标。
     # pip 自身的递归标记会让它忽略 --python，不能从调用方继承。
@@ -18,6 +15,10 @@ prepare() {
     if [[ -z ${PYTHON:-} ]] && ! command -v python3.12 >/dev/null; then python=python3; fi
     "$python" -IB -c 'import sys, venv; sys.exit(sys.version_info[:2] != (3, 12))' ||
         fail '需要带 venv 的 Python 3.12，可用 PYTHON 指定解释器路径。'
+    # macOS 的 realpath 不支持 GNU -e；从脚本实际位置定位源码（也支持软链接）。
+    repo=$("$python" -IB -c 'from pathlib import Path
+import sys
+print(Path(sys.argv[1]).resolve(strict=True).parents[1])' "${BASH_SOURCE[0]}")
 }
 
 require_new() {
@@ -26,7 +27,13 @@ require_new() {
 
 rollback() {
     # 仅清理本次独占创建的目录；路径被替换时不触碰新目标。
-    if [[ ! -L $env_dir && $env_dir -ef /proc/self/fd/$env_fd ]]; then
+    if [[ $OSTYPE == darwin* ]]; then
+        # macOS 没有 /proc；用继承的目录描述符核对设备和 inode，拒绝跟随链接。
+        "$python" -IB -c 'import os, shutil, sys
+path = sys.argv[1]
+if os.path.lexists(path) and os.path.samestat(os.lstat(path), os.fstat(9)):
+    shutil.rmtree(path)' "$env_dir"
+    elif [[ ! -L $env_dir && $env_dir -ef /proc/self/fd/9 ]]; then
         rm -rf --one-file-system -- "$env_dir"
     fi
 }
@@ -36,8 +43,9 @@ new_env() {
     env_python=$env_dir/bin/python
     require_new "$env_dir"
     # venv 的入口写入绝对路径，不能先在临时目录安装再搬迁。
-    mkdir -m 700 -- "$env_dir"
-    exec {env_fd}<"$env_dir"
+    mkdir -m 700 "$env_dir"
+    # 系统 Bash 3.2 不支持动态分配文件描述符。
+    exec 9<"$env_dir"
     trap rollback EXIT
     "$python" -IB -m venv --without-pip "$env_dir"
     "$env_python" -IB -c 'import os, sys

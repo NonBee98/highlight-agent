@@ -1,0 +1,156 @@
+"""WeMM 主片比选的 GUI 边界；不启动服务、模型或设备探测。"""
+import os
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import Mock, patch
+
+
+class SparseUITest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        home = cls.enterClassContext(tempfile.TemporaryDirectory())
+        cls.enterClassContext(patch.dict(os.environ, {
+            'HIGHLIGHT_HOME': home, 'HIGHLIGHT_SCENE_LAB': '1',
+            'GRADIO_TEMP_DIR': os.path.join(home, 'gradio'),
+            'GRADIO_ANALYTICS_ENABLED': 'False', 'HF_HUB_OFFLINE': '1',
+        }))
+        with patch('highlight_agent.agent.device_ui.panel', return_value=(None,) * 3), \
+                patch('gradio.mount_gradio_app'):
+            from highlight_agent import app
+        cls.ui = app
+
+    def setUp(self):
+        from highlight_agent.agent.scene_anchor import compare_groups
+
+        def compare(top, bottom, prompt, phase):
+            if phase == 'rank':
+                return float(bottom - top)
+            return 1.0 if '方案A：加上另一段' in prompt else -1.0
+
+        physical = dict(blur='低', motion='高', shake='中')
+        clips = [dict(idx=i, start=i-1, end=i, physical=physical) for i in range(1, 7)]
+        self.prepared = dict(clips=clips, seams=(), task_id='task1', track_id='t2')
+        groups = [(1, [1, 2, 4, 5]), (2, [3, 6])]
+        anchors, _ = compare_groups(Mock(), compare, groups, lambda a, b: b == a + 1, remaining=8)
+        reviews = [dict(idx=i, scene_id=2 if i in (3, 6) else 1,
+                        decision='保留' if i == 1 else '待复核') for i in range(1, 7)]
+        edl = [dict(start=0, end=1, seg_ids=[1], scene_id=1, source='scene', views=1,
+                    grades={'完整性': '良好', '综合': '良好'}, tags={'scene_type': '运动'},
+                    physical=physical, description='起跳')]
+        self.result = dict(scenes=[dict(scene_id=1), dict(scene_id=2)], reviews=reviews,
+                           anchors=anchors, edl=edl, summary='测试', warnings=[])
+
+    def check(self):
+        edl = self.ui.scene_ui.checked_edl(self.result, self.prepared)
+        self.ui._check_scene_anchors(self.result, edl, self.prepared)
+
+    def test_all_candidates_required_even_when_skipping_pairs(self):
+        self.check()
+        self.assertEqual(self.result['anchors'][0]['pairs'], 3)
+        self.result['anchors'][0]['members'].remove(5)
+        with self.assertRaisesRegex(ValueError, '主片候选'):
+            self.check()
+
+    def test_seam_and_clip_bounds(self):
+        self.prepared['seams'] = (4.5,)
+        with self.assertRaisesRegex(ValueError, '主片候选'):
+            self.check()
+        self.prepared['seams'] = ()
+        self.result['edl'][0]['end'] = .9
+        with self.assertRaisesRegex(ValueError, '剪点'):
+            self.check()
+
+    def test_no_unapproved_wrong_event_or_supplement_in_edl(self):
+        reviews, row = self.result['reviews'], self.result['edl'][0]
+        self.assertEqual(self.result['anchors'][0]['supplements'][0]['choice'], 'add')
+        reviews[0]['decision'] = '待复核'
+        with self.assertRaisesRegex(ValueError, '最终审核'):
+            self.check()
+        reviews[0]['decision'] = '保留'
+        row['scene_id'] = 2
+        with self.assertRaisesRegex(ValueError, '唯一主片'):
+            self.check()
+        row.update(scene_id=1, seg_ids=[1, 2], end=2)
+        with self.assertRaisesRegex(ValueError, '唯一主片'):
+            self.check()
+        reviews[0]['decision'], reviews[1]['decision'] = '待复核', '保留'
+        row.update(seg_ids=[2], start=1)
+        with self.assertRaisesRegex(ValueError, '唯一主片'):
+            self.check()
+
+    def events(self):
+        from highlight_agent.agent import scene_backend
+
+        ui = self.ui
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        path = Path(root, 'source.mp4')
+        path.touch()
+        self.prepared.update(video=str(path), stamp=ui.scene_ui._stamp(path))
+        track = dict(id='t2', kind='edit', clips=ui.scene_ui.prep_edl(self.prepared))
+        task = dict(id='task1', video_path=str(path), duration=6, active_track='t2',
+                    tracks=[track], _scene_prep=self.prepared)
+        state = dict(tasks=[task], active_task='task1', _source={'video': str(path)})
+        cancel = threading.Event()
+        cancel.source = state['_source']
+        self.enterContext(patch.dict(ui._TASK_JOBS, task1=cancel))
+        self.enterContext(patch.object(ui, 'RUNS_DIR', root))
+        self.enterContext(patch.object(ui.device_ui, 'check_device'))
+        self.enterContext(patch.object(ui.device_ui, 'usage', return_value=''))
+        self.enterContext(patch.object(ui, '_btns_upd', return_value={}))
+        self.update = self.enterContext(patch.object(ui, '_tl_update', return_value={'tl_state': state}))
+        worker = Mock()
+        worker.warm_session.return_value = None
+        self.enterContext(patch.dict('sys.modules', {'highlight_agent.agent.wemm_runtime': worker}))
+
+        def analyze(*args, **kwargs):
+            kwargs['progress'](3, 1, 1, '不采信模型自报对数')
+            return self.result
+
+        with patch.object(scene_backend, 'analyze', side_effect=analyze):
+            return list(ui._scene_events('f', ui.WEMM, False, self.prepared, state,
+                                         'task1', 't2', cancel, None))
+
+    def test_log_counts_only_rank_pairs(self):
+        events = self.events()
+        self.update.assert_called_once()
+        self.assertEqual(self.update.call_args.args[0][0]['seg_ids'], [1])
+        text = '实际比较 4 对，同事件候选共 7 对，不含补片检查'
+        self.assertIn(text, events[-1]['log'])
+        self.assertTrue(any(text in e.get('log', '') for e in events[:-1]))
+        self.assertNotIn('模型自报', events[-1]['log'])
+
+    def test_bad_ranking_cannot_log_counts_or_commit(self):
+        self.result['anchors'][1]['duels'].clear()
+        events = self.events()
+        self.update.assert_not_called()
+        self.assertIn('校验不符', events[-1]['log'])
+        self.assertNotIn('实际比较', events[-1]['log'])
+
+    def test_unresolved_after_extra_comparisons_keeps_track(self):
+        from highlight_agent.agent.scene_anchor import compare_groups
+        from highlight_agent.agent.scene_highlight import _anchor_pick
+
+        session = Mock(warnings=[])
+        groups = [(a['scene_id'], a['members']) for a in self.result['anchors']]
+        anchors, _ = compare_groups(session, Mock(return_value=0.0), groups,
+                                    lambda a, b: b == a + 1, remaining=8)
+        for scene, anchor in zip(self.result['scenes'], anchors, strict=True):
+            rows = [r for r in self.result['reviews'] if r['scene_id'] == scene['scene_id']]
+            self.assertIsNone(_anchor_pick(session, scene, anchor, rows, {}, ()))
+            self.assertTrue(all(r['decision'] == '待复核' for r in rows))
+        self.result.update(anchors=anchors, edl=[], warnings=session.warnings)
+        events = self.events()
+        self.update.assert_not_called()
+        self.assertIn('实际比较 7 对', events[-1]['log'])
+        self.assertIn('需人工复核', events[-1]['log'])
+        self.assertIn('已保留原轨道', events[-1]['log'])
+
+    def test_only_wemm_shows_sparse_help(self):
+        with patch.object(self.ui, 'SCENE_LAB', True):
+            text = self.ui._route_state('f')['description']
+            for term in ('后台预读', '按需双向比选', '补比', '跳过', '补片', '审核通过'):
+                self.assertIn(term, text)
+            for key in ('d', 'e'):
+                self.assertNotIn('双向比选', self.ui._route_state(key)['description'])

@@ -107,12 +107,19 @@ def render(cancel, size, attempt):
 @contextmanager
 def _lease(cancel):
     # 与模型共用同一把锁。由子进程也持有描述符，父进程意外退出不会提前放行。
-    if sys.platform != 'linux' or not re.search('microsoft|wsl', os.uname().release, re.I):
+    if sys.platform != 'linux':
         yield None
         return
     import fcntl
-    from .preprocess import _GPU_LOCK
+    from .preprocess import _GPU_LOCK, _ROOT
 
+    # Old native Linux installs have no shared WSL mount. A configured root
+    # explicitly opts in to the same lock as the local inference workers.
+    if _ROOT is None and not re.search('microsoft|wsl', os.uname().release, re.I):
+        yield None
+        return
+    if _GPU_LOCK.resolve() != _GPU_LOCK:
+        raise accel.DeviceError('显卡锁路径异常，无法安全编码。')
     _GPU_LOCK.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(_GPU_LOCK, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:

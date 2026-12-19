@@ -1,12 +1,14 @@
-"""Let the Windows user choose a local folder. Browser commands carry only a session ticket."""
+"""Only the system picker grants access. Browser commands carry a session ticket."""
 import base64
+import ntpath
 import os
 import re
 import subprocess
+import sys
 import threading
 import uuid
 
-from .agent.project_store import _directory
+from .agent.project_store import _directory, _identity as _directory_identity
 
 
 _PICKER = '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
@@ -42,10 +44,25 @@ try {
   } else { [Console]::WriteLine('CANCEL') }
 } finally { $d.Dispose() }
 """
+# The macOS script has no parameters, including the initial directory. Never
+# interpret browser input or even a previously selected name as AppleScript.
+_MAC_SCRIPT = """
+try
+    activate
+    set selectedFolder to choose folder with prompt "选择视频、EDL 或项目所在的文件夹"
+    return "OK:" & (POSIX path of selectedFolder)
+on error number -128
+    return "CANCEL"
+end try
+"""
+
+
+class _SelectedRoot(str):
+    """Bind the server-side grant to the directory opened by project_store."""
 
 
 def display(root):
-    if re.match(r'^/mnt/[a-z](?:/|$)', root):
+    if sys.platform == 'linux' and re.match(r'^/mnt/[a-z](?:/|$)', root):
         return root[5].upper() + ':\\' + root[7:].replace('/', '\\')
     return root
 
@@ -54,9 +71,27 @@ def _select(initial):
     if not _dialog_lock.acquire(blocking=False):
         raise ValueError('请先完成已有的文件夹选择。')
     try:
+        if sys.platform == 'darwin':
+            env = {k: os.environ[k] for k in ('HOME', 'TMPDIR', 'USER', 'LANG', 'LC_CTYPE') if k in os.environ}
+            output = subprocess.run(['/usr/bin/osascript', '-e', _MAC_SCRIPT],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, check=True, timeout=240, env=env).stdout
+            data = output.removesuffix(b'\n')
+            if data == b'CANCEL':
+                return None
+            if len(data) > 65536 or not data.startswith(b'OK:/'):
+                raise ValueError
+            return data[3:].decode('utf-8')
         encoded = base64.b64encode(_SCRIPT.encode('utf-16le')).decode('ascii')
-        command = [_PICKER, '-NoProfile', '-NonInteractive', '-STA', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded]
-        env = {k: os.environ[k] for k in ('PATH', 'WSL_INTEROP', 'WSL_DISTRO_NAME', 'LANG') if k in os.environ}
+        if sys.platform == 'win32':
+            picker = ntpath.join(os.environ['SystemRoot'], 'System32', 'WindowsPowerShell',
+                                 'v1.0', 'powershell.exe')
+            keys = ('SystemRoot', 'SystemDrive', 'WINDIR', 'USERPROFILE', 'TEMP', 'TMP', 'PATH')
+        else:
+            picker = _PICKER
+            keys = ('PATH', 'WSL_INTEROP', 'WSL_DISTRO_NAME', 'LANG')
+        command = [picker, '-NoProfile', '-NonInteractive', '-STA', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded]
+        env = {k: os.environ[k] for k in keys if k in os.environ}
         data = subprocess.run(command, input=base64.b64encode(display(initial).encode()) + b'\n',
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
                               timeout=240, env=env).stdout.strip()
@@ -65,18 +100,29 @@ def _select(initial):
         if not data or len(data) > 65536:
             raise ValueError
         return base64.b64decode(data, validate=True).decode('utf-8')
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, KeyError, ValueError, subprocess.SubprocessError):
         raise ValueError('无法打开系统文件夹窗口，请在本机重试。') from None
     finally:
         _dialog_lock.release()
 
 
 def _local(path):
+    if sys.platform == 'darwin':
+        if (not isinstance(path, str) or not path.startswith('/') or path.startswith('//')
+                or re.search(r'[\x00-\x1f\x7f]', path)
+                or any(p in ('', '.', '..') for p in path.removesuffix('/').split('/')[1:])):
+            raise ValueError('请使用本机磁盘上的文件夹。')
+        return path.removesuffix('/') or '/'
     if not isinstance(path, str) or not re.fullmatch(r'[a-zA-Z]:\\[^\x00-\x1f:/*?"<>|]*', path):
         raise ValueError('请使用本机磁盘上的文件夹。')
-    drive = '/mnt/' + path[0].lower()
     parts = path[3:].rstrip('\\').split('\\') if path[3:].rstrip('\\') else []
-    if not os.path.ismount(drive) or any(not p or p in ('.', '..') or p.endswith((' ', '.')) for p in parts):
+    if any(not p or p in ('.', '..') or p.endswith((' ', '.')) for p in parts):
+        raise ValueError('请使用本机磁盘上的文件夹。')
+    if sys.platform == 'win32':
+        # _directory checks the drive and pins every component before granting access.
+        return ntpath.join(path[:3], *parts)
+    drive = '/mnt/' + path[0].lower()
+    if not os.path.ismount(drive):
         raise ValueError('请使用已挂载的本地文件夹。')
     return os.path.join(drive, *parts)
 
@@ -84,8 +130,7 @@ def _local(path):
 def _identity(root):
     try:
         with _directory(root) as fd:
-            st = os.fstat(fd)
-            return st.st_dev, st.st_ino
+            return _directory_identity(fd)
     except (OSError, ValueError):
         raise ValueError('文件夹无效或不可用，请重新选择。') from None
 
@@ -104,4 +149,8 @@ def resolve(chosen, token, default):
     if (not chosen or not isinstance(token, str) or token != chosen['token']
             or chosen['identity'] != _identity(chosen['root'])):
         raise ValueError('所选位置已失效，请重新选择。')
+    if sys.platform in ('darwin', 'win32'):
+        root = _SelectedRoot(chosen['root'])
+        root.folder_identity = chosen['identity']
+        return root
     return chosen['root']

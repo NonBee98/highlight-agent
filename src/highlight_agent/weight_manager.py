@@ -1,4 +1,4 @@
-"""固定快照补缺（Linux/WSL）。只有 status、install 的 key 可来自界面。
+"""固定快照补缺（Windows 仅 MobileNet）。只有 status、install 的 key 可来自界面。
 
 install 和底层 download 在调用方的后台线程同步执行；progress 应只投递进度，
 不要在回调里等 UI。status 不联网、不写盘、也不等安装锁。不要注册 download 为路由。
@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager, ExitStack
 import errno
-import fcntl
 import hashlib
 import http.client
 import os
@@ -16,13 +15,23 @@ import re
 import secrets
 import shutil
 import stat
+import sys
 import time
 from typing import NamedTuple
 from urllib.parse import urljoin, urlsplit
 
 
-_ROOTS = {'wemm': Path('/mnt/e/models/WeMM-Video-2B'),
-          'viclip': Path('/mnt/e/cache/highlight_viclip_runtime')}
+_ROOT = os.environ.get('HIGHLIGHT_RUNTIME_ROOT')
+if _ROOT is not None and (not Path(_ROOT).is_absolute() or '..' in Path(_ROOT).parts):
+    raise ValueError('HIGHLIGHT_RUNTIME_ROOT 必须是绝对路径，且不能包含 ..')
+if _ROOT is not None:
+    _ROOTS = {'wemm': Path(_ROOT) / 'models/WeMM-Video-2B', 'viclip': Path(_ROOT) / 'viclip'}
+elif sys.platform == 'win32':
+    _ROOTS = {}
+else:
+    _ROOTS = {'wemm': Path('/mnt/e/models/WeMM-Video-2B'), 'viclip': Path('/mnt/e/cache/highlight_viclip_runtime')}
+_WIN_UNAVAILABLE = 'Windows 原生版仅支持 MobileNet，不使用 Linux/WSL 专用模型，也不会切换到云端。'
+_MAC_UNAVAILABLE = 'macOS 不支持 WeMM 和 ViCLIP 的 Linux 本地运行环境，不会切换到云端。'
 _NAMES = {'wemm': 'WeMM-Video-2B', 'viclip': 'ViCLIP'}
 _WEMM = 'https://huggingface.co/tencent/WeMM-Video-2B/resolve/f569414674a7452f60352c2981ee68f7c548e7f8/'
 _VICLIP = 'https://huggingface.co/OpenGVLab/ViCLIP-B-16-hf/resolve/8484a9cb5b1b86e43c3ded53abe7485f52d8b789/'
@@ -86,6 +95,11 @@ class _File(NamedTuple):
     size: int
 
 
+_MOBILE = _File('mobilenet_v3_small-047dcff4.pth',
+                'https://download.pytorch.org/models/mobilenet_v3_small-047dcff4.pth',
+                '047dcff4addef86ea5bc2eff13c9614dc11f47ab1160d0a71a25e7db994f4e1f', 10_306_551)
+
+
 if hashlib.sha256(_SUMS).hexdigest() != _SUMS_SHA:
     raise RuntimeError('内置 WeMM 清单校验失败')
 _hashes = {name: sha for sha, name in (line.split() for line in _SUMS.decode('ascii').splitlines())}
@@ -123,9 +137,12 @@ def _stat(fd, name, directory=False):
 @contextmanager
 def _directory(path, create=False):
     # 整条目录链都用 openat，不对 resolve 后的结果写入；WSL 目录联接按链接拒绝。
+    if sys.platform == 'win32':
+        raise WeightError(_WIN_UNAVAILABLE)
     if path.anchor != '/' or '..' in path.parts:
         raise WeightError('安装目录无效')
-    if create and Path('/mnt/e') in path.parents and not os.path.ismount('/mnt/e'):
+    if (sys.platform == 'linux' and create and Path('/mnt/e') in path.parents
+            and not os.path.ismount('/mnt/e')):
         raise WeightError('请先挂载 E 盘')
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open('/', flags)
@@ -153,6 +170,7 @@ def _directory(path, create=False):
 
 def _lock(fd, write):
     # 目录描述符随上下文关闭即解锁，不创建可被替换的锁文件。
+    import fcntl
     try:
         fcntl.flock(fd, (fcntl.LOCK_EX if write else fcntl.LOCK_SH) | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -238,9 +256,16 @@ def _inspect(fd, files, quick=False):
 
 
 def status(key) -> str:
-    """只检查类型、大小、小文件摘要和运行库入口；大文件完整性由安装和加载时验证。"""
+    """Windows 完整校验 MobileNet；Linux 大文件完整性由安装和加载时验证。"""
+    if sys.platform == 'win32':
+        if type(key) is not str or key != 'mobile':
+            return _WIN_UNAVAILABLE if type(key) is str and key in _NAMES else '不支持的本地模型'
+        from . import weight_win
+        return weight_win.status()
     if type(key) is not str or key not in _ROOTS:
         return '不支持的本地模型'
+    if sys.platform == 'darwin':
+        return _MAC_UNAVAILABLE
     path = _ROOTS[key]
     try:
         with _directory(path) as fd:
@@ -273,14 +298,28 @@ _HF_HOSTS = {'huggingface.co', 'cas-bridge.xethub.hf.co', 'cdn-lfs.huggingface.c
 def _response(url, cancel):
     # 不读取 netrc、HF 登录、浏览器 Cookie 或代理配置，不自动转发任何头或重定向。
     pytorch = url.startswith('https://download.pytorch.org/')
+    options = {}
+    if sys.platform == 'win32':
+        if url != _MOBILE.url:
+            raise WeightError('拒绝非白名单下载')
+        # Use the packaged CA set, not an environment override or SSL key log.
+        import ssl
+        try:
+            import certifi
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.load_verify_locations(cafile=certifi.where())
+        except (ImportError, OSError):
+            raise WeightError('下载证书组件不可用，请检查应用依赖') from None
+        options['context'] = context
     for _ in range(6):
         _check(cancel)
         u = urlsplit(url)
         allowed = (u.netloc in {'download.pytorch.org', 'download-r2.pytorch.org'} if pytorch else
                    u.netloc in _HF_HOSTS or re.fullmatch(r'[a-z0-9-]+\.aws\.cdn\.hf\.co', u.netloc))
-        if u.scheme != 'https' or not allowed or u.fragment or '\\' in url:
+        if (u.scheme != 'https' or not allowed or u.fragment or '\\' in url
+                or (sys.platform == 'win32' and u.path != '/models/' + _MOBILE.name)):
             raise WeightError('拒绝非官方或不安全的下载地址')
-        conn = http.client.HTTPSConnection(u.netloc, timeout=15)
+        conn = http.client.HTTPSConnection(u.netloc, timeout=15, **options)
         try:
             conn.request('GET', u.path + ('?' + u.query if u.query else ''),
                          headers={'Accept-Encoding': 'identity'})
@@ -329,7 +368,7 @@ def _remove_owned(deferred, fd, name, info):
     try:
         unlink_if_same(fd)
     except OSError as exc:
-        if exc.errno != errno.ENXIO:
+        if sys.platform != 'linux' or exc.errno != errno.ENXIO:
             raise
         # WSL 的挂载盘在目录被改名后，旧 dir_fd 的 *at 可能返回 ENXIO。
         # 仅重开内核记录的原目录、按设备和 inode 核实本次创建的文件后清理。
@@ -430,8 +469,15 @@ def _safe_run(*args, **kwargs):
 
 def install(key, progress, cancel) -> str:
     """后台线程入口；成功、错误及取消均返回中文状态，不向外暴露异常详情。"""
+    if sys.platform == 'win32':
+        if type(key) is not str or key != 'mobile':
+            return _WIN_UNAVAILABLE if type(key) is str and key in _NAMES else '不支持的本地模型'
+        from . import weight_win
+        return weight_win.install(progress, cancel)
     if type(key) is not str or key not in _ROOTS:
         return '不支持的本地模型'
+    if sys.platform == 'darwin':
+        return _MAC_UNAVAILABLE
     try:
         result = _safe_run(_ROOTS[key], _FILES[key], progress, cancel,
                            viclip=key == 'viclip', embedded=key == 'wemm')
@@ -445,7 +491,11 @@ def download(url, path, sha, size, progress, cancel) -> str:
     if not (type(url) is str and type(sha) is str and re.fullmatch('[0-9a-f]{64}', sha)
             and type(size) is int and size > 0):
         raise WeightError('下载参数无效')
+    if sys.platform == 'win32':
+        raise WeightError('请在本机编辑器选择 MobileNet')
     mobile = re.fullmatch(r'https://download\.pytorch\.org/models/mobilenet_[a-z0-9_]+-([a-f0-9]{8})\.pth', url)
+    if sys.platform == 'darwin' and not mobile:
+        raise WeightError(_MAC_UNAVAILABLE)
     if not (mobile and sha.startswith(mobile[1])) and not any(
             (url, sha, size) == f[1:] for files in _FILES.values() for f in files):
         raise WeightError('拒绝非白名单下载')

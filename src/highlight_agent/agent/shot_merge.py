@@ -46,7 +46,7 @@ def _validate_centers(centers, count):
     return matrix / norms
 
 
-def _links(cuts, features, seams, cap, threshold, centers):
+def _links(cuts, features, seams, cap, threshold, centers, candidate_centers=None):
     """For each end j, find the earliest start of a mergeable suffix [i, j).
 
     Adjacent endpoints must match AND every pair of clip centers must match.
@@ -59,6 +59,8 @@ def _links(cuts, features, seams, cap, threshold, centers):
         return affinity, earliest
 
     window = deque()
+    external = centers is not None or candidate_centers is not None
+    pairs = []
     previous = None
     remaining = iter(sorted(seams))
     seam = next(remaining, None)
@@ -66,7 +68,7 @@ def _links(cuts, features, seams, cap, threshold, centers):
         start, end = cuts[i], cuts[i + 1]
         while seam is not None and seam <= start:
             seam = next(remaining, None)
-        current = _describe(rows, require_center=centers is None)
+        current = _describe(rows, require_center=not external)
         edge = None
         if previous and current and previous[1].shape == current[0].shape:
             edge = float(previous[1] @ current[0])
@@ -82,25 +84,42 @@ def _links(cuts, features, seams, cap, threshold, centers):
             continue
         while window and end - cuts[window[0][0]] > cap:
             window.popleft()
-        # Do not ask for a second encoder until a pair survives the independent
-        # edge, seam and duration gates. The first surviving pair loads all rows.
-        if window and callable(centers):
-            centers = _validate_centers(centers(), len(features))
-        for old, center in reversed(window):
-            if centers is None:
-                matches = center @ current[2] >= threshold
-            elif threshold == 1:
-                # Identical unit rows can dot to just below 1. Do not relax
-                # the cutoff with an epsilon that would admit distinct rows.
-                matches = np.array_equal(centers[old], centers[i])
-            else:
-                matches = centers[old] @ centers[i] >= threshold
-            if not matches:
-                while window and window[0][0] <= old:
-                    window.popleft()
-                break
+        if external:
+            # Save the suffix allowed by edges/seams/length alone. A nonempty
+            # suffix here always includes i-1. Centers can only shorten it.
+            if window:
+                pairs.append(i)
+        else:
+            for old, center in reversed(window):
+                if not (center @ current[2] >= threshold):
+                    while window and window[0][0] <= old:
+                        window.popleft()
+                    break
         window.append((i, current[2]))
         earliest[i + 1] = window[0][0]
+    if not pairs:
+        return affinity, earliest
+
+    if candidate_centers is not None:
+        indices = sorted(set(pairs).union(i - 1 for i in pairs))
+        values = _validate_centers(candidate_centers(indices), len(indices))
+        centers = values if len(indices) == len(features) else dict(zip(indices, values))
+    elif callable(centers):
+        centers = _validate_centers(centers(), len(features))
+
+    # A center mismatch excludes the older row from this and every longer
+    # suffix. Carry this bound forward, still checking every pair in the group.
+    left = 0
+    for i in pairs:
+        left = max(left, earliest[i + 1])
+        for old in range(i - 1, left - 1, -1):
+            # Identical unit rows can dot to just below 1; never use epsilon.
+            matches = (np.array_equal(centers[old], centers[i]) if threshold == 1
+                       else centers[old] @ centers[i] >= threshold)
+            if not matches:
+                left = old + 1
+                break
+        earliest[i + 1] = left
     return affinity, earliest
 
 
@@ -157,14 +176,17 @@ def _anchors(cuts, lower, upper, seams, affinity):
 
 
 def partition(clips, features, minimum, maximum, *, seams=(), threshold=0.93,
-              centers=None) -> list[dict]:
+              centers=None, candidate_centers=None) -> list[dict]:
     """Return contiguous cleaned-time clips, with 0 meaning no duration limit.
 
     Repair lengths first, then remove only visually supported cuts. The visual
     span cap never forces a split. Reuse original timestamps at retained cuts.
     Optional centers are a float32 (N, 512) matrix or its zero-argument loader.
-    They replace group evidence only, never first/last rows of features.
+    Alternatively candidate_centers(indices) returns just the requested rows
+    in order. Both replace group evidence only, never first/last rows.
     """
+    if candidate_centers is not None and centers is not None:
+        raise ValueError('不能同时指定两组中心特征')
     if centers is not None and not callable(centers):
         centers = _validate_centers(centers, len(clips))
     if not clips:
@@ -180,7 +202,7 @@ def partition(clips, features, minimum, maximum, *, seams=(), threshold=0.93,
     upper = max(upper, _parts(total, total // lower))
     joins = {_ms(t) for t in seams}
     affinity, earliest = _links(cuts, features, joins, min(upper, _VISUAL_SPAN_MS), threshold,
-                                centers)
+                                centers, candidate_centers)
     anchors = _anchors(cuts, lower, upper, joins, affinity)
 
     merged = [0]

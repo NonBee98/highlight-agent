@@ -1,4 +1,4 @@
-"""Local highlight projects (Linux/WSL). Only the server supplies root and input files.
+"""Local highlight projects. Only the server supplies root and input files.
 
 .hproj is JSON, not an archive. Media lives in project_media/<sha256>/<safe name>.
 The checksum detects damage; it is not authentication. The caller still validates
@@ -6,13 +6,13 @@ editor state and must never interpret document fields as filesystem paths.
 """
 
 import errno
-import fcntl
 import hashlib
 import json
 import os
 import re
 import secrets
 import stat
+import sys
 import unicodedata
 from contextlib import ExitStack, contextmanager, suppress
 
@@ -23,7 +23,6 @@ _MAX_PROJECT = 128 * 1024 * 1024
 _BLOCK = 1024 * 1024
 _VIDEO_TYPES = {".mp4", ".mov", ".m4v", ".3gp", ".webm", ".mkv", ".avi", ".ts",
                 ".mts", ".m2ts", ".mpg", ".mpeg", ".flv", ".wmv"}
-_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _DEVICE = re.compile(r"CON|PRN|AUX|NUL|CLOCK\$|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9]", re.I)
 _BAD_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]')
 _PATH = re.compile(r"^(?:[/\\]|[a-z]:[/\\]|file:)|(?:^|[/\\])\.\.(?:[/\\]|$)", re.I)
@@ -44,7 +43,7 @@ def _errors(message):
     except _Invalid:
         raise
     except OSError as exc:
-        if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+        if exc.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)):
             raise _Invalid("磁盘空间不足。") from None
         raise _Invalid(message) from None
     except (ValueError, TypeError, RecursionError, OverflowError, MemoryError):
@@ -70,43 +69,109 @@ def _filename(name, suffix):
     return stem + suffix
 
 
-@contextmanager
-def _directory(path, lock=None):
-    # Pin every component, including ancestors of trusted local source paths.
-    if not isinstance(path, str) or not path.startswith("/") or ".." in path.split("/"):
-        raise _Invalid("本地目录无效。")
-    fd = os.open("/", _DIR_FLAGS)
-    try:
-        for part in path.split("/"):
-            if part and part != ".":
-                child = os.open(part, _DIR_FLAGS, dir_fd=fd)
-                os.close(fd)
-                fd = child
-        if lock is not None:
-            fcntl.flock(fd, lock)
-        yield fd
-    finally:
-        os.close(fd)
+if os.name == "nt":
+    from .project_store_windows import (_directory, _identity, _link, _open_read,
+                                        _staged, _stat, _subdir, _unlink_if_same)
+else:
+    import fcntl
+
+    _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+    @contextmanager
+    def _directory(path, lock=None):
+        # Pin every component, including ancestors of trusted local source paths.
+        if not isinstance(path, str) or not path.startswith("/") or ".." in path.split("/"):
+            raise _Invalid("本地目录无效。")
+        expected = getattr(path, "folder_identity", None)
+        # macOS supplies /var/folders/... as TMPDIR. Map only the system aliases;
+        # keep O_NOFOLLOW on every component, including the actual private tree.
+        if sys.platform == "darwin" and path.startswith(("/var/", "/tmp/")):
+            alias = "/" + path.split("/", 2)[1]
+            if os.path.islink(alias) and os.readlink(alias) in ("private" + alias, "/private" + alias):
+                path = "/private" + path
+        fd = os.open("/", _DIR_FLAGS)
+        try:
+            for part in path.split("/"):
+                if part and part != ".":
+                    child = os.open(part, _DIR_FLAGS, dir_fd=fd)
+                    os.close(fd)
+                    fd = child
+            if expected is not None:
+                info = os.fstat(fd)
+                if expected != (info.st_dev, info.st_ino):
+                    raise _Invalid("所选位置已失效，请重新选择。")
+            if lock is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX if lock == "write" else fcntl.LOCK_SH)
+            yield fd
+        finally:
+            os.close(fd)
 
 
-@contextmanager
-def _subdir(parent, name, create=False):
-    if create:
-        with suppress(FileExistsError):
-            os.mkdir(name, mode=0o700, dir_fd=parent)
-    fd = os.open(name, _DIR_FLAGS, dir_fd=parent)
-    try:
-        yield fd
-    finally:
-        os.close(fd)
+    @contextmanager
+    def _subdir(parent, name, create=False):
+        if create:
+            with suppress(FileExistsError):
+                os.mkdir(name, mode=0o700, dir_fd=parent)
+        fd = os.open(name, _DIR_FLAGS, dir_fd=parent)
+        try:
+            yield fd
+        finally:
+            os.close(fd)
+
+
+    def _identity(directory):
+        st = os.fstat(directory)
+        return st.st_dev, st.st_ino
+
+
+    def _stat(parent, name):
+        return os.stat(name, dir_fd=parent, follow_symlinks=False)
+
+
+    def _open_read(parent, name):
+        return os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+
+
+    def _link(parent, source, directory, name):
+        identity = _stat(parent, source)
+        os.link(source, name, src_dir_fd=parent, dst_dir_fd=directory, follow_symlinks=False)
+        return identity
+
+
+    def _unlink_if_same(directory, name, identity):
+        with suppress(FileNotFoundError):
+            if os.path.samestat(identity, _stat(directory, name)):
+                os.unlink(name, dir_fd=directory)
+
+
+    @contextmanager
+    def _staged(directory, write):
+        # Same-filesystem link is atomic and, unlike replace/rename, never clobbers.
+        tmp = ".highlight-" + secrets.token_hex(16) + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o600, dir_fd=directory)
+        identity = None
+        try:
+            with os.fdopen(fd, "wb") as out:
+                identity = os.fstat(fd)
+                write(out)
+                out.flush()
+                os.fsync(fd)
+            yield lambda parent, name: _link(directory, tmp, parent, name)
+        finally:
+            if identity is not None:
+                _unlink_if_same(directory, tmp, identity)
+            # Some WSL mounts cannot fsync a directory. Never undo a published file.
+            with suppress(OSError):
+                os.fsync(directory)
 
 
 @contextmanager
 def _reader(parent, name, links=None):
-    before = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    before = _stat(parent, name)
     if not stat.S_ISREG(before.st_mode) or (links is not None and before.st_nlink != links):
         raise _Invalid("本地文件无效。")
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    fd = _open_read(parent, name)
     with os.fdopen(fd, "rb") as stream:
         if not os.path.samestat(before, os.fstat(fd)):
             raise _Invalid("文件已变化，请重试。")
@@ -116,28 +181,9 @@ def _reader(parent, name, links=None):
             raise _Invalid("文件已变化，请重试。")
 
 
-@contextmanager
-def _staged(directory, write):
-    # Same-filesystem link is atomic and, unlike replace/rename, never clobbers.
-    tmp = ".highlight-" + secrets.token_hex(16) + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                 0o600, dir_fd=directory)
-    try:
-        with os.fdopen(fd, "wb") as out:
-            write(out)
-            out.flush()
-            os.fsync(fd)
-        yield tmp
-    finally:
-        os.unlink(tmp, dir_fd=directory)
-        # Some WSL mounts cannot fsync a directory. Never undo a published file.
-        with suppress(OSError):
-            os.fsync(directory)
-
-
 def _publish(directory, name, write, rollback=None):
     stem, extension = os.path.splitext(name)
-    with _staged(directory, write) as tmp:
+    with _staged(directory, write) as install:
         used = {entry.casefold() for entry in os.listdir(directory)}
         version = 1
         while True:
@@ -147,8 +193,7 @@ def _publish(directory, name, write, rollback=None):
             candidate = stem + tail
             if candidate.casefold() not in used:
                 try:
-                    os.link(tmp, candidate, src_dir_fd=directory, dst_dir_fd=directory,
-                            follow_symlinks=False)
+                    install(directory, candidate)
                     if rollback is not None:
                         rollback.pop_all()  # Media is now referenced, even if unlink fails.
                     return candidate
@@ -209,7 +254,7 @@ def _digest(stream, size, ext, out=None):
 
 @contextmanager
 def _source(path):
-    if not isinstance(path, str) or not path.startswith("/") or _suffix(path) not in _VIDEO_TYPES:
+    if not isinstance(path, str) or not os.path.isabs(path) or _suffix(path) not in _VIDEO_TYPES:
         raise _Invalid(_BAD_VIDEO)
     folder, name = os.path.split(path)
     with _directory(folder) as parent, _reader(parent, name) as (stream, size):
@@ -220,26 +265,33 @@ def _verify(bucket, name, size, digest, hashed=None):
     # Identical bytes with different video suffixes may have in-bucket aliases.
     # Never follow links or accept a hard link into an unrelated directory.
     aliases = os.listdir(bucket)
+    # HFS+ can decompose a filename on write. Accept only one canonical match,
+    # then verify the actual inode, links and digest exactly as before.
+    if sys.platform in ("darwin", "win32") and name not in aliases:
+        nfc = unicodedata.normalize("NFC", name)
+        matches = [n for n in aliases if unicodedata.normalize("NFC", n) == nfc]
+        if len(matches) == 1:
+            name = matches[0]
     if name not in aliases or any(not _safe(n) or _suffix(n) not in _VIDEO_TYPES for n in aliases):
         raise _Invalid(_BAD_VIDEO)
     with _reader(bucket, name, links=len(aliases)) as (stream, actual):
         identity = os.fstat(stream.fileno())
         for other in aliases:
-            entry = os.stat(other, dir_fd=bucket, follow_symlinks=False)
+            entry = _stat(bucket, other)
             if not os.path.samestat(identity, entry):
                 raise _Invalid(_BAD_VIDEO)
         # Re-saving an opened project already hashed this exact managed file.
         same = hashed is not None and os.path.samestat(identity, hashed)
         if actual != size or (not same and _digest(stream, actual, _suffix(name)) != digest):
             raise _Invalid(_BAD_VIDEO)
+    return name
 
 
 def _remove_new_file(directory, digest, name, identity):
     # Called only before commit and under the exclusive root lock. Don't remove
     # anything preexisting or subsequently replaced by another filesystem user.
     with suppress(OSError), _subdir(directory, _MEDIA) as store, _subdir(store, digest) as bucket:
-        if os.path.samestat(identity, os.stat(name, dir_fd=bucket, follow_symlinks=False)):
-            os.unlink(name, dir_fd=bucket)
+        _unlink_if_same(bucket, name, identity)
 
 
 def _persist(directory, store, path, verified, rollback):
@@ -248,11 +300,6 @@ def _persist(directory, store, path, verified, rollback):
         digest = _digest(stream, size, ext)
         name = original if _safe(original) else "video" + os.path.splitext(original)[1]
         with _subdir(store, digest, create=True) as bucket:
-            def install(parent, source):
-                identity = os.stat(source, dir_fd=parent, follow_symlinks=False)
-                os.link(source, name, src_dir_fd=parent, dst_dir_fd=bucket, follow_symlinks=False)
-                rollback.callback(_remove_new_file, directory, digest, name, identity)
-
             entries = os.listdir(bucket)
             if entries:
                 existing = next((n for n in entries if _suffix(n) == ext), entries[0])
@@ -261,17 +308,20 @@ def _persist(directory, store, path, verified, rollback):
                 if _suffix(existing) == ext:
                     name = existing
                 else:
-                    install(bucket, existing)
+                    identity = _link(bucket, existing, bucket, name)
+                    rollback.callback(_remove_new_file, directory, digest, name, identity)
             else:
                 def copy(out):
                     if _digest(stream, size, ext, out) != digest:
                         raise _Invalid(_BAD_VIDEO)
 
-                with _staged(store, copy) as tmp:
-                    install(store, tmp)
+                with _staged(store, copy) as install:
+                    identity = install(bucket, name)
+                    rollback.callback(_remove_new_file, directory, digest, name, identity)
             verified.add(digest)
-            with suppress(OSError):
-                os.fsync(bucket)
+            if os.name != "nt":
+                with suppress(OSError):
+                    os.fsync(bucket)
         return {"name": name, "sha256": digest, "size": size}
 
 
@@ -343,13 +393,13 @@ def _read_project(directory, name):
 def list_projects(root: str) -> list[str]:
     """List only regular top-level projects; validate contents on open."""
     found = []
-    with _errors("无法读取项目列表。"), _directory(root, fcntl.LOCK_SH) as directory:
+    with _errors("无法读取项目列表。"), _directory(root, "read") as directory:
         for name in os.listdir(directory):
             if not name.lower().endswith(_PROJECT):
                 continue
             try:
                 _filename(name, _PROJECT)
-                info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                info = _stat(directory, name)
             except (OSError, ValueError):
                 continue
             if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
@@ -363,7 +413,7 @@ def save_project(root: str, name: str, document: dict, media: dict[str, str]) ->
         filename = _filename(name, _PROJECT)
         _check_inputs(document, media)
         manifest, cached, verified = {}, {}, set()
-        with _directory(root, fcntl.LOCK_EX) as directory, ExitStack() as rollback:
+        with _directory(root, "write") as directory, ExitStack() as rollback:
             if media:
                 with _errors(_BAD_VIDEO), _subdir(directory, _MEDIA, create=True) as store:
                     for key, path in media.items():
@@ -385,12 +435,12 @@ def save_project(root: str, name: str, document: dict, media: dict[str, str]) ->
 
 def load_project(root: str, name: str) -> tuple[dict, dict[str, str]]:
     """Return the document and verified absolute paths within this app's store."""
-    with _errors(_BAD_PROJECT), _directory(root, fcntl.LOCK_SH) as directory:
+    with _errors(_BAD_PROJECT), _directory(root, "read") as directory:
         filename = _filename(name, _PROJECT)
         if name.lower().endswith(_PROJECT) and name != filename and name in os.listdir(directory):
             filename = name
         document, manifest = _read_project(directory, filename)
-        paths, verified = {}, set()
+        paths, verified = {}, {}
         if manifest:
             with _errors(_BAD_VIDEO), _subdir(directory, _MEDIA) as store:
                 for key, item in manifest.items():
@@ -398,9 +448,8 @@ def load_project(root: str, name: str) -> tuple[dict, dict[str, str]]:
                     record = (digest, basename, size)
                     if record not in verified:
                         with _subdir(store, digest) as bucket:
-                            _verify(bucket, basename, size, digest)
-                        verified.add(record)
-                    paths[key] = os.path.join(root, _MEDIA, digest, basename)
+                            verified[record] = _verify(bucket, basename, size, digest)
+                    paths[key] = os.path.join(root, _MEDIA, digest, verified[record])
         return document, paths
 
 
@@ -418,5 +467,5 @@ def write_export(root: str, name: str, suffix: str, source: bytes | str) -> str:
                     _digest(stream, size, suffix, out)
         else:
             raise _Invalid("导出文件类型无效。")
-        with _directory(root, fcntl.LOCK_EX) as directory:
+        with _directory(root, "write") as directory:
             return _publish(directory, _filename(name, suffix), write)

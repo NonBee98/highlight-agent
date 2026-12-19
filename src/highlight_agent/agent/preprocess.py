@@ -29,39 +29,55 @@ from numbers import Real
 from pathlib import Path
 
 
-_GPU_LOCK = Path("/mnt/e/cache/highlight_wemm/runtime/gpu.lock")
+_ROOT = os.environ.get('HIGHLIGHT_RUNTIME_ROOT')
+if _ROOT is not None and (not Path(_ROOT).is_absolute() or '..' in Path(_ROOT).parts):
+    raise ValueError('HIGHLIGHT_RUNTIME_ROOT 必须是绝对路径，且不能包含 ..')
+_GPU_LOCK = Path(_ROOT) / 'runtime/gpu.lock' if _ROOT is not None else Path('/mnt/e/cache/highlight_wemm/runtime/gpu.lock')
+VICLIP_UNAVAILABLE = "ViCLIP 仅支持 Linux，macOS 和 Windows 请使用 MobileNet。"
+
+
+def _check_cancel(cancel_event):
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("预处理已取消")
 
 
 class _TransNetUnavailable(Exception):
-    """只标记 CUDA 准入/分配故障，不能把坏输入或模型异常当作换卡理由。"""
-
-
-def _transnet_worker_init(parent, lease_fd):
-    if not sys.flags.isolated or not sys.flags.dont_write_bytecode or lease_fd < -1:
-        raise RuntimeError("智能镜头切进程未隔离")
-    if sys.platform == "linux":
-        import ctypes
-        if ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0) or os.getppid() != parent:
-            raise RuntimeError("智能镜头切父进程已退出或无法设置退出保护")
-    _check_visible(cpu=lease_fd == -1)
-    if lease_fd == -1:
-        return
-    import fcntl
-    os.set_inheritable(lease_fd, False)  # 不向后续解码进程传递
-    if (_GPU_LOCK.resolve(strict=True) != _GPU_LOCK or
-            not os.path.samestat(os.fstat(lease_fd), _GPU_LOCK.stat())):
-        raise RuntimeError("智能镜头切显卡锁不匹配")
-    fcntl.flock(lease_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    """只有 CUDA 准入/分配故障才允许自动模式尝试下一个候选。"""
 
 
 @contextmanager
-def _transnet_device(torch, *, lease_fd=-1):
-    """仅在子进程设置单卡显存上限；CPU 路径不查询 CUDA。"""
-    if lease_fd == -1:
+def _transnet_lease(cancel_event=None):
+    if sys.platform != "linux":
+        raise accel.DeviceError("智能镜头切的 CUDA 推理仅支持 Linux，请使用 CPU。")
+    import fcntl
+    if _GPU_LOCK.resolve() != _GPU_LOCK:
+        raise accel.DeviceError("智能镜头切显卡锁路径异常")
+    _GPU_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with _GPU_LOCK.open("a") as lease:
+        deadline = time.monotonic() + 600
+        while True:
+            _check_cancel(cancel_event)
+            try:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("智能镜头切等待本地 GPU 超时")
+                time.sleep(.1)
+        # 父子共用同一打开文件描述；只 close，不能 LOCK_UN 提前解除另一方的锁。
+        yield lease.fileno()
+
+
+@contextmanager
+def _transnet_device(torch, *, lease_fd=None):
+    """没有继承并校验通过的单卡租约时只能用 CPU，不查询 CUDA。"""
+    if lease_fd in (None, -1):
         yield "cpu"
         return
+
     try:
         _check_visible(torch.cuda)
+        # 给 CUDA 上下文、工作区和系统留余量。预算只约束本次 TransNetV2。
         free, total = torch.cuda.mem_get_info(0)
         budget = min(4 * 1024 ** 3, free - 1024 ** 3)
         if budget < 512 * 1024 ** 2:
@@ -75,47 +91,69 @@ def _transnet_device(torch, *, lease_fd=-1):
         torch.cuda.empty_cache()
 
 
-def _transnet_frames(video, threshold, *, lease_fd=-1):
+def _transnet_frames(video, threshold, *, lease_fd=None):
     import torch
     with _transnet_device(torch, lease_fd=lease_fd) as device:
         from transnetv2_pytorch import TransNetV2
         model = TransNetV2()
         try:
             try:
-                model.to(device)
+                model = model.to(device)
             except RuntimeError:
-                if lease_fd >= 0:
+                if device == "cuda:0":
                     raise _TransNetUnavailable from None
                 raise
-            model.eval()
+            model = model.eval()
             with torch.no_grad():
                 shots = model.detect_scenes(video, threshold=threshold)
             return [float(s["start_frame"]) for s in (shots or [])[1:]
                     if s.get("start_frame", 0) > 0]
         except RuntimeError as exc:
-            if lease_fd >= 0 and isinstance(exc, torch.cuda.OutOfMemoryError):
+            if device == "cuda:0" and isinstance(exc, torch.cuda.OutOfMemoryError):
                 raise _TransNetUnavailable from None
             raise
         finally:
             del model
 
 
-# 独立入口不导入 agent、配置或 UI；先验租约和设备掩码，再导入 torch。
+def _transnet_worker_init(parent, lease_fd):
+    if not sys.flags.isolated or not sys.flags.dont_write_bytecode or lease_fd < -1:
+        raise RuntimeError("智能镜头切进程未隔离")
+    if sys.platform == "linux":
+        import ctypes
+        # PR_SET_PDEATHSIG；再查父 PID，覆盖 exec 到安装信号之间的竞态。
+        if ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0) or os.getppid() != parent:
+            raise RuntimeError("智能镜头切父进程已退出或无法设置退出保护")
+    if sys.platform != "linux" and lease_fd != -1:
+        raise RuntimeError("智能镜头切的 CUDA 推理仅支持 Linux")
+    _check_visible(cpu=lease_fd == -1)
+    if lease_fd == -1:
+        return
+
+    import fcntl
+    os.set_inheritable(lease_fd, False)  # 不传给后续启动的解码器
+    if (_GPU_LOCK.resolve(strict=True) != _GPU_LOCK or
+            not os.path.samestat(os.fstat(lease_fd), _GPU_LOCK.stat())):
+        raise RuntimeError("智能镜头切 GPU 锁文件不匹配")
+    # 在继承的同一个 FD 上确认独占，不重新 open，也不在模型返回时释放。
+    fcntl.flock(lease_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+# 只运行独立的模型入口，不导入应用、配置或 UI。先校验租约再导入 torch。
 if __name__ == "__main__":
     import runpy
-    _check_visible = runpy.run_path(str(Path(__file__).with_name("model_devices.py")))["check_visible"]
-    if len(sys.argv) == 3:  # 兼容原来的独立入口；没有租约只能在这个子进程使用 CPU。
-        parent, lease_fd = os.getppid(), -1
+    helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "model_devices.py")
+    _check_visible = runpy.run_path(helper)["check_visible"]
+    parent, fd = (os.getppid(), -1) if len(sys.argv) == 3 else map(int, sys.argv[1:3])
+    if len(sys.argv) == 3:  # 原独立入口没有租约，强制只在这个子进程用 CPU。
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
-    else:
-        parent, lease_fd = map(int, sys.argv[1:3])
     try:
-        _transnet_worker_init(parent, lease_fd)
+        _transnet_worker_init(parent, fd)
     except (RuntimeError, OSError):
         raise SystemExit(20) from None
     try:
         with redirect_stdout(sys.stderr):
-            frames = _transnet_frames(sys.argv[-2], float(sys.argv[-1]), lease_fd=lease_fd)
+            frames = _transnet_frames(sys.argv[-2], float(sys.argv[-1]), lease_fd=fd)
     except _TransNetUnavailable:
         raise SystemExit(21) from None
     print(json.dumps(frames, allow_nan=False))
@@ -125,6 +163,7 @@ from . import acceleration as accel
 from . import tools as T
 from .config import RUNS_DIR
 from .model_devices import check_visible as _check_visible, model_devices
+from ..bootstrap import transnet_python
 
 # 预切片方式
 STRATEGIES = ["scene_cut", "keyframe_cut", "smart_cut", "motion_cut"]
@@ -132,40 +171,16 @@ STRATEGY_LABELS = {"scene_cut": "按场景变换切", "keyframe_cut": "按关键
                    "smart_cut": "智能镜头切（AI）", "motion_cut": "运动分析切"}
 
 
-def _check_cancel(cancel_event):
-    if cancel_event is not None and cancel_event.is_set():
-        raise InterruptedError("预处理已取消")
-
-
-@contextmanager
-def _transnet_lease(cancel_event):
-    import fcntl
-    _GPU_LOCK.parent.mkdir(parents=True, exist_ok=True)
-    if _GPU_LOCK.resolve() != _GPU_LOCK:
-        raise accel.DeviceError("智能镜头切显卡锁路径异常")
-    with _GPU_LOCK.open("a") as lease:
-        deadline = time.monotonic() + 600
-        while True:
-            _check_cancel(cancel_event)
-            try:
-                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("智能镜头切等待本地 GPU 超时")
-                time.sleep(.1)
-        # 父子共用同一打开文件描述，双方只关 FD，绝不提前 LOCK_UN。
-        yield lease.fileno()
-
-
 def _transnet_attempt(video, threshold, mask, cancel_event):
     _check_cancel(cancel_event)
     env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR", "LD_LIBRARY_PATH",
                                      "OMP_NUM_THREADS",
                                      "OPENBLAS_NUM_THREADS", "SYSTEMROOT") if k in os.environ}
+    if _ROOT is not None:
+        env["HIGHLIGHT_RUNTIME_ROOT"] = _ROOT
     env.update(CUDA_VISIBLE_DEVICES=mask, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
+    # 先入栈租约，后入栈 Popen：包括异常回收在内，必须先 wait/reap，再关父 FD。
     with ExitStack() as stack:
-        # 最后才退父端租约，包含启动异常、取消、wait 和正常回收。
         fd = -1
         if mask:
             try:
@@ -175,7 +190,8 @@ def _transnet_attempt(video, threshold, mask, cancel_event):
             except OSError:
                 raise accel.DeviceError("智能镜头切无法取得显卡锁") from None
         _check_cancel(cancel_event)
-        cmd = [sys.executable, "-I", "-B", os.path.abspath(__file__),
+        # Keep the venv launcher path, not the target of its Python symlink.
+        cmd = [str(transnet_python() or sys.executable), "-I", "-B", os.path.abspath(__file__),
                str(os.getpid()), str(fd), video, str(threshold)]
         proc = stack.enter_context(subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -190,7 +206,7 @@ def _transnet_attempt(video, threshold, mask, cancel_event):
                 except subprocess.TimeoutExpired:
                     continue
         finally:
-            # 只回收本次新建的进程组。
+            # 包括解码、推理和退出过程中的取消。只回收本次新建的进程组。
             if proc.poll() is None:
                 try:
                     if os.name == "posix":
@@ -249,6 +265,7 @@ DEFAULTS = {
     "repeat_strength": 0.0,  # 光流近重复剔除，独立于乱移剔除，0 关闭
     "merge_threshold": 0.93,  # 初切后视觉合并的最低余弦相似度，0 也参与比较
     "merge_encoder": "mobilenet",  # 仅选分组中心；头尾证据始终来自 MobileNet
+    "target_clips": 0,       # 0 沿用阈值；正数改用相邻聚类，不为凑数拆片
     "min_clip_d": 1.0,       # 碎段并入相邻较长段的最小片段时长（秒）
     "max_clip_d": 0.0,
 }
@@ -636,12 +653,18 @@ def _render_cleaned(video, cleaned_path, good, has_audio, raw_path=None):
 
 
 def _partition(clips, features, minimum, maximum, seams, *,
-               merge_threshold=DEFAULTS["merge_threshold"], centers=None):
+               merge_threshold=DEFAULTS["merge_threshold"], centers=None, candidate_centers=None):
     from .shot_merge import partition
 
     options = {} if centers is None else {"centers": centers}
+    if candidate_centers is not None:
+        options["candidate_centers"] = candidate_centers
     result = partition([dict(c) for c in clips], features, minimum, maximum,
                        seams=seams, threshold=merge_threshold, **options)
+    return _checked_partition(clips, result)
+
+
+def _checked_partition(clips, result, seams=()):
     # 聚类只许动剪点。拒绝净片上的空洞、重叠和首尾丢失。
     pos = 0.0
     for i, clip in enumerate(result, 1):
@@ -650,12 +673,47 @@ def _partition(clips, features, minimum, maximum, seams, *,
         pos = clip["end"]
     if not result or pos != clips[-1]["end"]:
         raise ValueError("合并改变了净片总时长")
+    if seams and not set(seams).issubset({0.0, *(c["end"] for c in result)}):
+        raise ValueError("目标合并跨越了剔除接缝")
     return result
+
+
+def _needs_visual_merge(clips, seams, maximum, target_clips, features=None):
+    """目标模式不设余弦门槛；没有可合并的相邻对时也不必加载模型。"""
+    if not target_clips:
+        return len(clips) > 1
+    if len(clips) <= target_clips:
+        return False
+    joins = set(seams)
+    upper = max(1, round(maximum * 1000)) if maximum > 0 else 0
+    for i in range(1, len(clips)):
+        if clips[i]["start"] in joins:
+            continue
+        if upper and round(clips[i]["end"] * 1000) - round(clips[i - 1]["start"] * 1000) > upper:
+            continue
+        if features is None or (features[i - 1] is not None and features[i] is not None):
+            return True
+    return False
+
+
+def _repair_target_lengths(clips, minimum, maximum, seams):
+    # 原 partition 把保留接缝当作偏好。目标模式即使遇到孤立短段也不能跨缝。
+    from .shot_merge import partition
+
+    joins = set(seams)
+    result = []
+    start = 0
+    for i, clip in enumerate(clips, 1):
+        if i == len(clips) or clip["end"] in joins:
+            for row in partition(clips[start:i], None, minimum, maximum):
+                result.append(dict(row, idx=len(result) + 1))
+            start = i
+    return _checked_partition(clips, result, seams)
 
 
 def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimum, maximum,
                       *, report, merge_threshold=DEFAULTS["merge_threshold"],
-                      merge_encoder=DEFAULTS["merge_encoder"], cancel_event=None):
+                      merge_encoder=DEFAULTS["merge_encoder"], target_clips=0, cancel_event=None):
     """clips 为 None 时等净片编码完成后按关键帧初切。只有旁路编码失败才重试主路。"""
     _check_cancel(cancel_event)
     if clips is None:
@@ -664,7 +722,7 @@ def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimu
         sample = bool(seams) or end >= 2 * minimum or 0 < maximum < end
     else:
         end = clips[-1]["end"]
-        sample = len(clips) > 1
+        sample = _needs_visual_merge(clips, seams, maximum, target_clips)
     features = None
     encoder = None
     fallback = ""
@@ -689,7 +747,7 @@ def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimu
                 tmp = stack.enter_context(tempfile.TemporaryDirectory(dir=out_dir, prefix=".shots-"))
                 raw_path = os.path.join(tmp, "samples.rgb")
                 _render_cleaned(video, cleaned_path, good, has_audio, raw_path)
-            except InterruptedError:
+            except (InterruptedError, accel.DeviceError):
                 raise
             except Exception as exc:
                 fallback = f"{type(exc).__name__}: {exc}"
@@ -715,8 +773,9 @@ def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimu
             report(0.9, f"初切完成（{len(clips)} 段）")
 
             started = time.perf_counter()
-        if len(clips) == 1:
-            fallback = ""  # 无相邻片段，不需要旁路特征。
+            sample = _needs_visual_merge(clips, seams, maximum, target_clips)
+        if not sample:
+            fallback = ""  # 不需要视觉合并，旁路失败也不算降级。
         elif raw_path:
             try:
                 size = os.path.getsize(raw_path) if os.path.isfile(raw_path) else 0
@@ -729,6 +788,8 @@ def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimu
                 features = extract(raw_path, [dict(c) for c in clips])
                 if len(features) != len(clips) or sum(f is not None for f in features) < 2:
                     raise ValueError("可供比较的片段特征不足")
+                if target_clips and not _needs_visual_merge(clips, seams, maximum, target_clips, features):
+                    raise ValueError("可合并的相邻片段缺少视觉特征")
                 if cancel_event is not None:
                     accel.note(cancel_event, "mobile", accel.Device("cpu", "CPU", "cpu", -1))
             except Exception as exc:
@@ -738,13 +799,18 @@ def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimu
                 features = None
     _check_cancel(cancel_event)
 
-    def load_centers():
+    def load_centers(indices):
         nonlocal encoder
         _check_cancel(cancel_event)
         from .viclip_runtime import extract_centers
         notify(.93, "正在视觉合并 ViCLIP")
-        centers = extract_centers(cleaned_path, [dict(c) for c in clips], cancel_event=cancel_event)
+        # 仍交给解码器全部原始窗口，不能因某段不参与视觉比较而漏检空段。
+        subset = {} if len(indices) == len(clips) else {"indices": indices}
+        centers = extract_centers(cleaned_path, [dict(c) for c in clips],
+                                  cancel_event=cancel_event, **subset)
         _check_cancel(cancel_event)
+        if centers is None:
+            raise ValueError("ViCLIP 未返回中心特征")
         encoder = "viclip"
         return centers
 
@@ -754,9 +820,16 @@ def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimu
             if merge_encoder == "mobilenet":
                 notify(.92, "正在视觉合并 MobileNet")
                 encoder = "mobilenet"
-            final = _partition(clips, features, minimum, maximum, seams,
-                               merge_threshold=merge_threshold,
-                               centers=load_centers if merge_encoder == "viclip" else None)
+            if target_clips:
+                from .target_merge import merge_to_target
+                centers = load_centers(range(len(clips))) if merge_encoder == "viclip" else None
+                final = merge_to_target([dict(c) for c in clips], features, minimum, maximum,
+                                        seams=seams, target_clips=target_clips, centers=centers)
+                final = _checked_partition(clips, final, seams)
+            else:
+                final = _partition(clips, features, minimum, maximum, seams,
+                                   merge_threshold=merge_threshold,
+                                   candidate_centers=load_centers if merge_encoder == "viclip" else None)
         except Exception as exc:
             if reporting or isinstance(exc, (InterruptedError, accel.DeviceError)):
                 raise
@@ -766,9 +839,13 @@ def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimu
         encoder = None
         if merge_encoder == "viclip":
             fallback = f"ViCLIP 视觉合并失败：{fallback}"
+    if target_clips and (fallback or features is None):
+        final = _repair_target_lengths(clips, minimum, maximum, seams)
+    elif fallback:
         final = _partition(clips, [None] * len(clips), minimum, maximum, seams,
                            merge_threshold=merge_threshold)
     merge = {"before": len(clips), "after": len(final),
+             "target_clips": target_clips, "target_note": "",
              "visual": encoder is not None, "encoder": encoder,
              "transcode_ms": round((rendered_at - render_started) * 1000, 2),
              "elapsed_ms": round((time.perf_counter() - started) * 1000, 2)}
@@ -776,6 +853,28 @@ def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimu
     if fallback:
         merge["fallback"] = fallback
         notes.append(f"视觉合并降级为仅校正片长：{fallback}")
+    if target_clips and (fallback or len(final) != target_clips):
+        if fallback:
+            if raw_path is None:
+                reason = "旁路抽帧失败，仅校正片长"
+            elif features is None:
+                reason = "MobileNet 视觉特征不可用，仅校正片长"
+            elif merge_encoder == "viclip":
+                reason = "ViCLIP 视觉合并失败，仅校正片长"
+            else:
+                reason = "视觉聚类失败，仅校正片长"
+        elif len(clips) < target_clips:
+            reason = "初切片数不足，不为凑数拆分切片"
+        elif len(final) < target_clips:
+            reason = "最短片长校正后切片数不足"
+        elif len(seams) + 1 > target_clips:
+            reason = "不能跨越剔除接缝合并"
+        elif maximum > 0 and (features is None or all(f is not None for f in features)):
+            reason = "受最长片长限制，无法继续合并"
+        else:
+            reason = "没有具备视觉证据且符合片长限制的相邻切片可继续合并"
+        merge["target_note"] = f"目标 {target_clips} 段，实际 {len(final)} 段：{reason}"
+        notes.append(merge["target_note"])
     lengths = [round(c["end"] - c["start"], 9) for c in final]
     if min(lengths) < minimum:
         notes.append(f"最短片段 {min(lengths):g} 秒不足 {minimum:g} 秒，保留全部净片")
@@ -802,13 +901,18 @@ def preprocess_video(video, run_dir=None, strategy="scene_cut",
                      max_clip_d=DEFAULTS["max_clip_d"],
                      progress=None, *, repeat_strength=DEFAULTS["repeat_strength"],
                      merge_threshold=DEFAULTS["merge_threshold"],
-                     merge_encoder=DEFAULTS["merge_encoder"], cancel_event=None):
+                     merge_encoder=DEFAULTS["merge_encoder"], target_clips=DEFAULTS["target_clips"],
+                     cancel_event=None):
     """质量过滤 + 预切片。产物：cleaned.mp4 / clips.json / mapping.json /
     stats.json，返回 stats dict（兼容键 proxy/proxy_duration/removed 等）。"""
     if strategy not in STRATEGIES:
         raise ValueError(f"未知策略 {strategy}，可选：{STRATEGIES}")
     if not isinstance(merge_encoder, str) or merge_encoder not in ("mobilenet", "viclip"):
         raise ValueError("切片合并编码器 merge_encoder 只能为 mobilenet 或 viclip")
+    if sys.platform in ("darwin", "win32") and merge_encoder == "viclip":
+        raise ValueError(VICLIP_UNAVAILABLE)
+    if type(target_clips) is not int or not 0 <= target_clips <= 9999:
+        raise ValueError("目标切片数 target_clips 必须是 0 到 9999 之间的整数")
     if not 0 <= repeat_strength <= 1:
         raise ValueError("重复画面剔除强度必须在 0 到 1 之间")
     if (isinstance(merge_threshold, bool) or not isinstance(merge_threshold, Real)
@@ -921,9 +1025,11 @@ def preprocess_video(video, run_dir=None, strategy="scene_cut",
     initial, clips, merge, note = _render_and_merge(
         video, cleaned_path, good, probe["has_audio"], initial, seams, min_clip_d, max_clip_d,
         report=report, merge_threshold=merge_threshold, merge_encoder=merge_encoder,
-        cancel_event=device_event)
+        target_clips=target_clips, cancel_event=device_event)
     _check_cancel(cancel_event)
     mode = "视觉合并" if merge["visual"] else "片长校验"
+    if target_clips and not merge["target_note"]:
+        mode += f"（目标 {target_clips} 段）"
     message = f"{mode}完成：{len(initial)} → {len(clips)} 段，耗时 {merge['elapsed_ms']:.1f} ms"
     if note:
         message += f"；{note}"
@@ -1004,6 +1110,7 @@ def preprocess_video(video, run_dir=None, strategy="scene_cut",
                    "repeat_strength": repeat_strength,
                    "merge_threshold": merge_threshold,
                    "merge_encoder": merge_encoder,
+                   "target_clips": target_clips,
                    "min_clip_d": min_clip_d, "max_clip_d": max_clip_d},
         # 下游兼容键
         "proxy": cleaned_path,

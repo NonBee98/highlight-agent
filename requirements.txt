@@ -1,11 +1,14 @@
-# Python 3.12, WSL2/Linux x86-64. Includes offline FFmpeg and ffprobe.
+# Python 3.12, WSL2/Linux x86-64 or Intel macOS 13+. Includes offline FFmpeg and ffprobe.
 av==19.1.0
 fastapi==0.165.0
 gradio==6.32.0
 httpx==0.29.0
-numpy==2.5.5
+# The OpenCV 5.1 Intel wheel requires macOS 15; 4.12 requires NumPy <2.3.
+numpy==2.2.6; sys_platform == "darwin" and platform_machine == "x86_64"
+numpy==2.5.5; sys_platform != "darwin" or platform_machine != "x86_64"
 openai==3.61.0
-opencv-python-headless==5.1.0.95
+opencv-python-headless==4.12.0.88; sys_platform == "darwin" and platform_machine == "x86_64"
+opencv-python-headless==5.1.0.95; sys_platform != "darwin" or platform_machine != "x86_64"
 pillow==13.0.0
 portable-ffmpeg-full==0.5.0
 uvicorn==0.55.0

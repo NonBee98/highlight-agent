@@ -454,8 +454,10 @@ def summary() -> str:
     result = f'当前选择：{current}。' + detected
     kinds = {d.kind for d in devices}
     if 'videotoolbox' in kinds:
-        result += 'VideoToolbox 仅用于视频，由系统调度，不能指定物理显卡。'
-    elif kinds & {'qsv', 'amf'}:
+        return result + 'VideoToolbox 仅加速导出编码，由系统调度；预处理和解码使用 CPU。'
+    if sys.platform == 'win32':
+        return result + '显卡仅加速导出编码；预处理和解码使用 CPU。'
+    if kinds & {'qsv', 'amf'}:
         result += '、'.join(k.upper() for k in ('qsv', 'amf') if k in kinds) + ' 仅用于视频。'
     if gpu and gpu.kind != 'cuda':
         result += '本地模型请选择 CUDA 或 CPU。'
@@ -490,6 +492,12 @@ def candidates(cancel=None, *, model=False) -> tuple[Device, ...]:
     key = selected(cancel)
     if key == 'cpu':
         return (_CPU,)
+    if model and sys.platform in ('win32', 'darwin'):
+        # These editions use native GPUs for video encoding only. In particular,
+        # a Windows NVENC device does not imply a Linux CUDA worker or flock.
+        if key == 'auto':
+            return (_CPU,)
+        raise DeviceError('本平台的 GPU 仅用于视频导出编码，智能镜头切请使用自动或 CPU。')
     # 指定卡和 Windows DXGI 序号在使用前重新解析，绝不沿用上次的 GPU 0。
     devices = inventory(refresh=key != 'auto' or sys.platform == 'win32')
     if key == 'auto':

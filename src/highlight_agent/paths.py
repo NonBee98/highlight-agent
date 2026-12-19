@@ -1,6 +1,7 @@
 """安装目录仅放代码和静态资源；用户数据与独立解释器不依赖启动目录。"""
 import os
 from pathlib import Path
+import sys
 
 
 def _absolute(path: Path, name: str) -> Path:
@@ -13,7 +14,14 @@ def data_root() -> Path:
     home = os.environ.get('HIGHLIGHT_HOME')
     if home is not None:
         return _absolute(Path(home), 'HIGHLIGHT_HOME')
-    return _absolute(Path.home(), 'HOME') / '.local/share/highlight-agent'
+    if sys.platform == 'win32':
+        local = os.environ.get('LOCALAPPDATA')
+        base = Path(local) if local is not None else Path.home() / 'AppData' / 'Local'
+        return _absolute(base, 'LOCALAPPDATA') / 'highlight-agent'
+    base = _absolute(Path.home(), 'HOME')
+    if sys.platform == 'darwin':
+        return base / 'Library/Application Support/highlight-agent'
+    return base / '.local/share/highlight-agent'
 
 
 def wemm_python() -> Path:
