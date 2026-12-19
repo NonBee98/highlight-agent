@@ -24,6 +24,18 @@ STATE_LABELS = {"S0": "锁定", "S1": "稳定", "M0": "稳定移动",
                 "M1": "乱移", "NA": "不可测"}
 
 
+_UI_THREADS_CONFIGURED = False
+
+
+def configure_ui_threads():
+    """仅由预热版 UI 在启动工作线程前调用；独立 CLI 仍自行配置。"""
+    global _UI_THREADS_CONFIGURED
+    if not _UI_THREADS_CONFIGURED:
+        import cv2
+        cv2.setNumThreads(1)
+        _UI_THREADS_CONFIGURED = True
+
+
 @dataclass
 class Settings:
     analysis_fps: float = 5.0     # 运动采样频率（非原帧率）
@@ -231,7 +243,8 @@ def analyze(video, cfg=None, progress=None, cancel=None, *, repeat_strength=0.):
     strength = min(1., max(0., float(repeat_strength)))
     repeat = _RepeatRuns(strength) if strength else None
     observed = True
-    cv2.setNumThreads(max(1, min(4, os.cpu_count() or 1)))
+    if not _UI_THREADS_CONFIGURED:
+        cv2.setNumThreads(max(1, min(4, os.cpu_count() or 1)))
     samples = []
     prev_gray = None
     prev_t = 0.0

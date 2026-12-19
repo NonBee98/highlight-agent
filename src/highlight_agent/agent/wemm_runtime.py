@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import select
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -16,6 +17,8 @@ from ..paths import wemm_python
 
 
 _PYTHON = wemm_python()
+_WINDOWS = sys.platform == 'win32'
+_NATIVE = _WINDOWS or sys.platform == 'darwin'
 _WORKER = Path(__file__).with_name('wemm_worker.py').resolve()
 _ROOT = os.environ.get('HIGHLIGHT_RUNTIME_ROOT')
 if _ROOT is not None and (not Path(_ROOT).is_absolute() or '..' in Path(_ROOT).parts):
@@ -47,6 +50,8 @@ def _device_stats(stats, kind):
     if cpu:
         if any(stats[k] for k in keys) or fraction or stats.get('gpu', '') != '':
             raise RuntimeError('本地 WeMM CPU 任务出现显卡用量')
+        if _NATIVE and (type(stats.get('peak_rss_mib')) is not int or not 0 < stats['peak_rss_mib'] <= 16384):
+            raise RuntimeError('本地 WeMM CPU 内存统计无效')
     else:
         total, budget, before, after, allocated, reserved = (stats[k] for k in keys)
         # 预算向下、峰值向上取整；精确字节限制仍由 worker 逐次执行。
@@ -56,9 +61,52 @@ def _device_stats(stats, kind):
             raise RuntimeError('本地 WeMM 显卡用量或预算异常')
 
 
+def _local_video(video):
+    path = Path(video)
+    if _WINDOWS:
+        from .wemm_native import open_local
+        # Path.resolve/is_file 自身就可能通过 UNC 访问远端，必须先检查。
+        with open_local(path.absolute()):
+            pass
+    if '://' in str(video) or not path.is_file():
+        raise ValueError('本地 WeMM 只接受已存在的本地视频文件')
+    return str(path.resolve(strict=True))
+
+
+def _batch_reply(reply, requests):
+    if (type(reply) is not dict or set(reply) != {'rows'} or type(reply['rows']) is not list
+            or len(reply['rows']) not in (0, 2)):
+        raise RuntimeError('本地 WeMM 批量响应数量或格式无效')
+    if not reply['rows']:
+        return None
+    for i, (row, req) in enumerate(zip(reply['rows'], requests, strict=True)):
+        if (type(row) is not dict or set(row) != {'text', 'stats'} or type(row['text']) is not str
+                or type(row['stats']) is not dict):
+            raise RuntimeError('本地 WeMM 批量响应字段无效')
+        stats = row['stats']
+        _device_stats(stats, 'cuda')
+        audio, pts = stats.get('has_audio'), stats.get('pts')
+        samples = stats.get('decoded_samples')
+        if (type(stats.get('batch_size')) is not int or stats['batch_size'] != 2
+                or type(stats.get('batch_index')) is not int or stats['batch_index'] != i
+                or type(audio) is not bool or stats.get('mode') != ('video_audio' if audio else 'video')
+                or 'skip_reason' in stats or type(stats.get('audio_tokens')) is not int
+                or stats['audio_tokens'] < 0 or bool(stats['audio_tokens']) != audio
+                or type(samples) is not int or samples < 0 or bool(samples) != audio
+                or type(pts) is not list or not 4 <= len(pts) <= req['max_frames']
+                or not all(type(t) in (int, float) and req['start'] <= t < req['end'] for t in pts)
+                or pts != sorted(set(pts))
+                or type(stats.get('input_tokens')) is not int or not 0 < stats['input_tokens'] <= 16384 - req['max_new_tokens']
+                or type(stats.get('output_tokens')) is not int or not 0 < stats['output_tokens'] <= req['max_new_tokens']
+                or type(stats.get('elapsed_s')) not in (float, int) or not math.isfinite(stats['elapsed_s'])
+                or stats['elapsed_s'] < 0):
+            raise RuntimeError('本地 WeMM 批量生成的顺序、媒体或推理统计无效')
+    return reply['rows']
+
+
 def _environment(home):
     # 白名单而非复制父进程环境：不传项目密钥、代理、用户 HF 配置或 PYTHONPATH。
-    return {
+    env = {
         **({'HIGHLIGHT_RUNTIME_ROOT': _ROOT} if _ROOT is not None else {}),
         'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'HOME': home, 'TMPDIR': home,
         'HF_HOME': home + '/hf', 'HF_MODULES_CACHE': home + '/modules',
@@ -68,6 +116,19 @@ def _environment(home):
         'PYTORCH_JIT': '0', 'TORCH_COMPILE_DISABLE': '1', 'TORCHDYNAMO_DISABLE': '1',
         'CUDA_DISABLE_PTX_JIT': '1', 'CUDA_CACHE_DISABLE': '1',
     }
+    if _NATIVE:
+        env.update(TEMP=home, TMP=home, XDG_CACHE_HOME=home, XDG_CONFIG_HOME=home,
+                   TORCH_DEVICE_BACKEND_AUTOLOAD='0', MKL_NUM_THREADS='4',
+                   USERNAME='highlight', USER='highlight', TORCHINDUCTOR_CACHE_DIR=str(Path(home) / 'inductor'),
+                   HF_HOME=str(Path(home) / 'hf'), HF_MODULES_CACHE=str(Path(home) / 'modules'))
+    if _WINDOWS:
+        from .acceleration import _windows_smi
+        # 只取系统 API/注册表返回的系统目录，不执行 nvidia-smi 或传递父环境。
+        _, system = _windows_smi()
+        if not system.get('SystemRoot'):
+            raise RuntimeError('无法确定 Windows 系统目录')
+        env.update(system, USERPROFILE=home, APPDATA=home, LOCALAPPDATA=home)
+    return env
 
 
 class WeMMRuntime:
@@ -76,6 +137,7 @@ class WeMMRuntime:
     _name = 'WeMM'
     _result = ('text', str)
     _send_lease_fd = False
+    _win_warm = False  # 仅 Windows UI 的专用槽设置，不透传父环境开关给普通任务。
 
     def __init__(self, run_dir, cancel_event=None):
         self.run_dir = Path(run_dir)
@@ -85,6 +147,7 @@ class WeMMRuntime:
         self._lock = threading.RLock()
         self._closed = threading.Event()
         self._lease = self._tmp = self._proc = None
+        self._win_worker = self._io_thread = None
         self._wemm_device = None
         self.info = {}
         self.last_stats = {}
@@ -120,6 +183,8 @@ class WeMMRuntime:
             if not self._worker.is_file():
                 raise RuntimeError(f'缺少本地 {self._name} 推理程序 {self._worker.name}')
             try:
+                if _NATIVE and (not _ROOT or self._send_lease_fd):
+                    raise RuntimeError(f'本地 {self._name} 原生运行目录或启动模式无效')
                 if self._send_lease_fd:
                     # InternVL 只接收父 PID 和租约描述符；所选单卡仍须通过白名单环境传入。
                     from .model_devices import model_devices
@@ -133,13 +198,18 @@ class WeMMRuntime:
             except BaseException as exc:
                 self.close()
                 if isinstance(exc, (ImportError, OSError)):
-                    raise RuntimeError(f'本地 {self._name} 启动失败，请检查 WSL 环境和目录权限：{exc}') from exc
+                    raise RuntimeError(f'本地 {self._name} 启动失败，请检查运行环境和目录权限：{exc}') from exc
                 raise
 
     def _start_wemm(self):
         from . import acceleration as accel
         from .wemm_worker import _valid_mask
 
+        if _WINDOWS:
+            # 单次评估/CLI 绝不借 UI 槽；也不要排在自己进程的空闲租约后面。
+            pool = getattr(sys.modules.get(f'{__package__}.wemm_windows_pool'), 'pool', None)
+            if pool is not None:
+                pool.discard()
         event = self._cancel if self._cancel is not None else threading.Event()
         choice = accel.bind(event)
         for device in accel.candidates(event, model=True):
@@ -170,37 +240,74 @@ class WeMMRuntime:
         raise accel.DeviceError('本地 WeMM 没有可用的所选设备')
 
     def _start(self, mask):
-        if mask == '':
+        if mask == '' or _NATIVE:
             _CACHE.mkdir(parents=True, exist_ok=True)
         else:
             self._acquire()
         self._check()
         self.run_dir.mkdir(parents=True, exist_ok=True)
-        self._tmp = tempfile.TemporaryDirectory(dir=_CACHE, prefix='job-')
+        # Windows 常驻槽由 shutdown/close 在实际进程退出后显式 cleanup。不能让
+        # TemporaryDirectory 的弱引用退出钩子先删掉仍作为 worker cwd 的私有目录。
+        options = {'delete': False} if self._win_warm else {}
+        self._tmp = tempfile.TemporaryDirectory(dir=_CACHE, prefix='job-', **options)
         home = self._tmp.name
         env = _environment(home)
-        cmd = [str(_PYTHON), '-IBu', str(self._worker), str(os.getpid())]
-        env['CUDA_VISIBLE_DEVICES'] = mask
+        cmd = [str(_PYTHON), '-IBu']
+        if _NATIVE:
+            cmd.extend(['-X', 'utf8'])
+        cmd.extend([str(self._worker), str(os.getpid())])
+        env['CUDA_VISIBLE_DEVICES'] = '-1' if _WINDOWS and not mask else mask
         if self._wemm_device is not None:
             cmd.append(self._wemm_device.kind)
-        if mask:
+        if mask and not _NATIVE:
             cmd.append(str(self._lease.fileno()))
-        with (self.run_dir / self._worker.with_suffix('.log').name).open('ab') as log:
+        if self._win_warm:
+            if not _WINDOWS or not mask or os.environ.get('HIGHLIGHT_WIN_WARM') != '1':
+                raise RuntimeError('本地 WeMM 预读未启用')
+            env['HIGHLIGHT_WIN_WARM'] = '1'
+            # 跨任务存活的管道不能继承某一任务的日志。由借用方逐轮写入握手和统计。
+            log_path = Path(os.devnull)
+        else:
+            log_path = self.run_dir / self._worker.with_suffix('.log').name
+        with log_path.open('ab') as log:
             self._proc = subprocess.Popen(
                 cmd, cwd=home, env=env, close_fds=True, bufsize=0,
                 # 父进程异常退出时，在内核清理 GPU 子进程前仍持同一把锁。
                 pass_fds=(self._lease.fileno(),) if self._lease is not None else (),
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
             )
         self.pid, self.returncode = self._proc.pid, None
-        ready = self._exchange(None, _CPU_LOAD_TIMEOUT if mask == '' else _LOAD_TIMEOUT)['ready']
+        if _WINDOWS:
+            from .wemm_native import WindowsWorker
+            started = self._exchange(None, 30)['ready']
+            if set(started) != {'pid', 'phase'} or started['phase'] != 'started':
+                raise RuntimeError('本地 WeMM 进程启动握手无效')
+            self._win_worker = WindowsWorker(self._proc, started['pid'])
+            self.pid = started['pid']
+            # 首次写入空管道一个字节；此前即使取消也不会留下加载中的孙进程。
+            if os.write(self._proc.stdin.fileno(), b'1') != 1:
+                raise RuntimeError('本地 WeMM 启动确认失败')
+        queue = _QUEUE_TIMEOUT if _NATIVE and not self._win_warm else 0
+        timeout = _CPU_LOAD_TIMEOUT if mask == '' else _LOAD_TIMEOUT + queue
+        ready = self._exchange(None, timeout)['ready']
         self._accept_ready(ready, mask)
 
     def _accept_ready(self, ready, mask):
         if self._wemm_device is not None:
             _device_stats(ready, self._wemm_device.kind)
+            policy = 'seccomp:socket,execve,execveat'
+            if _NATIVE:
+                from .wemm_native import _POLICIES
+                from .wemm_worker import _MANIFEST
+                policy = _POLICIES[sys.platform]
+                if (ready.get('manifest_sha256') != _MANIFEST or ready.get('prefetched') is not False
+                        or ready.get('dependencies_pid') != self.pid):
+                    raise RuntimeError('本地 WeMM 原生快照身份无效')
+                if self._win_warm and ready.get('task_protocol') != 'win-cuda-v1':
+                    raise RuntimeError('本地 WeMM 预读协议无效')
             if (type(ready.get('pid')) is not int or ready['pid'] != self.pid
-                    or ready.get('offline') != 'seccomp:socket,execve,execveat' or ready.get('attention') != 'sdpa'
+                    or ready.get('offline') != policy or ready.get('attention') != 'sdpa'
                     or type(ready.get('gpu')) is not str or bool(ready['gpu'].strip()) != bool(mask)):
                 raise RuntimeError('本地 WeMM 设备握手无效')
         self.info = ready
@@ -217,6 +324,83 @@ class WeMMRuntime:
         proc = self._proc
         deadline = time.monotonic() + timeout
         pending = memoryview((json.dumps(request, ensure_ascii=False) + '\n').encode() if request else b'')
+        if _WINDOWS:
+            result = self._windows_transfer(proc, pending, deadline, timeout, request is not None)
+        else:
+            result = self._poll_transfer(proc, pending, deadline, timeout, request)
+        try:
+            reply = json.loads(result)
+        except ValueError as exc:
+            raise RuntimeError(f'本地 {self._name} 响应无效') from exc
+        self._check()
+        if not isinstance(reply, dict):
+            raise RuntimeError(f'本地 {self._name} 响应格式无效')
+        if 'error' in reply:
+            if (request is None and self._wemm_device is not None and self._wemm_device.kind == 'cuda'
+                    and set(reply) == {'error', 'device_error'} and reply['device_error'] == 'cuda'
+                    and type(reply['error']) is str and reply['error']):
+                raise _CudaUnavailable(reply['error'])
+            raise RuntimeError(reply['error'])
+        if isinstance(request, dict) and request.get('op') == 'ask_batch':
+            return reply  # ask_batch 按两行一起校验，整组合法才交付。
+        # 图片比较只改变本次响应类型，原 ask 和共享管道的子类仍用各自的协议。
+        if isinstance(request, dict) and request.get('op') == 'compare_pair':
+            key, kind = 'score', float
+        else:
+            key, kind = self._result
+        if (request is None and not isinstance(reply.get('ready'), dict)) or (
+                request is not None and (not isinstance(reply.get(key), kind)
+                                         or not isinstance(reply.get('stats'), dict))):
+            raise RuntimeError(f'本地 {self._name} 响应字段不完整')
+        return reply
+
+    def _windows_transfer(self, proc, pending, deadline, timeout, asking):
+        # Windows 的匿名管道不能 select/poll。只允许一轮读写在途；取消/超时由
+        # 调用方 close() 终止真实 worker，解除阻塞后再回收线程，不重放请求。
+        result = bytearray()
+        done = threading.Event()
+        failures = []
+
+        def transfer(data):
+            try:
+                while data:
+                    written = os.write(proc.stdin.fileno(), data[:65536])
+                    if not written:
+                        raise BrokenPipeError
+                    data = data[written:]
+                while not result.endswith(b'\n'):
+                    block = os.read(proc.stdout.fileno(), 65536)
+                    if not block:
+                        raise BrokenPipeError
+                    result.extend(block)
+                    if len(result) > 2**20:
+                        raise RuntimeError(f'本地 {self._name} 响应过大')
+            except BaseException as exc:
+                failures.append(exc)
+            finally:
+                done.set()
+
+        thread = threading.Thread(target=transfer, args=(pending,), name='wemm-pipe', daemon=True)
+        thread.start()
+        self._io_thread = thread
+        while True:
+            self._check()
+            left = deadline - time.monotonic()
+            if left <= 0:
+                stage = '推理' if asking else '加载模型'
+                raise RuntimeError(f'本地 {self._name} {stage}超时（{timeout} 秒）')
+            if done.wait(min(.05, left)):
+                break
+        thread.join()
+        self._io_thread = None
+        self._check()
+        if failures:
+            if isinstance(failures[0], OSError):
+                raise RuntimeError(f'本地 {self._name} 进程意外退出，请查看 {self._worker.stem}.log') from failures[0]
+            raise failures[0]
+        return result
+
+    def _poll_transfer(self, proc, pending, deadline, timeout, request):
         result = bytearray()
         poll = select.poll()
         if pending:
@@ -243,35 +427,13 @@ class WeMMRuntime:
                 if len(result) > 2**20:
                     raise RuntimeError(f'本地 {self._name} 响应过大')
                 if result.endswith(b'\n'):
-                    try:
-                        reply = json.loads(result)
-                    except ValueError as exc:
-                        raise RuntimeError(f'本地 {self._name} 响应无效') from exc
-                    self._check()
-                    if not isinstance(reply, dict):
-                        raise RuntimeError(f'本地 {self._name} 响应格式无效')
-                    if 'error' in reply:
-                        if (request is None and self._wemm_device is not None and self._wemm_device.kind == 'cuda'
-                                and set(reply) == {'error', 'device_error'} and reply['device_error'] == 'cuda'
-                                and type(reply['error']) is str and reply['error']):
-                            raise _CudaUnavailable(reply['error'])
-                        raise RuntimeError(reply['error'])
-                    # 图片比较只改变本次响应类型，原 ask 和共享管道的子类仍用各自的协议。
-                    if isinstance(request, dict) and request.get('op') == 'compare_pair':
-                        key, kind = 'score', float
-                    else:
-                        key, kind = self._result
-                    if (request is None and not isinstance(reply.get('ready'), dict)) or (
-                            request is not None and (not isinstance(reply.get(key), kind)
-                                                     or not isinstance(reply.get('stats'), dict))):
-                        raise RuntimeError(f'本地 {self._name} 响应字段不完整')
-                    return reply
+                    return result
 
     def _wemm_request(self, request):
         # 已送入媒体的请求（含片对）一律不重放，避免同一问题跨进程重复推理。
         cpu = self._wemm_device is not None and self._wemm_device.kind == 'cpu'
         reply = self._exchange(request, _CPU_ASK_TIMEOUT if cpu else _ASK_TIMEOUT)
-        if self._wemm_device is not None:
+        if self._wemm_device is not None and request.get('op') != 'ask_batch':
             _device_stats(reply['stats'], self._wemm_device.kind)
         return reply
 
@@ -294,10 +456,7 @@ class WeMMRuntime:
             if type(max_new_tokens) is not int or not 1 <= max_new_tokens <= 2048:
                 raise ValueError('本地 WeMM 输出长度应为 1 至 2048 的整数')
             if video is not None:
-                path = Path(video)
-                if '://' in str(video) or not path.is_file():
-                    raise ValueError('本地 WeMM 只接受已存在的本地视频文件')
-                video = str(path.resolve(strict=True))
+                video = _local_video(video)
                 if (any(v is not None and not math.isfinite(v) for v in (start, end, peak_t))
                         or (start or 0) < 0 or (end is not None and end <= (start or 0))):
                     raise ValueError('本地 WeMM 视频时间范围无效')
@@ -317,6 +476,34 @@ class WeMMRuntime:
                         raise RuntimeError('本地 WeMM 音视频模式或音频 token 无效')
                 self.last_stats = stats
                 return reply['text']
+            except BaseException:
+                self.close()
+                raise
+
+    def ask_batch(self, rows):
+        """只接收两个独立的逐片问题。None 表示未生成，可按原顺序逐条推理。"""
+        from .wemm_worker import _check_batch_rows
+
+        with self._lock:
+            try:
+                self._check()
+                if self._proc is None:
+                    raise RuntimeError('请在 with WeMMRuntime(...) 中执行本地推理')
+                self.last_stats = {}  # 每行的统计只随该行返回，不留待读结果。
+                if self._wemm_device is None or self._wemm_device.kind != 'cuda':
+                    return None
+                if self.info.get('device') != 'cuda:0' or self.info.get('dtype') != 'torch.bfloat16':
+                    raise RuntimeError('本地 WeMM 批量生成设备或精度无效')
+                _check_batch_rows(rows)
+                requests = [row.copy() for row in rows]
+                video = _local_video(requests[0]['video'])
+                for row in requests:
+                    row['video'] = video
+                self._check()
+                reply = self._wemm_request(dict(op='ask_batch', rows=requests))
+                result = _batch_reply(reply, requests)
+                self._check()
+                return result
             except BaseException:
                 self.close()
                 raise
@@ -355,6 +542,17 @@ class WeMMRuntime:
             if proc is not None:
                 # 不依赖 Python GC 或 empty_cache：退出进程归还整个 CUDA context。
                 try:
+                    if self._win_worker is not None:
+                        win, self._win_worker = self._win_worker, None
+                        win.stop()
+                    elif self._win_warm:
+                        # 未确认启动时实际解释器还在等第一个字节。先送 EOF 让它和
+                        # venv 跳板一起退出，避免只杀跳板后孙进程仍占着私有目录。
+                        proc.stdin.close()
+                        try:
+                            proc.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            pass
                     proc.terminate()
                     try:
                         proc.wait(timeout=3)
@@ -364,6 +562,9 @@ class WeMMRuntime:
                 finally:
                     self.returncode = proc.returncode
                     proc.stdin.close()
+                    if self._io_thread is not None:
+                        self._io_thread.join(timeout=2)
+                        self._io_thread = None
                     proc.stdout.close()
         finally:
             if self._lease is not None:
@@ -382,19 +583,24 @@ class WeMMRuntime:
         self.close()
 
 
+def _ui_pool():
+    if _WINDOWS:
+        from .wemm_windows_pool import pool
+    else:
+        from .wemm_pool import pool
+    return pool
+
+
 def prefetch_wemm():
     """显式、异步预读；不接收任何任务参数或素材。"""
-    from .wemm_pool import pool
-    pool.prefetch()
+    _ui_pool().prefetch()
 
 
 def discard_wemm():
     """异步驱逐预读和空闲快照，借出的快照在任务结束后驱逐。"""
-    from .wemm_pool import pool
-    pool.discard()
+    _ui_pool().discard()
 
 
 def warm_session(run_dir, cancel_event=None):
-    """UI 单任务上下文；未预读或不适用时沿用正常冷启动。"""
-    from .wemm_pool import pool
-    return pool.session(run_dir, cancel_event)
+    """UI 单任务上下文。Windows 未启用、非 CUDA 或缺环境返回 None，由 analyze 冷启。"""
+    return _ui_pool().session(run_dir, cancel_event)

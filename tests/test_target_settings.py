@@ -89,6 +89,8 @@ class TargetSettingsTest(unittest.TestCase):
 
     def test_click_to_backend_and_log(self):
         ui = self.ui
+        # 所有策略共享同一参数测试；没有 TransNet 的原生平台另验拒绝路径。
+        self.enterContext(patch.object(ui, "_SMART_CUT_AVAILABLE", True))
         click = self.events["run_preprocess"]
         video = str(self.root / "video.mp4")
         task = {"id": "task", "video_path": video, "active_track": 1,
@@ -143,6 +145,16 @@ class TargetSettingsTest(unittest.TestCase):
                     self.assertNotIn("目标", log)
                 if reason:
                     self.assertEqual(log.count(reason), 1)
+
+    def test_native_missing_smart_cut_does_not_change_strategy(self):
+        ui = self.ui
+        with patch.object(ui, "_SMART_CUT_AVAILABLE", False), patch.object(ui, "_NATIVE_DESKTOP", True), \
+                patch.object(ui, "preprocess_video") as preprocess:
+            updates = list(ui.run_preprocess("fixture.mp4", "smart_cut", .7, .5, 1., 0.,
+                                             True, .1, True, 1.5, True, .15, False, .5,
+                                             target_clips=5, progress=None))
+            self.assertIn("缺少可选依赖", updates[0]["p_log"])
+            preprocess.assert_not_called()
 
 
 if __name__ == "__main__":

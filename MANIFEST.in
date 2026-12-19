@@ -4,5 +4,6 @@ include app.py highlight_cli.py install.py
 include scripts/install.sh scripts/install-ai.sh scripts/ai_bundle.py
 include src/highlight_agent/requirements-wemm.txt
 include tests/test_*.py
+include tests/native_model_smoke.py
 include src/highlight_agent/assets/icons/*.svg
 include src/highlight_agent/assets/mobile_graph.bin

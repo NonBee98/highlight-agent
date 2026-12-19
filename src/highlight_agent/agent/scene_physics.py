@@ -2,6 +2,7 @@
 import math
 from bisect import bisect_right
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
 
@@ -15,6 +16,8 @@ from . import motion
 _FLOW = motion.Settings(analysis_fps=20, long_edge=320, max_points=140)
 _LEVELS = ('低', '中', '高')
 _FIELDS = ('blur', 'motion', 'shake')
+_WORKERS = 3
+_IN_FLIGHT = 2 * _WORKERS
 
 
 def _check(event):
@@ -140,9 +143,23 @@ class _Pair:
         self.velocity = np.array([m.vx, m.vy, 30 * math.radians(m.rotation), 0.3 * m.zoom])
 
 
+def _observe(prev, gray, last, t, edge):
+    """只读已缩小的灰度图；不把解码器、原帧或切片的可变状态交给工作线程。"""
+    sample = (t, _edge_ratio(edge)) if edge is not None else None
+    if prev is None:
+        return sample, None
+    pair = _Pair()
+    if 0.001 <= t - last <= 0.25 and _contrast(gray) and _contrast(prev):
+        motion.measure_pair(prev, gray, last, t, _FLOW, _repeat=pair)
+    return sample, pair
+
+
 class _Slice:
-    def __init__(self, clip):
+    def __init__(self, clip, pool, cancel_event):
         self.clip = clip
+        self.pool = pool
+        self.cancel_event = cancel_event
+        self.pending = deque()
         self.frames = self.attempts = 0
         self.first = self.last = None
         self.edges = []
@@ -154,7 +171,6 @@ class _Slice:
 
     def add(self, t, frame, sar, seam):
         if self.prev is None or seam != self.seam:
-            self.history.clear()
             self.prev = None
             self.seam = seam
             self.anchor = self.next_edge = t
@@ -167,23 +183,32 @@ class _Slice:
         if self.in_tick == 2:
             return
         self.in_tick += 1
+        if len(self.pending) >= _IN_FLIGHT:
+            self._consume()
         gray = _gray(frame, sar, _FLOW.long_edge)
+        edge = None
         if t + 1e-9 >= self.next_edge:
-            self.edges.append((t, _edge_ratio(_gray(frame, sar, 640))))
+            edge = _gray(frame, sar, 640)
             self.next_edge = t + 0.25
-        if self.prev is not None:
-            self._pair(t, gray)
+        job = self.pool.submit(_observe, self.prev, gray, self.last, t, edge)
+        self.pending.append((t, self.last, job))
         if not self.frames:
             self.first = t
         self.frames += 1
         self.last, self.prev = t, gray
 
-    def _pair(self, t, gray):
-        dt = t - self.last
+    def _consume(self):
+        # 严格按采样顺序归并；接缝后的首帧在这里重置历史，不影响尚未归并的前段。
+        t, last, job = self.pending.popleft()
+        edge, pair = job.result()
+        _check(self.cancel_event)
+        if edge is not None:
+            self.edges.append(edge)
+        if pair is None:
+            self.history.clear()
+            return
+        dt = t - last
         self.attempts += 1
-        pair = _Pair()
-        if 0.001 <= dt <= 0.25 and _contrast(gray) and _contrast(self.prev):
-            motion.measure_pair(self.prev, gray, self.last, t, _FLOW, _repeat=pair)
         if pair.velocity is None:
             self.history.clear()
             return
@@ -200,6 +225,8 @@ class _Slice:
             self.shake.append((amplitude, (c - a) / 2))
 
     def result(self):
+        while self.pending:
+            self._consume()
         end = self.clip['end']
         duration = end - self.clip['start']
         times = [t for t, _ in self.edges] + [end]
@@ -260,8 +287,16 @@ def measure(video, clips, *, seams=(), cancel_event=None, seek=False):
 
 
 def _measure(video, clips, seams, cancel_event, target=None):
+    pool = ThreadPoolExecutor(max_workers=_WORKERS, thread_name_prefix='scene-physics')
+    try:
+        return _decode(video, clips, seams, cancel_event, target, pool)
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
+def _decode(video, clips, seams, cancel_event, target, pool):
     out = []
-    current = _Slice(clips[0])
+    current = _Slice(clips[0], pool, cancel_event)
     with Path(video).open('rb') as fp, av.open(fp, options={'protocol_whitelist': 'none'}) as src:
         if not src.streams.video:
             raise ValueError('净片没有视频流')
@@ -289,7 +324,7 @@ def _measure(video, clips, seams, cancel_event, target=None):
             previous = t
             while current and t >= current.clip['end']:
                 out.append(current.result())
-                current = _Slice(clips[len(out)]) if len(out) < len(clips) else None
+                current = _Slice(clips[len(out)], pool, cancel_event) if len(out) < len(clips) else None
             if not current:
                 break
             if t >= current.clip['start']:
@@ -300,6 +335,6 @@ def _measure(video, clips, seams, cancel_event, target=None):
             raise ValueError('净片没有可解码画面')
     if current:
         out.append(current.result())
-        out.extend(_Slice(item).result() for item in clips[len(out):])
+        out.extend(_Slice(item, pool, cancel_event).result() for item in clips[len(out):])
     _check(cancel_event)
     return out

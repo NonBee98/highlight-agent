@@ -1,4 +1,4 @@
-"""固定快照补缺（Windows 仅 MobileNet）。只有 status、install 的 key 可来自界面。
+"""固定快照补缺。只有 status、install 的 key 可来自界面。
 
 install 和底层 download 在调用方的后台线程同步执行；progress 应只投递进度，
 不要在回调里等 UI。status 不联网、不写盘、也不等安装锁。不要注册 download 为路由。
@@ -24,14 +24,12 @@ from urllib.parse import urljoin, urlsplit
 _ROOT = os.environ.get('HIGHLIGHT_RUNTIME_ROOT')
 if _ROOT is not None and (not Path(_ROOT).is_absolute() or '..' in Path(_ROOT).parts):
     raise ValueError('HIGHLIGHT_RUNTIME_ROOT 必须是绝对路径，且不能包含 ..')
-if _ROOT is not None:
+if sys.platform in ('win32', 'darwin'):
+    _ROOTS = {}  # Native entry points set the runtime root before first use.
+elif _ROOT is not None:
     _ROOTS = {'wemm': Path(_ROOT) / 'models/WeMM-Video-2B', 'viclip': Path(_ROOT) / 'viclip'}
-elif sys.platform == 'win32':
-    _ROOTS = {}
 else:
     _ROOTS = {'wemm': Path('/mnt/e/models/WeMM-Video-2B'), 'viclip': Path('/mnt/e/cache/highlight_viclip_runtime')}
-_WIN_UNAVAILABLE = 'Windows 原生版仅支持 MobileNet，不使用 Linux/WSL 专用模型，也不会切换到云端。'
-_MAC_UNAVAILABLE = 'macOS 不支持 WeMM 和 ViCLIP 的 Linux 本地运行环境，不会切换到云端。'
 _NAMES = {'wemm': 'WeMM-Video-2B', 'viclip': 'ViCLIP'}
 _WEMM = 'https://huggingface.co/tencent/WeMM-Video-2B/resolve/f569414674a7452f60352c2981ee68f7c548e7f8/'
 _VICLIP = 'https://huggingface.co/OpenGVLab/ViCLIP-B-16-hf/resolve/8484a9cb5b1b86e43c3ded53abe7485f52d8b789/'
@@ -120,6 +118,28 @@ class WeightError(RuntimeError):
     """可直接显示的中文错误，不携带网址、路径或服务端返回内容。"""
 
 
+def _path(key):
+    if sys.platform not in ('win32', 'darwin'):
+        return _ROOTS[key]
+    from .paths import data_root
+    configured = os.environ.get('HIGHLIGHT_RUNTIME_ROOT')
+    try:
+        root = data_root() if configured is None else Path(configured)
+    except ValueError:
+        raise WeightError('模型目录无效，请检查用户数据目录') from None
+    if not root.is_absolute() or '..' in root.parts or '\0' in str(root):
+        raise WeightError('模型目录必须是绝对路径，且不能包含 ..')
+    return root / ('models/WeMM-Video-2B' if key == 'wemm' else 'viclip')
+
+
+def _files(key):
+    # Native ViCLIP uses the bundled vision tower, never downloaded Python.
+    if key == 'viclip' and sys.platform in ('win32', 'darwin'):
+        weights, = (f for f in _FILES[key] if f.name == 'viclip.safetensors')
+        return (weights,)
+    return _FILES[key]
+
+
 def _check(cancel):
     if cancel.is_set():
         raise WeightError('已取消下载')
@@ -138,7 +158,7 @@ def _stat(fd, name, directory=False):
 def _directory(path, create=False):
     # 整条目录链都用 openat，不对 resolve 后的结果写入；WSL 目录联接按链接拒绝。
     if sys.platform == 'win32':
-        raise WeightError(_WIN_UNAVAILABLE)
+        raise WeightError('Windows 请使用原生文件句柄')
     if path.anchor != '/' or '..' in path.parts:
         raise WeightError('安装目录无效')
     if (sys.platform == 'linux' and create and Path('/mnt/e') in path.parents
@@ -181,26 +201,31 @@ def _fingerprint(s):
     return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
 
 
-def _digest(fd, name, info, cancel=None, tick=None):
+def _read_digest(src, size, cancel=None, tick=None):
     sha = hashlib.sha256()
+    left = size
+    while left:
+        if cancel is not None:
+            _check(cancel)
+        block = src.read(min(left, _BLOCK))
+        if not block:
+            raise WeightError('文件读取不完整')
+        left -= len(block)
+        sha.update(block)
+        if tick:
+            tick(size - left)
+    return sha.digest()
+
+
+def _digest(fd, name, info, cancel=None, tick=None):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     with os.fdopen(os.open(name, flags, dir_fd=fd), 'rb') as src:
         if _fingerprint(os.fstat(src.fileno())) != _fingerprint(info):
             raise WeightError('校验时文件已变更')
-        left = info.st_size
-        while left:
-            if cancel is not None:
-                _check(cancel)
-            block = src.read(min(left, _BLOCK))
-            if not block:
-                raise WeightError('文件读取不完整')
-            left -= len(block)
-            sha.update(block)
-            if tick:
-                tick(info.st_size - left)
+        digest = _read_digest(src, info.st_size, cancel, tick)
         if _fingerprint(_stat(fd, name)) != _fingerprint(info):
             raise WeightError('校验时文件已变更')
-    return sha.digest()
+    return digest
 
 
 def _vendor(path, cancel=None):
@@ -248,6 +273,8 @@ def _inspect(fd, files, quick=False):
         except FileNotFoundError:
             missing.append(f)
             continue
+        if sys.platform == 'darwin' and info.st_nlink != 1:
+            raise WeightError('路径不安全：拒绝多重链接的模型文件')
         if info.st_size != f.size or (quick and f.size <= _BLOCK and
                                     _digest(fd, f.name, info).hex() != f.sha):
             raise WeightError(f'已有文件校验不符，未覆盖：{f.name}')
@@ -256,30 +283,32 @@ def _inspect(fd, files, quick=False):
 
 
 def status(key) -> str:
-    """Windows 完整校验 MobileNet；Linux 大文件完整性由安装和加载时验证。"""
-    if sys.platform == 'win32':
-        if type(key) is not str or key != 'mobile':
-            return _WIN_UNAVAILABLE if type(key) is str and key in _NAMES else '不支持的本地模型'
+    """Windows 完整校验 MobileNet；大文件完整性由安装和加载时验证。"""
+    if sys.platform == 'win32' and type(key) is str and key == 'mobile':
         from . import weight_win
         return weight_win.status()
-    if type(key) is not str or key not in _ROOTS:
+    if type(key) is not str or key not in _NAMES:
         return '不支持的本地模型'
-    if sys.platform == 'darwin':
-        return _MAC_UNAVAILABLE
-    path = _ROOTS[key]
+    files = _files(key)
+    vendor = _VISION in files
     try:
-        with _directory(path) as fd:
-            _lock(fd, False)
-            if key == 'viclip':
-                _vendor(path)
-            _, missing = _inspect(fd, _FILES[key], quick=True)
+        path = _path(key)
+        if sys.platform == 'win32':
+            from . import weight_win
+            missing = weight_win.missing_files(path, files)
+        else:
+            with _directory(path) as fd:
+                _lock(fd, False)
+                if vendor:
+                    _vendor(path)
+                _, missing = _inspect(fd, files, quick=True)
     except FileNotFoundError:
-        if key == 'viclip':
+        if vendor:
             return _VENDOR_ERROR
-        missing = _FILES[key]
+        missing = files
     except WeightError as e:
         return str(e)
-    except OSError:
+    except (OSError, ImportError, ValueError):
         return '无法检查本地模型，请检查目录和权限'
     if missing:
         size = sum(f.size for f in missing if f != _MANIFEST)
@@ -299,8 +328,9 @@ def _response(url, cancel):
     # 不读取 netrc、HF 登录、浏览器 Cookie 或代理配置，不自动转发任何头或重定向。
     pytorch = url.startswith('https://download.pytorch.org/')
     options = {}
-    if sys.platform == 'win32':
-        if url != _MOBILE.url:
+    native = sys.platform in ('win32', 'darwin')
+    if native:
+        if url != _MOBILE.url and not any(url == f.url for key in _NAMES for f in _files(key) if f != _MANIFEST):
             raise WeightError('拒绝非白名单下载')
         # Use the packaged CA set, not an environment override or SSL key log.
         import ssl
@@ -317,7 +347,7 @@ def _response(url, cancel):
         allowed = (u.netloc in {'download.pytorch.org', 'download-r2.pytorch.org'} if pytorch else
                    u.netloc in _HF_HOSTS or re.fullmatch(r'[a-z0-9-]+\.aws\.cdn\.hf\.co', u.netloc))
         if (u.scheme != 'https' or not allowed or u.fragment or '\\' in url
-                or (sys.platform == 'win32' and u.path != '/models/' + _MOBILE.name)):
+                or (native and pytorch and u.path != '/models/' + _MOBILE.name)):
             raise WeightError('拒绝非官方或不安全的下载地址')
         conn = http.client.HTTPSConnection(u.netloc, timeout=15, **options)
         try:
@@ -383,50 +413,80 @@ def _remove_owned(deferred, fd, name, info):
                     unlink_if_same(fresh)
 
 
+def _steps(disk, have, missing, progress, cancel, embedded):
+    # Verify every existing file before opening any network connection.
+    need = sum(f.size for f in missing)
+    if need and shutil.disk_usage(disk).free < need + (32 << 20):
+        raise WeightError(f'磁盘空间不足，请预留至少 {need / 1e6 + 34:.0f} MB')
+    total = need + sum(f.size for f in have)
+    done = 0
+    for f in [*have, *missing]:
+        _check(cancel)
+        label = ('校验 ' if f in have else '准备 ' if embedded and f == _MANIFEST else '下载 ') + f.name
+        last = 0.
+
+        def tick(n):
+            nonlocal last
+            now = time.monotonic()
+            if n == 0 or now - last >= .15:
+                progress(.99 * ((done + n) / total), f'{label} · {n / f.size:.1%}')
+                last = now
+            _check(cancel)
+
+        tick(0)
+        yield f, tick
+        done += f.size
+
+
+def _write(f, dst, tick, cancel, embedded):
+    if embedded and f == _MANIFEST:
+        dst.write(_SUMS)
+    else:
+        _transfer(f, dst, tick, cancel)
+    dst.flush()
+    os.fsync(dst.fileno())
+    info = os.fstat(dst.fileno())
+    if sys.platform in ('win32', 'darwin'):
+        dst.seek(0)
+        if (info.st_nlink != 1 or info.st_size != f.size or
+                _read_digest(dst, f.size, cancel).hex() != f.sha or
+                _fingerprint(info) != _fingerprint(os.fstat(dst.fileno()))):
+            raise WeightError(f'安装文件写入校验失败，未安装：{f.name}')
+    return info
+
+
 def _run(path, files, progress, cancel, *, viclip=False, embedded=False):
     _check(cancel)
+    if sys.platform == 'win32':
+        from . import weight_win
+        missing = weight_win.run(path, files, progress, cancel, embedded)
+    else:
+        missing = _run_posix(path, files, progress, cancel, viclip, embedded)
+    progress(1., '文件校验及安装完成')
+    if embedded and missing == [_MANIFEST]:
+        return '本地校验完成，已离线补齐清单'
+    return '下载并校验完成' if missing else '本地文件校验通过，无需下载'
+
+
+def _run_posix(path, files, progress, cancel, viclip, embedded):
     with ExitStack() as deferred, _directory(path, create=not viclip) as fd, ExitStack() as temps:
         _lock(fd, True)
         progress(0., '检查本地运行文件和磁盘空间')
         if viclip:
             _vendor(path, cancel)
         have, missing = _inspect(fd, files)
-        need = sum(f.size for f in missing)
-        if need and shutil.disk_usage(fd).free < need + (32 << 20):
-            raise WeightError(f'磁盘空间不足，请预留至少 {need / 1e6 + 34:.0f} MB')
-        total = sum(f.size for f in files)
-        done = 0
         staged = {}
-        for f in [*have, *missing]:
-            _check(cancel)
-            label = ('校验 ' if f in have else '准备 ' if embedded and f == _MANIFEST else '下载 ') + f.name
-            last = 0.
-
-            def tick(n):
-                nonlocal last
-                now = time.monotonic()
-                if n == 0 or now - last >= .15:
-                    progress(.99 * ((done + n) / total), f'{label} · {n / f.size:.1%}')
-                    last = now
-                _check(cancel)
-
-            tick(0)
+        for f, tick in _steps(fd, have, missing, progress, cancel, embedded):
             if f in have:
                 if _digest(fd, f.name, have[f], cancel, tick).hex() != f.sha:
                     raise WeightError(f'已有文件校验不符，未覆盖：{f.name}')
             else:
                 tmp = '.weights-' + secrets.token_hex(16) + '.part'
-                flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
-                with os.fdopen(os.open(tmp, flags, 0o600, dir_fd=fd), 'wb') as dst:
+                readback = sys.platform == 'darwin'
+                flags = os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | (os.O_RDWR if readback else os.O_WRONLY)
+                with os.fdopen(os.open(tmp, flags, 0o600, dir_fd=fd), 'w+b' if readback else 'wb') as dst:
                     temps.callback(_remove_owned, deferred, fd, tmp, os.fstat(dst.fileno()))
-                    if embedded and f == _MANIFEST:
-                        dst.write(_SUMS)
-                    else:
-                        _transfer(f, dst, tick, cancel)
-                    dst.flush()
-                    os.fsync(dst.fileno())
-                    staged[f] = tmp, os.fstat(dst.fileno())
-            done += f.size
+                    staged[f] = tmp, _write(f, dst, tick, cancel, embedded)
 
         # 全部校验通过后才提交；同目录硬链接是原子且不覆盖的，清单最后发布。
         progress(.99, '校验完成，准备安装')
@@ -446,10 +506,7 @@ def _run(path, files, progress, cancel, *, viclip=False, embedded=False):
                 if not os.path.samestat(info, _stat(fd, f.name)):
                     raise WeightError('安装文件已变更')
             rollback.pop_all()
-    progress(1., '文件校验及安装完成')
-    if embedded and missing == [_MANIFEST]:
-        return '本地校验完成，已离线补齐清单'
-    return '下载并校验完成' if missing else '本地文件校验通过，无需下载'
+    return missing
 
 
 def _safe_run(*args, **kwargs):
@@ -463,24 +520,21 @@ def _safe_run(*args, **kwargs):
         if kwargs.get('viclip'):
             raise WeightError(_VENDOR_ERROR) from None
         raise WeightError('安装目录或文件缺失，请先检查本地环境') from None
-    except (http.client.HTTPException, OSError, ValueError):
+    except (http.client.HTTPException, OSError, ValueError, ImportError, NotImplementedError):
         raise WeightError('下载或写入失败，请检查网络、目录权限和磁盘空间后重试') from None
 
 
 def install(key, progress, cancel) -> str:
     """后台线程入口；成功、错误及取消均返回中文状态，不向外暴露异常详情。"""
-    if sys.platform == 'win32':
-        if type(key) is not str or key != 'mobile':
-            return _WIN_UNAVAILABLE if type(key) is str and key in _NAMES else '不支持的本地模型'
+    if sys.platform == 'win32' and type(key) is str and key == 'mobile':
         from . import weight_win
         return weight_win.install(progress, cancel)
-    if type(key) is not str or key not in _ROOTS:
+    if type(key) is not str or key not in _NAMES:
         return '不支持的本地模型'
-    if sys.platform == 'darwin':
-        return _MAC_UNAVAILABLE
     try:
-        result = _safe_run(_ROOTS[key], _FILES[key], progress, cancel,
-                           viclip=key == 'viclip', embedded=key == 'wemm')
+        files = _files(key)
+        result = _safe_run(_path(key), files, progress, cancel,
+                           viclip=_VISION in files, embedded=key == 'wemm')
         return f'{_NAMES[key]} {result}'
     except WeightError as e:
         return str(e)
@@ -491,11 +545,22 @@ def download(url, path, sha, size, progress, cancel) -> str:
     if not (type(url) is str and type(sha) is str and re.fullmatch('[0-9a-f]{64}', sha)
             and type(size) is int and size > 0):
         raise WeightError('下载参数无效')
-    if sys.platform == 'win32':
-        raise WeightError('请在本机编辑器选择 MobileNet')
     mobile = re.fullmatch(r'https://download\.pytorch\.org/models/mobilenet_[a-z0-9_]+-([a-f0-9]{8})\.pth', url)
-    if sys.platform == 'darwin' and not mobile:
-        raise WeightError(_MAC_UNAVAILABLE)
+    if sys.platform in ('win32', 'darwin'):
+        if mobile and sys.platform == 'win32':
+            raise WeightError('请在本机编辑器选择 MobileNet')
+        if not mobile:
+            # Do not let callers redirect pinned snapshots to unrelated directories.
+            for key in _NAMES:
+                for f in _files(key):
+                    if (url, sha, size) == f[1:]:
+                        parent = _path(key)
+                        if Path(path) != parent / f.name:
+                            raise WeightError('下载目标无效')
+                        return _safe_run(parent, (f,), progress, cancel, embedded=f == _MANIFEST)
+            raise WeightError('拒绝非白名单下载')
+        if (url, sha, size) != _MOBILE[1:]:
+            raise WeightError('拒绝非白名单下载')
     if not (mobile and sha.startswith(mobile[1])) and not any(
             (url, sha, size) == f[1:] for files in _FILES.values() for f in files):
         raise WeightError('拒绝非白名单下载')

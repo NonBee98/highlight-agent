@@ -29,4 +29,5 @@ def wemm_python() -> Path:
     python = os.environ.get('HIGHLIGHT_WEMM_PYTHON')
     if python is not None:
         return _absolute(Path(python), 'HIGHLIGHT_WEMM_PYTHON')
-    return data_root() / '.venv-wemm/bin/python'
+    root = data_root() / '.venv-wemm'
+    return root / ('Scripts/python.exe' if sys.platform == 'win32' else 'bin/python')

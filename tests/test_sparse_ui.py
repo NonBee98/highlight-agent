@@ -97,6 +97,8 @@ class SparseUITest(unittest.TestCase):
         self.enterContext(patch.dict(ui._TASK_JOBS, task1=cancel))
         self.enterContext(patch.object(ui, 'RUNS_DIR', root))
         self.enterContext(patch.object(ui.device_ui, 'check_device'))
+        # 本组只测给定主片票的校验和提交，不需要在临时用户目录里安装权重。
+        self.enterContext(patch.object(ui, 'native_ai_issue', return_value=None))
         self.enterContext(patch.object(ui.device_ui, 'usage', return_value=''))
         self.enterContext(patch.object(ui, '_btns_upd', return_value={}))
         self.update = self.enterContext(patch.object(ui, '_tl_update', return_value={'tl_state': state}))
@@ -149,8 +151,12 @@ class SparseUITest(unittest.TestCase):
 
     def test_only_wemm_shows_sparse_help(self):
         with patch.object(self.ui, 'SCENE_LAB', True):
-            text = self.ui._route_state('f')['description']
-            for term in ('后台预读', '按需双向比选', '补比', '跳过', '补片', '审核通过'):
-                self.assertIn(term, text)
+            for native in (False, True):
+                with self.subTest(native=native), patch.object(self.ui, '_NATIVE_DESKTOP', native):
+                    text = self.ui._route_state('f')['description']
+                    for term in ('按需双向比选', '补比', '跳过', '补片', '审核通过'):
+                        self.assertIn(term, text)
+                    if not native:
+                        self.assertIn('后台预读', text)
             for key in ('d', 'e'):
                 self.assertNotIn('双向比选', self.ui._route_state(key)['description'])

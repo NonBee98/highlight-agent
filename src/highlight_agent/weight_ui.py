@@ -23,6 +23,14 @@ _RUNTIME_NOTE = ('智能镜头切、WeMM 和 ViCLIP 需要独立运行库。点�
                  '请预留数 GB 磁盘空间，CUDA 版建议预留 30 GB。安装不能取消，完成后请重启编辑器。')
 
 
+def _runtime_note():
+    if sys.platform not in ('darwin', 'win32'):
+        return _RUNTIME_NOTE
+    mode = 'Intel Mac 使用 CPU。' if sys.platform == 'darwin' else '自动选择 CPU 或 NVIDIA CUDA，CUDA 版建议预留 30 GB。'
+    return ('仅为 WeMM 和 ViCLIP 安装独立运行库，不含模型权重或智能镜头切。' + mode +
+            '点击后联网下载并校验预编译依赖，保留离线包。安装不能取消，完成后请重启编辑器。')
+
+
 def mobile_status():
     if sys.platform == 'win32':
         from . import weight_manager as wm
@@ -89,8 +97,9 @@ def _summary(keys):
 
 
 def panel(local_editor):
-    basic = sys.platform in ('darwin', 'win32')
-    keys = ('mobile',) if basic or os.getenv('HIGHLIGHT_PORTABLE') == '1' else tuple(_LABELS)
+    portable = os.getenv('HIGHLIGHT_PORTABLE') == '1'
+    keys = ('mobile',) if portable else tuple(_LABELS)
+    runtime_note_text = _runtime_note()
 
     def allowed(request):
         return request and request.session_hash and local_editor(request)
@@ -158,7 +167,7 @@ def panel(local_editor):
         except Exception:
             # Never reflect pip arguments, server paths or remote errors into Markdown.
             return gr.update(visible=bootstrap.can_install_ai()), (
-                '独立运行库安装失败，请检查网络、磁盘空间、目录权限和已有环境。' + _RUNTIME_NOTE)
+                '独立运行库安装失败，请检查网络、磁盘空间、目录权限和已有环境。' + runtime_note_text)
         finally:
             with _guard:
                 _active.pop(request.session_hash, None)
@@ -180,13 +189,13 @@ def panel(local_editor):
         download = gr.Button('校验并下载', elem_id='weight_install', variant='primary', min_width=90)
         check = gr.Button('重新检查', elem_id='weight_refresh', min_width=70)
         cancel = gr.Button('取消下载', elem_id='weight_cancel', min_width=70)
-    note = gr.Markdown('本平台仅支持 MobileNet。点击下载时才连接 PyTorch；WeMM 和 ViCLIP 需要 Linux。'
-                       if basic else '下载源：PyTorch、Hugging Face。仅点击下载时联网。', elem_id='weight_note')
+    note = gr.Markdown('点击下载时才连接 PyTorch。' if portable else
+                       '下载源：PyTorch、Hugging Face。仅点击下载时联网。', elem_id='weight_note')
     check.click(refresh, None, [summary, picker], queue=False, show_progress='hidden', api_name=False)
     download.click(fetch, picker, [summary, note], concurrency_limit=2, api_name=False)
     cancel.click(stop, None, note, queue=False, show_progress='hidden', api_name=False)
-    if bootstrap.can_install_ai():
-        runtime_note = gr.Markdown(_RUNTIME_NOTE, elem_id='ai_runtime_note', elem_classes=['modal-desc'])
+    if not portable and bootstrap.can_install_ai():
+        runtime_note = gr.Markdown(runtime_note_text, elem_id='ai_runtime_note', elem_classes=['modal-desc'])
         runtime = gr.Button('安装独立 AI 运行库', elem_id='ai_runtime_install')
         runtime.click(install_runtime, None, [runtime, runtime_note], api_visibility='private',
                       concurrency_limit=2, show_progress='minimal')

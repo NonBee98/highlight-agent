@@ -1,12 +1,15 @@
 """Verify the offline x86-64 payload supplied by portable-ffmpeg-full 0.5.0."""
 from contextlib import ExitStack, contextmanager, redirect_stdout
+from functools import lru_cache
 import hashlib
 from importlib import metadata, resources
 import io
 import os
 from pathlib import Path
 import platform
+import re
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -37,6 +40,40 @@ class StartupError(Exception):
     """An actionable startup error, safe to print without disclosing paths."""
 
 
+_MAC_REQUIRED = 'Intel Mac 需要 macOS 13 及以上。'
+_MAC_COMPAT = r'10\.16(?:\.(?:0|[1-9][0-9]{0,2}))?'
+
+
+def _require_macos13(version: str, source: str) -> None:
+    if not re.fullmatch(r'[1-9][0-9]{0,2}(?:\.(?:0|[1-9][0-9]{0,2})){1,2}', version):
+        raise StartupError(f'{source}未返回有效的 macOS 版本。{_MAC_REQUIRED}')
+    if re.fullmatch(_MAC_COMPAT, version):
+        raise StartupError(f'{source}仍返回兼容版本 {version}，无法确认实际系统版本。{_MAC_REQUIRED}')
+    if int(version.partition('.')[0]) < 13:
+        raise StartupError(f'{source}检测到 macOS {version}。{_MAC_REQUIRED}')
+
+
+@lru_cache(maxsize=1)
+def _check_compat_macos(reported: str, run) -> None:
+    # Startup preflight and FFmpeg verification check the same host. Only a
+    # successful probe is reusable; never cache a failed or inconclusive check.
+    source = f'Python 报告兼容版本 {reported}，/usr/bin/sw_vers '
+    try:
+        result = run(['/usr/bin/sw_vers', '-productVersion'], env={'SYSTEM_VERSION_COMPAT': '0'},
+                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                     timeout=3, shell=False, check=False)
+        output = result.stdout
+        if isinstance(output, bytes):
+            output = output.decode('ascii')
+    except subprocess.TimeoutExpired:
+        raise StartupError(f'{source}查询超时，无法确认实际系统版本。{_MAC_REQUIRED}') from None
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise StartupError(f'{source}查询失败，无法确认实际系统版本。{_MAC_REQUIRED}') from None
+    if result.returncode != 0:
+        raise StartupError(f'{source}查询失败，无法确认实际系统版本。{_MAC_REQUIRED}')
+    _require_macos13(output.removesuffix('\n') if isinstance(output, str) else '', source)
+
+
 def media_platform() -> str:
     machine = platform.machine().lower()
     if sys.platform == 'win32':
@@ -47,10 +84,20 @@ def media_platform() -> str:
         raise StartupError('Windows 仅支持 x64 系统和 AMD64 版 CPython 3.12。')
     if sys.platform == 'linux' and machine in ('x86_64', 'amd64'):
         return 'linux'
-    if sys.platform == 'darwin' and machine == 'x86_64':
-        major = platform.mac_ver()[0].split('.')[0]
-        if major.isdecimal() and int(major) >= 13:
-            return 'osx'
+    if sys.platform == 'darwin':
+        if machine != 'x86_64':
+            raise StartupError('Mac 仅支持 Intel Mac 和 x86_64 Python。')
+        try:
+            version = platform.mac_ver()[0]
+        except (OSError, ValueError, IndexError, TypeError):
+            raise StartupError(f'Python 无法读取 macOS 版本。{_MAC_REQUIRED}') from None
+        if not isinstance(version, str):
+            raise StartupError(f'Python 未返回有效的 macOS 版本。{_MAC_REQUIRED}')
+        if re.fullmatch(_MAC_COMPAT, version):
+            _check_compat_macos(version, subprocess.run)
+        else:
+            _require_macos13(version, 'Python ')
+        return 'osx'
     raise StartupError('此版本需要 WSL2、Linux x86-64 或 Intel Mac（macOS 13 及以上，x86_64 Python）。')
 
 

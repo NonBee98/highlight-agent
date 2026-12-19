@@ -101,14 +101,20 @@ class FileTests(unittest.TestCase):
                     picker._local(bad)
 
     def test_no_linux_weight_access_on_windows(self):
+        cancelled = Event()
+        cancelled.set()
         with patch.object(sys, 'platform', 'win32'), \
+                patch.dict(os.environ, HIGHLIGHT_RUNTIME_ROOT=str(self.home)), \
                 patch.object(weights, '_directory', side_effect=AssertionError('POSIX directory')):
-            for name in ('viclip', 'wemm'):
-                self.assertIn('Windows', weights.status(name))
-                self.assertIn('Windows', weights.install(name, None, Event()))
-                spec = weights._FILES[name][0]
+            for name, folder in [('viclip', 'viclip'), ('wemm', 'models/WeMM-Video-2B')]:
+                self.assertEqual(weights._path(name), self.home / folder)
+                if os.name == 'nt':
+                    self.assertIn('缺少', weights.status(name))
+                self.assertIn('取消', weights.install(name, None, cancelled))
+                spec = weights._files(name)[0]
                 with self.assertRaises(weights.WeightError):
                     weights.download(spec.url, self.home / spec.name, spec.sha, spec.size, None, Event())
+                self.assertFalse((self.home / folder).exists())
             mobile = weights._MOBILE
             with self.assertRaisesRegex(weights.WeightError, 'MobileNet'):
                 weights.download(mobile.url, self.home / 'weights.pth', mobile.sha, mobile.size, None, Event())

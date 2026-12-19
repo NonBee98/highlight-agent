@@ -9,7 +9,7 @@ import time
 from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import acceleration as accel
@@ -26,6 +26,7 @@ class Encoder:
     setup: tuple = ()
     upload: str = ''
     cuda: str = ''
+    dxgi: accel.Device | None = field(default=None, repr=False)
 
 
 _CPU = Encoder('libx264', ('-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p'))
@@ -33,6 +34,15 @@ _UUID = re.compile(r'GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}')
 # 含对齐的 UHD/DCI 4K；限制输入面积、上传队列、参考帧和预读，不给解码器分配显存。
 _MAX_PIXELS = 4096 * 2160
 _UPLOAD = ',format=nv12,hwupload=extra_hw_frames=16,format=d3d11'
+
+
+def _dxgi_index(device):
+    n = device.index
+    if (type(n) is not int or n < 0 or not any(
+            d.kind == device.kind and d.key == device.key and d.index == n
+            for d in accel.inventory(refresh=True))):
+        raise _Unavailable('显卡编号已变化，请刷新设备列表')
+    return n
 
 
 def _encoder(device, size):
@@ -53,22 +63,17 @@ def _encoder(device, size):
             '-rc-lookahead', '0', '-surfaces', '8', '-refs:v', '3', '-pix_fmt', 'yuv420p'),
             cuda=mask)
     if sys.platform == 'win32' and kind in ('qsv', 'amf'):
-        # DXGI 可能因热插拔重新编号；必须再次核对当前序号对应的稳定身份。
-        n = device.index
-        if (type(n) is not int or n < 0 or not any(
-                d.kind == kind and d.key == device.key and d.index == n
-                for d in accel.inventory(refresh=True))):
-            raise _Unavailable('显卡编号已变化，请刷新设备列表')
+        n = _dxgi_index(device)
         if kind == 'qsv':
             # 唯一的 QSV 上下文供编码器接收 NV12；hw 而非 auto/sw，禁止软件会话。
             init = f'qsv=hw:hw,child_device={n},child_device_type=d3d11va'
             return Encoder('h264_qsv', ('-global_quality', '18', '-pix_fmt', 'nv12',
                                        '-async_depth', '2'),
-                           ('-init_hw_device', init, '-filter_hw_device', 'hw'))
+                           ('-init_hw_device', init, '-filter_hw_device', 'hw'), dxgi=device)
         # AMF 必须交给编码器所选设备的 D3D11 硬件帧，不能让它从 CPU 帧另选卡。
         return Encoder('h264_amf', ('-quality', 'quality', '-rc', 'cqp', '-qp_i', '18',
                                     '-qp_p', '18', '-pix_fmt', 'd3d11'),
-                       ('-init_hw_device', f'd3d11va=enc:{n}', '-filter_hw_device', 'enc'), _UPLOAD)
+                       ('-init_hw_device', f'd3d11va=enc:{n}', '-filter_hw_device', 'enc'), _UPLOAD, dxgi=device)
     if sys.platform == 'darwin' and kind == 'videotoolbox' and device.index == 0:
         # Intel Mac 不一定支持 qscale；按画幅给高质量目标码率，禁止软件编码。
         return Encoder('h264_videotoolbox', (
@@ -106,6 +111,11 @@ def render(cancel, size, attempt):
 
 @contextmanager
 def _lease(cancel):
+    # run 仅对已选定的硬件编码器进入此处，生命周期覆盖 FFmpeg 启动至回收。
+    if sys.platform == 'win32' and (before_encode := getattr(cancel, 'before_encode', None)):
+        with before_encode(cancel):
+            yield None
+        return
     # 与模型共用同一把锁。由子进程也持有描述符，父进程意外退出不会提前放行。
     if sys.platform != 'linux':
         yield None
@@ -249,6 +259,10 @@ def run(cmd, cancel, stdout, prepare=None, encoder=None):
             (tempfile.TemporaryFile(dir=Path(cmd[-1]).parent) if encoder
              else nullcontext(subprocess.DEVNULL)) as errors:
         check(cancel)
+        # 等待预读退让和编码锁期间 DXGI 可能重排。只核对本次候选，不按新序号换卡。
+        if encoder and encoder.dxgi is not None and getattr(cancel, 'before_encode', None):
+            _dxgi_index(encoder.dxgi)
+            check(cancel)
         with _start(cmd, stdout, errors, prepare, encoder, lease) as proc:
             try:
                 while True:

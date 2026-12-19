@@ -1,6 +1,29 @@
 """模型进程的单卡边界。-IB 子进程按同目录绝对路径加载，只调用 check_visible。"""
 import os
 import re
+import sys
+
+
+def native_ai_issue(key):
+    """本机点击运行时才快查；不导入 torch、不下载，完整校验仍由 worker 执行。"""
+    if sys.platform not in ('win32', 'darwin'):
+        return None
+    name = {'wemm': 'WeMM', 'viclip': 'ViCLIP'}[key]
+    where = '「设置 → 通用 → 本地模型」'
+    try:
+        if key == 'wemm':
+            from .wemm_runtime import _PYTHON, _WORKER
+        else:
+            from .viclip_runtime import _PYTHON, _WORKER
+        if not _PYTHON.is_file() or not _WORKER.is_file():
+            return f'{name} 缺少独立 AI 运行库或推理程序，请在{where}检查安装并重启。不会自动转云。'
+        from .. import weight_manager
+        status = weight_manager.status(key)
+    except (ImportError, OSError, ValueError, RuntimeError):
+        return f'无法检查 {name} 运行库和权重，请检查{where}。不会自动转云。'
+    if '已就位' not in status:
+        return f'{name} 权重缺失或未就绪，请在{where}校验并下载。不会自动转云。'
+    return None
 
 
 def is_cuda_uuid(value):
@@ -26,7 +49,8 @@ def check_visible(cuda=None, *, cpu=False):
             # 较旧的 PyTorch 未暴露 uuid；通过已初始化的 CUDA 驱动校验，不能猜序号。
             import ctypes
             import uuid
-            driver = ctypes.CDLL('libcuda.so.1')
+            driver = (ctypes.WinDLL('nvcuda.dll', winmode=0x800)  # 只从 System32 加载
+                      if sys.platform == 'win32' else ctypes.CDLL('libcuda.so.1'))
             handle = ctypes.c_int()
             raw = (ctypes.c_ubyte * 16)()
             if (driver.cuDeviceGet(ctypes.byref(handle), 0) or

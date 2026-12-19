@@ -1,7 +1,8 @@
 """场景选片的媒体与调用边界。选片、格式重试和 EDL 均由 scene_highlight 负责。
 
 calls.jsonl 中 source_pts 按 ids 分组，始终是净片秒数；stats.pts 是解码器
-实际读取的时间轴（总览为独立预览的秒数）。pairs.jsonl 单独记录上下片的
+实际读取的时间轴（总览为独立预览的秒数）。合批仍逐条记录，顶层 elapsed_s
+均摊本次调用的墙钟时间，stats 保留各行原始指标。pairs.jsonl 单独记录上下片的
 净片 PTS 与 A-B 差值，不保存问题正文或图片。每次任务须使用独立 run_dir。
 """
 from __future__ import annotations
@@ -159,14 +160,17 @@ def _metric(value):
     return type(value) in (int, float, bool) and math.isfinite(value)
 
 
-def _stats(client):
-    stats = getattr(client, 'last_stats', None)
+def _audit_stats(stats):
     if not isinstance(stats, dict):
         return {}
     result = {key: stats[key] for key in _METRICS.intersection(stats) if _metric(stats[key])}
     if stats.get('mode') in ('video', 'video_audio', 'text', 'images'):
         result['mode'] = stats['mode']
     return result
+
+
+def _stats(client):
+    return _audit_stats(getattr(client, 'last_stats', None))
 
 
 def _private_field(text):
@@ -230,11 +234,13 @@ def _validate_media(row):
     else:
         row['source_pts'] = [pts]
         start, end = row['ranges'][0]
-        if (not 4 <= len(pts) <= _CLIP_FRAMES or pts != sorted(set(pts))
-                or not all(start <= t < end for t in pts)):
+        if (not isinstance(pts, list) or not 4 <= len(pts) <= _CLIP_FRAMES
+                or not all(type(t) in (int, float) and start <= t < end for t in pts)
+                or pts != sorted(set(pts))):
             raise RuntimeError('未取得 4 至 16 个按时间排列的片内画面')
+        samples = row['stats'].get('decoded_samples')
         if (row['mode'] == 'wemm' and row['stats'].get('has_audio')
-                and not row['stats'].get('decoded_samples')):
+                and (type(samples) is not int or samples <= 0)):
             raise RuntimeError('原片有音轨但未取得片内声音')
 
 
@@ -334,6 +340,53 @@ def _invoke(client, video, selected, row, folder, tag, cancel):
     return row['answer']
 
 
+def _batch_method(client):
+    # 与 compare_pair 一样，不向动态属性代理索取一个并不存在的能力。
+    if 'ask_batch' not in dir(client):
+        return None
+    method = getattr(client, 'ask_batch', None)
+    if not callable(method):
+        return None
+    info = getattr(client, 'info', None)
+    if (not isinstance(info, dict) or info.get('device') != 'cuda:0'
+            or info.get('dtype') != 'torch.bfloat16'):
+        return None
+    return method
+
+
+def _invoke_batch(method, video, rows, cancel):
+    requests = []
+    for row in rows:
+        start, end = row['ranges'][0]
+        requests.append(dict(prompt=row['prompt'], video=str(video), start=float(start), end=float(end),
+                             audio=True, audio_only=False, max_frames=_CLIP_FRAMES,
+                             max_new_tokens=row['max_new_tokens'], peak_t=None))
+    _check(cancel)
+    replies = method(requests)
+    _check(cancel)
+    if replies is None:
+        return None
+    if type(replies) is not list or len(replies) != 2:
+        raise RuntimeError('WeMM 批量答复数量无效')
+    # 两行均经校验才交付正文。不能借用 last_stats 或按收到的顺序猜测错位的行。
+    for index, (row, reply) in enumerate(zip(rows, replies, strict=True)):
+        if (type(reply) is not dict or set(reply) != {'text', 'stats'}
+                or type(reply['text']) is not str or type(reply['stats']) is not dict):
+            raise RuntimeError('WeMM 批量答复格式无效')
+        stats = reply['stats']
+        if (type(stats.get('batch_size')) is not int or stats['batch_size'] != 2
+                or type(stats.get('batch_index')) is not int or stats['batch_index'] != index):
+            raise RuntimeError('WeMM 批量答复行号或数量无效')
+        # 只从当前已核验的批次写入批量标记，不接受逐条调用残留的标记。
+        row['stats'] = dict(_audit_stats(stats), batch_size=stats['batch_size'], batch_index=stats['batch_index'])
+        _validate_media(row)
+    answers = [_final(reply['text']) for reply in replies]
+    _check(cancel)
+    for row, answer in zip(rows, answers, strict=True):
+        row['answer'] = answer
+    return answers
+
+
 def _pair_stats(client):
     from .wemm_worker import _valid_pair_grid
 
@@ -400,7 +453,7 @@ class _PairCallback:
 
 
 def analyze(video, clips, *, mode, run_dir, seams=(), cancel_event=None, progress=None,
-            runtime=None, cloud=None):
+            runtime=None, cloud=None, wemm_batch=True):
     """同一 run_scene，单次任务独占一个运行时。注入的已进入运行时由调用方关闭。"""
     if mode not in ('wemm', 'cloud'):
         raise ValueError('场景选片模式必须是 wemm 或 cloud')
@@ -450,12 +503,11 @@ def analyze(video, clips, *, mode, run_dir, seams=(), cancel_event=None, progres
 
         count = 0
         failed = False
+        batch_method = _batch_method(client) if mode == 'wemm' and wemm_batch is True else None
 
-        def ask(prompt, *, ids, stage, max_new_tokens):
-            nonlocal count, failed
+        def request_row(prompt, ids, stage, max_new_tokens):
             if compare is not None and compare.failed:
                 raise RuntimeError('片对比较已失败，不能继续')
-            started = time.monotonic()
             if (type(stage) is not int or stage not in (1, 2, 3)
                     or type(max_new_tokens) is not int or not 1 <= max_new_tokens <= 2048
                     or not isinstance(prompt, str) or not prompt.strip() or _private_text(prompt)
@@ -463,24 +515,51 @@ def analyze(video, clips, *, mode, run_dir, seams=(), cancel_event=None, progres
                     or len(set(ids)) != len(ids) or len(ids) > _BATCH
                     or (stage == 2 and len(ids) != 1) or (stage == 3 and ids)):
                 raise ValueError('无效的场景模型请求')
-            selected = [by_id[i] for i in ids]
-            count += 1
-            row = dict(mode=mode, stage=stage, ids=list(ids), ranges=[_bounds(c) for c in selected],
-                       prompt=_prompt(prompt, ids, stage, mode), max_new_tokens=max_new_tokens,
-                       source_pts=[], answer='', stats={})
+            return dict(mode=mode, stage=stage, ids=list(ids), ranges=[_bounds(by_id[i]) for i in ids],
+                        prompt=_prompt(prompt, ids, stage, mode), max_new_tokens=max_new_tokens,
+                        source_pts=[], answer='', stats={})
+
+        def invoke(rows):
+            nonlocal count, failed
+            started = time.monotonic()
+            declined = False
             try:
                 _check(cancel_event)
+                if len(rows) == 2:
+                    answers = _invoke_batch(batch_method, video, rows, cancel_event)
+                    declined = answers is None
+                    return answers
+                row, = rows
+                selected = [by_id[i] for i in row['ids']]
                 with tempfile.TemporaryDirectory(dir=root) as tmp:
                     return _invoke(client, video, selected, row, Path(tmp),
-                                   f'scene_{stage}_{count:04d}', cancel_event)
+                                   f"scene_{row['stage']}_{count+1:04d}", cancel_event)
             except BaseException as exc:
                 failed = True
-                row['error'] = type(exc).__name__
+                for row in rows:
+                    row['error'] = type(exc).__name__
                 raise
             finally:
-                row['elapsed_s'] = time.monotonic() - started
-                log.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + '\n')
-                log.flush()
+                if not declined:  # 预检未执行推理；随后两次逐条调用各自记账。
+                    count += len(rows)
+                    elapsed = (time.monotonic() - started) / len(rows)
+                    for row in rows:
+                        row['elapsed_s'] = elapsed
+                        log.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + '\n')
+                    log.flush()
+
+        def ask(prompt, *, ids, stage, max_new_tokens):
+            return invoke([request_row(prompt, ids, stage, max_new_tokens)])
+
+        def ask_batch(prompts, *, ids, max_new_tokens):
+            if (len(prompts) != 2 or len(ids) != 2 or ids[0] == ids[1]
+                    or max_new_tokens not in (192, 256)):
+                raise ValueError('仅支持两个不同原片的同阶段观察或匹配')
+            return invoke([request_row(prompt, [idx], 2, max_new_tokens)
+                           for prompt, idx in zip(prompts, ids, strict=True)])
+
+        if batch_method is not None:
+            options['ask_batch'] = ask_batch
 
         result = run_scene(clips, ask, **options)
         if failed or (compare is not None and compare.failed):

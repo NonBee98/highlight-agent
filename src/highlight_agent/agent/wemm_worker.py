@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import ctypes
 import errno
+from functools import cache
 import hashlib
 import io
 import json
@@ -31,8 +32,12 @@ _PAIR_PNG_LIMIT = 2 << 20
 _GIB = 1 << 30
 _MIB = 1 << 20
 _MEDIA_CACHE_BYTES = 32 * _MIB  # 仅上一片的 CPU JPEG 包和波形；不保留模型输入、输出或 GPU 对象。
-# 项目峰值按十进制 10 GB 计，留 2 GB 给 CUDA 上下文、池外分配、暂存和本项目其他进程。
-_MAX_ALLOCATOR_BYTES = 8_000_000_000
+# 项目峰值按十进制 10 GB 计，至少留 2 GB 给 CUDA 上下文、池外分配和其他进程。
+_MAX_ALLOCATOR_BYTES = 7_775_000_000 if sys.platform == 'win32' else 8_000_000_000
+_NATIVE = sys.platform in ('darwin', 'win32')
+_native = runpy.run_path(str(Path(__file__).with_name('wemm_native.py'))) if _NATIVE else None
+_shared = _native_lease = None
+_win_guard = None
 
 
 class _CudaUnavailable(RuntimeError):
@@ -111,6 +116,10 @@ def _parent_death(parent):
 
 
 def _isolate(parent):
+    global _shared
+    if _NATIVE:
+        _shared = _native['isolate'](_ROOT, parent)
+        return
     _parent_death(parent)
     # 仅进程内推理：包括本地 libav 在内不得新建网络连接，亦不允许启动编译器等子程序。
     sec = runpy.run_path(str(Path(__file__).with_name('seccomp_loader.py')))['load_seccomp']()
@@ -152,6 +161,20 @@ def _copy_shard(source, shard):
 
 def _verified_snapshot(destination, stack, *, image=None, stamps=None):
     """只向 HF 暴露清单中校验过的代码、配置、分词器和 safetensors，忽略文档。"""
+    if _NATIVE:
+        def record(source, target):
+            # 来自实际通过 SHA 校验的同一只读句柄，而非先查路径再另行打开。
+            digest = _copy_shard(source, target)
+            stamps[Path(target.name).name] = _win_file_id(source)
+            return digest
+
+        elapsed = _native['verified_snapshot'](_MODEL, _MANIFEST, destination,
+                                              record if stamps is not None else _copy_shard)
+        if stamps is not None:
+            for name, source_id in stamps.items():
+                with _native['open_local'](destination / name) as fp:
+                    stamps[name] = source_id, _win_file_id(fp)
+        return elapsed
     import fcntl
     started = time.monotonic()
     manifest_path = _MODEL / 'SHA256SUMS'
@@ -199,11 +222,87 @@ def _valid_mask(mask):
         r'GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', mask) is not None
 
 
+def _win_warm():
+    return (sys.platform == 'win32' and sys.argv[2:] == ['cuda']
+            and os.environ.get('HIGHLIGHT_WIN_WARM') == '1')
+
+
+def _win_file_id(fp):
+    stat = os.fstat(fp.fileno())
+    return (*_stamp(stat), stat.st_ctime_ns)
+
+
+def _win_check_sources(stamps):
+    with _native['open_local'](_MODEL / 'SHA256SUMS') as fp:
+        if not stamps or hashlib.sha256(fp.read(65536)).hexdigest() != _MANIFEST:
+            raise RuntimeError('本地 WeMM 预读清单已变化')
+    for name, identities in stamps.items():
+        for folder, identity in zip((_MODEL, Path.cwd() / 'wemm_verified'), identities, strict=True):
+            with _native['open_local'](folder / name) as fp:
+                if _win_file_id(fp) != identity:
+                    raise RuntimeError('本地 WeMM 预读后文件已变化，须重新校验')
+
+
+def _yield_when_contended(lease):
+    """额外的让路机制，绝不代替 acquire_gpu。只查本进程持有的互斥量。"""
+    import threading
+    from ctypes import wintypes as wt
+
+    query = ctypes.WinDLL('ntdll.dll', winmode=0x800).NtQueryObject
+    query.argtypes = wt.HANDLE, ctypes.c_int, wt.LPVOID, wt.ULONG, wt.LPVOID
+    query.restype = wt.LONG
+    # PUBLIC_OBJECT_BASIC_INFORMATION: Attributes, GrantedAccess, HandleCount, ...
+    data = (wt.ULONG * 14)()
+
+    def exclusive():
+        return query(lease, 0, ctypes.byref(data), ctypes.sizeof(data), None) == 0 and data[2] == 1
+
+    if not exclusive() or _shared['available_ram']() < 2 * _GIB:
+        raise RuntimeError('显卡锁不可用或可用内存不足，放弃预读')
+    active = threading.Lock()
+
+    def monitor():
+        # 其他进程的 ViCLIP/单次推理也会在等待前打开同一个内核对象。加载中或
+        # 空闲时直接退出，不能先解锁再清 CUDA；已经进入的任务优先正常完成。
+        check_ram = time.monotonic() + 1
+        while True:
+            time.sleep(.1)
+            if active.acquire(blocking=False):
+                try:
+                    if not exclusive():
+                        os._exit(0)
+                    if time.monotonic() >= check_ram:
+                        if _shared['available_ram']() < 2 * _GIB:
+                            os._exit(0)
+                        check_ram = time.monotonic() + 1
+                except BaseException:
+                    os._exit(1)
+                finally:
+                    active.release()
+
+    threading.Thread(target=monitor, name='wemm-yield', daemon=True).start()
+    return active, exclusive
+
+
 def _launch_device(lock_dir=None):
+    global _native_lease, _win_guard
     # -IBu 独立脚本，不能导入应用包。先验证租约再导入任何可能初始化 CUDA 的库。
     if not sys.flags.isolated or not sys.flags.dont_write_bytecode:
         raise RuntimeError('必须以 -IBu 启动独立进程')
     mask = os.environ.get('CUDA_VISIBLE_DEVICES')
+    if _NATIVE:
+        if not _shared or lock_dir is not None:
+            raise RuntimeError('本地 WeMM 原生进程未隔离或请求了预读')
+        if sys.argv[2:] == ['cpu'] and mask == ('-1' if sys.platform == 'win32' else ''):
+            return 'cpu'
+        if sys.platform != 'win32' or sys.argv[2:] != ['cuda'] or not _valid_mask(mask):
+            raise RuntimeError('本地 WeMM 原生设备绑定无效')
+        if _win_warm():
+            _native_lease = _shared['acquire_gpu'](Path(_ROOT), int(sys.argv[1]), timeout=.1)
+            _win_guard = _yield_when_contended(_native_lease)
+        else:
+            _native_lease = _shared['acquire_gpu'](Path(_ROOT), int(sys.argv[1]))
+        return 'cuda:0'
     if sys.argv[2:] == ['cpu'] and mask == '':
         return 'cpu'
     if len(sys.argv) != 4 or sys.argv[2] != 'cuda' or not _valid_mask(mask):
@@ -227,9 +326,13 @@ def _cuda_budget(torch):
         cuda = torch.cuda
         if not cuda.is_available() or cuda.device_count() != 1:
             raise _CudaUnavailable('所选显卡不可用，请检查 NVIDIA 驱动或选择 CPU')
-        actual = str(cuda.get_device_properties(0).uuid).lower().removeprefix('gpu-')
-        if actual != os.environ['CUDA_VISIBLE_DEVICES'][4:].lower():
-            raise _CudaUnavailable('CUDA 设备与所选显卡不匹配，已拒绝加载')
+        if sys.platform == 'win32':
+            # 部分 Windows wheel 没有暴露 properties.uuid，仍核实驱动的完整 UUID。
+            runpy.run_path(str(Path(__file__).with_name('model_devices.py')))['check_visible'](cuda)
+        else:
+            actual = str(cuda.get_device_properties(0).uuid).lower().removeprefix('gpu-')
+            if actual != os.environ['CUDA_VISIBLE_DEVICES'][4:].lower():
+                raise _CudaUnavailable('CUDA 设备与所选显卡不匹配，已拒绝加载')
         if not cuda.is_bf16_supported(including_emulation=False):
             raise _CudaUnavailable('所选显卡不支持原生 BF16，请选择其他显卡或 CPU')
     except _CudaUnavailable:
@@ -239,7 +342,7 @@ def _cuda_budget(torch):
     return _Budget(cuda)
 
 
-def _load(*, timings=None, snapshot=None):
+def _load(*, timings=None, snapshot=None, stamps=None):
     device = _launch_device() if snapshot is None else _launch_device(snapshot.parents[2])
     # WSL 挂载盘读取开销较大；与预编译库导入并行，验证通过前不执行模型代码。
     path = Path.cwd() / 'wemm_verified' if snapshot is None else snapshot
@@ -248,12 +351,12 @@ def _load(*, timings=None, snapshot=None):
     if device == 'cpu':
         torch.set_num_threads(min(4, os.cpu_count() or 1))
         torch.set_num_interop_threads(1)
-        budget = _CpuBudget()
+        budget = _native['CpuBudget'](_shared['available_ram']) if _NATIVE else _CpuBudget()
     else:
         budget = _cuda_budget(torch)
     setup = time.monotonic()
     with ExitStack() as stack, ThreadPoolExecutor(max_workers=1) as pool:
-        checked = pool.submit(_verified_snapshot, path, stack) if snapshot is None else None
+        checked = pool.submit(_verified_snapshot, path, stack, stamps=stamps) if snapshot is None else None
         import av  # noqa: F401  启动时就报告缺失的解码依赖
         from transformers import AutoModelForImageTextToText, AutoProcessor
         imported = time.monotonic()
@@ -388,22 +491,25 @@ def _wave(container, stream, origin, start, end):
 
 def _stamp(st):
     # 与 scene_pairs 对净片的身份校验一致；不仅比较路径、长度或取整后的秒数。
+    if sys.platform == 'win32':
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_birthtime_ns
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
 def _media(req, stats, *, cache=None):
     path = Path(req['video'])
-    if not path.is_absolute() or not path.is_file():
+    if not path.is_absolute() or (not _NATIVE and not path.is_file()):
         raise ValueError('只允许本地视频文件')
-    with path.open('rb') as fp:
+    with (_native['open_local'](path) if _NATIVE else path.open('rb')) as fp:
         if cache is None:
             return _decode_media(fp, req, stats)
         if req.get('audio_only') or req.get('audio') is not True:
             cache.clear()  # 不留总览预览片或纯音频；无音轨的逐片请求仍可复用画面。
             return _decode_media(fp, req, stats)
 
-        stamp = _stamp(os.fstat(fp.fileno()))
-        key = (path, stamp, req['start'], req['end'], req['max_frames'], req['peak_t'])
+        initial = os.fstat(fp.fileno())
+        stamp = _stamp(initial)
+        key = (path, stamp, initial.st_ctime_ns, req['start'], req['end'], req['max_frames'], req['peak_t'])
         hit = key in cache
         if hit:
             item, evidence = cache[key]
@@ -411,7 +517,8 @@ def _media(req, stats, *, cache=None):
             cache.clear()
             evidence = {}
             item = _decode_media(fp, req, evidence)
-        if stamp != _stamp(os.fstat(fp.fileno())) or stamp != _stamp(path.stat()):
+        final = os.fstat(fp.fileno())
+        if initial.st_ctime_ns != final.st_ctime_ns or stamp != _stamp(final) or stamp != _stamp(path.stat()):
             cache.clear()
             raise RuntimeError('本地 WeMM 取证期间视频文件已变化')
 
@@ -544,6 +651,44 @@ def _ask(torch, processor, model, budget, req, *, media_cache=None):
     stats.update(input_tokens=length, output_tokens=len(ids), elapsed_s=round(time.monotonic() - started, 3),
                  **budget.stats())
     return {'text': text, 'stats': stats}
+
+
+def _check_batch_rows(rows):
+    """两端共用的场景逐片协议，不接受其他阶段、任意操作或附加模型参数。"""
+    fields = {'prompt', 'video', 'start', 'end', 'audio', 'audio_only', 'max_frames', 'max_new_tokens', 'peak_t'}
+    if type(rows) is not list or len(rows) != 2:
+        raise ValueError('本地 WeMM 批量生成只接受两条逐片请求')
+    for row in rows:
+        if (type(row) is not dict or set(row) != fields
+                or type(row['prompt']) is not str or not row['prompt'].strip() or len(row['prompt']) > 200000
+                or type(row['video']) is not str or '://' in row['video'] or not Path(row['video']).is_absolute()
+                or row['audio'] is not True or row['audio_only'] is not False or row['peak_t'] is not None
+                or type(row['max_frames']) is not int or row['max_frames'] != 16
+                or type(row['max_new_tokens']) is not int or row['max_new_tokens'] not in (192, 256)
+                or any(type(row[k]) is not float or not math.isfinite(row[k]) for k in ('start', 'end'))
+                or not 0 <= row['start'] < row['end']):
+            raise ValueError('本地 WeMM 批量逐片请求无效')
+    a, b = rows
+    if (a['video'] != b['video'] or a['max_new_tokens'] != b['max_new_tokens']
+            or (a['start'], a['end']) == (b['start'], b['end'])):
+        raise ValueError('本地 WeMM 批量生成需要同一视频的两个不同切片和相同的生成长度')
+
+
+@cache
+def _batch_generator():
+    return runpy.run_path(str(Path(__file__).with_name('wemm_batch.py')))['generate_two']
+
+
+def _batch_answer(torch, processor, model, budget, req, media_cache):
+    if (set(req) != {'op', 'rows'} or str(model.device) != 'cuda:0' or str(model.dtype) != 'torch.bfloat16'):
+        raise ValueError('本地 WeMM 批量生成仅支持 CUDA BF16 逐片任务')
+    _check_batch_rows(req['rows'])
+    rows = _batch_generator()(torch, processor, model, budget, req['rows'], _media, media_cache)
+    if rows is None:
+        return {'rows': []}  # 只有生成前明确拒绝才允许调用方按原流程逐条提问。
+    if type(rows) is not list or len(rows) != 2:
+        raise RuntimeError('本地 WeMM 批量生成结果数量无效')
+    return {'rows': rows}
 
 
 def _pair_image(png, prompt):
@@ -727,20 +872,49 @@ def _main():
     def send(payload):
         print(json.dumps(payload, ensure_ascii=False, allow_nan=False), file=pipe, flush=True)
 
+    if _NATIVE:
+        if sys.argv[2:] not in (['cpu'], ['cuda']):
+            raise RuntimeError('原生 WeMM 不使用 fork 预读')
+        if sys.platform == 'win32':
+            # 只有父进程取得真实解释器终止句柄后才允许占用模型或显卡。
+            send({'ready': {'phase': 'started', 'pid': os.getpid()}})
+            if sys.stdin.buffer.read(1) != b'1':
+                return 1
+        return _serve(send)
     if sys.argv[2:3] == ['prefetch']:
         _isolate(int(sys.argv[1]))
         return _snapshot_server(send)
     return _serve(send)
 
 
+def _win_reset(torch, model):
+    import gc
+
+    # 本模型的多模态位置偏移保存在内层 model。generate 的动态 KV 是调用局部量；
+    # 若运行库还保留了静态缓存，不能只 reset 长度而留下上一轮的张量。
+    model.model.rope_deltas = None
+    for module in model.modules():
+        for name in ('_cache', 'past_key_values', '_past_key_values', 'rope_deltas'):
+            if vars(module).get(name) is not None:
+                if name == '_cache':
+                    delattr(module, name)
+                else:
+                    setattr(module, name, None)
+    gc.collect()
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+
+
 def _serve(send, *, snapshot=None, timings=None):
     stage = '加载模型'
     try:
         started = time.monotonic()
+        warm = _win_warm()
+        stamps = {} if warm else None
         if snapshot is None:
             _isolate(int(sys.argv[1]))
             timings = dict(cache_hit=False)
-            torch, processor, model, budget = _load(timings=timings)
+            torch, processor, model, budget = _load(timings=timings, stamps=stamps)
         else:
             torch, processor, model, budget = _load(timings=timings, snapshot=snapshot)
         device = str(model.device)
@@ -749,16 +923,57 @@ def _serve(send, *, snapshot=None, timings=None):
                      prefetched=snapshot is not None, model_cache_hit=False, dependencies_pid=os.getpid(),
                      dependencies_cache_hit=False,
                      torch=torch.__version__, attention=model.config._attn_implementation,
-                     offline='seccomp:socket,execve,execveat', load_s=round(time.monotonic() - started, 3),
+                     offline=_native['_POLICIES'][sys.platform] if _NATIVE else 'seccomp:socket,execve,execveat',
+                     load_s=round(time.monotonic() - started, 3),
                      **timings, **budget.stats())
+        if warm:
+            guard, exclusive = _win_guard
+            ready['task_protocol'] = 'win-cuda-v1'
+            generation, active = 0, False
         print(json.dumps(ready, ensure_ascii=False), file=sys.stderr)
         send({'ready': ready})
-        media_cache = {}  # 一个任务一个串行子进程；仅连续的同片问题可以复用。
+        media_cache = {}  # 仅同一任务内连续的同片问题可以复用。
         for line in sys.stdin:
             stage = '推理'
             req = json.loads(line)
+            if warm and (not active or isinstance(req, dict) and req.get('op') == 'end_task'):
+                op = 'end_task' if active else 'begin_task'
+                if not active:
+                    generation += 1
+                if req != dict(op=op, generation=generation) or type(req['generation']) is not int:
+                    raise RuntimeError('本地 WeMM 任务边界无效')
+                if active:
+                    media_cache.clear()
+                    response = processor = req = line = None
+                    _win_reset(torch, model)
+                else:
+                    guard.acquire()
+                    if not exclusive() or media_cache or _shared['available_ram']() < 2 * _GIB:
+                        raise RuntimeError('本地 WeMM 预读资源不可用')
+                    _win_check_sources(stamps)
+                    runpy.run_path(str(Path(__file__).with_name('model_devices.py')))['check_visible'](torch.cuda)
+                    budget.begin()  # 复用原预算，只能继续收紧。
+                    if processor is None:
+                        from transformers import AutoProcessor
+                        processor = AutoProcessor.from_pretrained(str(Path.cwd() / 'wemm_verified'),
+                                                                  trust_remote_code=True, local_files_only=True,
+                                                                  token=False)
+                active = not active
+                send(dict(text=op, stats=dict(pid=os.getpid(), generation=generation, cache_size=len(media_cache),
+                                              device=str(model.device), dtype=str(model.dtype), **budget.stats())))
+                if not active:
+                    guard.release()
+                continue
+            if _NATIVE and device == 'cpu':
+                budget.begin()  # 在解码和处理器分配工作区前也复核物理内存。
             if snapshot is not None and req == {'op': 'end'}:
                 return 0  # os._exit；只有父进程 waitpid 后才会发 reaped。
+            if isinstance(req, dict) and req.get('op') == 'ask_batch':
+                stage = '批量生成'
+                # 顶层没有 video，必须在单条协议清空缓存之前分发；不另存请求或回答。
+                send(_batch_answer(torch, processor, model, budget, req, media_cache))
+                req = line = response = None
+                continue
             if not isinstance(req, dict) or req.get('video') is None:
                 media_cache.clear()
             if isinstance(req, dict) and ('op' in req or 'png' in req):
@@ -773,6 +988,9 @@ def _serve(send, *, snapshot=None, timings=None):
             send(response)
     except Exception as exc:
         # 图片解码器和处理器的异常可能包含请求原文，不回传或写入任务日志。
+        if stage == '批量生成':
+            send({'error': f'本地 WeMM 批量生成失败：{type(exc).__name__}'})
+            return 1
         if isinstance(exc, _CudaUnavailable):
             send({'error': str(exc), 'device_error': 'cuda'})
             return 1

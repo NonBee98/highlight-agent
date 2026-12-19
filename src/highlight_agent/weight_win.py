@@ -18,7 +18,7 @@ import stat
 import time
 
 from . import weight_manager as wm
-from .agent.project_store_windows import _close, _open, _parts, _rename_new, _set
+from .agent.project_store_windows import _close, _mkdir, _open, _parts, _private, _rename_new, _set
 from .paths import data_root
 from .weight_manager import WeightError
 
@@ -32,8 +32,8 @@ _BACKUP = 0x02000000     # FILE_FLAG_BACKUP_SEMANTICS, required for directories
 
 
 @contextmanager
-def _pin(path, access, share, *, directory=False, create=False):
-    handle = _open(str(path), access, share, None, _CREATE_NEW if create else _OPEN_EXISTING,
+def _pin(path, access, share, *, directory=False, create=False, security=None):
+    handle = _open(str(path), access, share, security, _CREATE_NEW if create else _OPEN_EXISTING,
                    _NO_FOLLOW | (_BACKUP if directory else 0), None)
     if handle == wt.HANDLE(-1).value:
         error = ct.get_last_error()
@@ -57,21 +57,34 @@ def _pin(path, access, share, *, directory=False, create=False):
 
 
 @contextmanager
-def directory(path, write):
+def directory(path, write, *, create=False):
     # Use the same drive, component, alias and device checks as project storage.
     try:
         _parts(str(path))
     except ValueError:
         raise WeightError('请使用本机磁盘上的普通目录') from None
     with ExitStack() as pins:
+        def pin(folder, share):
+            return pins.enter_context(_pin(folder, _LIST_DIRECTORY, share, directory=True))
+
         # FILE_READ_ATTRIBUTES alone would NOT prevent renaming a parent.
-        for parent in reversed(path.parents):
-            pins.enter_context(_pin(parent, _LIST_DIRECTORY, _SHARE_READ | _SHARE_WRITE,
-                                    directory=True))
-        # Every participant needs LIST_DIRECTORY. Deny sharing reads while installing;
-        # Windows itself needs FILE_ADD_FILE (write) on the parent during rename.
-        share = _SHARE_WRITE if write else _SHARE_READ
-        yield pins.enter_context(_pin(path, _LIST_DIRECTORY, share, directory=True))
+        # Each parent is pinned before even attempting to create its child.
+        for folder in [*reversed(path.parents), path]:
+            # Deny sharing reads during install, but allow Windows FILE_ADD_FILE
+            # for the no-replace rename. Readers never create missing directories.
+            share = _SHARE_READ | _SHARE_WRITE
+            if folder == path:
+                share = _SHARE_WRITE if write else _SHARE_READ
+            try:
+                fd = pin(folder, share)
+            except FileNotFoundError:
+                if not create or folder == folder.parent:
+                    raise
+                with _private() as security:
+                    if not _mkdir(str(folder), security) and ct.get_last_error() != 183:  # ERROR_ALREADY_EXISTS
+                        raise ct.WinError(ct.get_last_error())
+                fd = pin(folder, share)  # Also check a competing creator's entry.
+        yield fd
 
 
 @contextmanager
@@ -95,6 +108,59 @@ def staging(tmp, target):
                     raise
         finally:
             _set(folder, 4, wt.BOOL(True))  # Only this empty directory; never recurse.
+
+
+def _inspect(path, files, pins, *, quick):
+    have, missing = {}, []
+    for f in files:
+        try:
+            src = pins.enter_context(reader(path / f.name))
+        except FileNotFoundError:
+            missing.append(f)
+            continue
+        info = os.fstat(src.fileno())
+        if info.st_nlink != 1:
+            raise WeightError('路径不安全：拒绝多重链接的模型文件')
+        if info.st_size != f.size or (quick and f.size <= wm._BLOCK and
+                                     wm._read_digest(src, f.size).hex() != f.sha):
+            raise WeightError(f'已有文件校验不符，未覆盖：{f.name}')
+        have[f] = src
+    return have, missing
+
+
+def missing_files(path, files):
+    with directory(path, False), ExitStack() as pins:
+        return _inspect(path, files, pins, quick=True)[1]
+
+
+def run(path, files, progress, cancel, embedded):
+    # Keep every verified input and every new file pinned through the entire
+    # transaction. Roll back by handle even after partial publication.
+    with directory(path, True, create=True), ExitStack() as pins, ExitStack() as rollback:
+        progress(0., '检查本地运行文件和磁盘空间')
+        have, missing = _inspect(path, files, pins, quick=False)
+        staged = {}
+        for f, tick in wm._steps(path, have, missing, progress, cancel, embedded):
+            if f in have:
+                if wm._read_digest(have[f], f.size, cancel, tick).hex() != f.sha:
+                    raise WeightError(f'已有文件校验不符，未覆盖：{f.name}')
+            else:
+                tmp = path / ('.weights-' + secrets.token_hex(16) + '.part')
+                with _private() as security:
+                    fd = pins.enter_context(_pin(tmp, _READ | _WRITE | _DELETE, 0, create=True, security=security))
+                rollback.callback(_set, fd, 4, wt.BOOL(True))  # FileDispositionInfo
+                with os.fdopen(fd, 'w+b', closefd=False) as dst:
+                    wm._write(f, dst, tick, cancel, embedded)
+                staged[f] = fd
+        progress(.99, '校验完成，准备安装')
+        wm._check(cancel)
+        for f, fd in staged.items():
+            if os.fstat(fd).st_nlink != 1:
+                raise WeightError('临时文件已变化，已停止')
+            _rename_new(fd, str(path), f.name)
+            wm._check(cancel)
+        rollback.pop_all()
+    return missing
 
 
 # Only the graph template is bundled; the ONNX file belongs to the user data root.

@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import quote
 
 from .paths import data_root
 
@@ -118,8 +119,12 @@ def _platform():
     if (sys.platform not in ('linux', 'darwin') or platform.machine().lower() != 'x86_64'
             or sys.maxsize < 2**32):
         raise RuntimeError('需要 Linux/WSL x86-64 或 Intel macOS 13 及以上。')
-    if sys.platform == 'darwin' and int(platform.mac_ver()[0].split('.')[0]) < 13:
-        raise RuntimeError('Intel Mac 需要 macOS 13 及以上。')
+    if sys.platform == 'darwin':
+        from .media_tools import media_platform, StartupError
+        try:
+            media_platform()
+        except StartupError as exc:
+            raise RuntimeError(str(exc)) from exc
     return sys.platform
 
 
@@ -153,7 +158,9 @@ def _env(tmp, offline):
 
 
 def _verify(path, digest):
-    if not stat.S_ISREG(path.lstat().st_mode):
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or
+            getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
         raise ValueError(f'依赖不是常规文件：{path}')
     with path.open('rb') as src:
         if hashlib.file_digest(src, 'sha256').hexdigest() != digest:
@@ -163,16 +170,30 @@ def _verify(path, digest):
 def _download(suffix, target):
     # HTTPSConnection does not follow redirects, consult .netrc or use proxies.
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    context.load_default_certs()
-    conn = http.client.HTTPSConnection('files.pythonhosted.org', timeout=90, context=context)
+    if sys.platform in ('darwin', 'win32'):
+        try:
+            import certifi
+        except ImportError:  # optional source installer without editor dependencies
+            context.load_default_certs()
+        else:
+            context.load_verify_locations(cafile=certifi.where())
+    else:
+        context.load_default_certs()
+    # Only release-lock records can select these origins, never user input.
+    host, base = 'files.pythonhosted.org', '/packages/'
+    if suffix.startswith(('cpu/', 'cu128/')):
+        host, base = 'download-r2.pytorch.org', '/whl/'
+    elif suffix.startswith(('osx-64/', 'noarch/')):
+        host, base = 'conda.anaconda.org', '/conda-forge/'
+    conn = http.client.HTTPSConnection(host, timeout=90, context=context)
     try:
-        conn.request('GET', '/packages/' + suffix)
+        conn.request('GET', base + quote(suffix))
         with conn.getresponse() as response:
             if response.status != 200:
-                raise OSError(f'PyPI HTTP {response.status}：{target.name}')
+                raise OSError(f'{host} HTTP {response.status}：{target.name}')
             shutil.copyfileobj(response, target, length=1024 * 1024)
             if response.length:
-                raise OSError('PyPI 下载不完整')
+                raise OSError(f'{host} 下载不完整')
     finally:
         conn.close()
 
@@ -314,9 +335,12 @@ def _cuda(env):
 import ctypes as c, sys
 from pathlib import Path
 wsl = Path('/usr/lib/wsl/lib/libcuda.so.1')
-drv = c.CDLL(str(wsl) if wsl.is_file() else 'libcuda.so.1')
+if sys.platform == 'win32':
+    drv = c.WinDLL('nvcuda.dll', winmode=0x800)  # LOAD_LIBRARY_SEARCH_SYSTEM32
+else:
+    drv = c.CDLL(str(wsl) if wsl.is_file() else 'libcuda.so.1')
 version, count, dev, major = (c.c_int() for _ in range(4))
-if (drv.cuInit(0) or drv.cuDriverGetVersion(c.byref(version)) or version.value < 12090
+if (drv.cuInit(0) or drv.cuDriverGetVersion(c.byref(version)) or version.value < (12080 if sys.platform == 'win32' else 12090)
         or drv.cuDeviceGetCount(c.byref(count))):
     sys.exit(1)
 for i in range(count.value):
@@ -340,6 +364,9 @@ def _managed_linux():
 
 def can_install_ai():
     """Local UI gate. Never replace or merge a partial/external installation."""
+    if sys.platform in ('win32', 'darwin'):
+        from . import native_bundle
+        return native_bundle.available()
     if not _managed_linux() or 'HIGHLIGHT_WEMM_PYTHON' in os.environ:
         return False
     try:
@@ -385,12 +412,19 @@ def _ai_lock(home):
 
 
 def _install(mode, *, offline, bundle, source=None, prepare_only=False):
-    system = _platform()
     if mode not in ('auto', 'cpu', 'cuda', 'editor-only'):
         raise ValueError('无效模式')
+    # The source editor installer has separate Linux/Mac locks. The installed
+    # command prepares just the native worker, never a Linux editor/TransNet.
+    if not source and sys.platform in ('win32', 'darwin') and mode != 'editor-only':
+        from . import native_bundle
+        return native_bundle.install(mode, offline=offline, bundle=bundle, prepare_only=prepare_only)
+    if sys.platform == 'win32':
+        raise RuntimeError('Windows 请用 pip 安装编辑器，再用 python -m highlight_agent.bootstrap 安装 AI。')
+    system = _platform()
     if system == 'darwin':
         if mode == 'cuda' or (not source and not prepare_only):
-            raise RuntimeError('Intel Mac 仅支持编辑器，不安装 Linux AI 运行库。')
+            raise RuntimeError('Intel Mac 不支持 CUDA。安装编辑器后请用 python -m highlight_agent.bootstrap --cpu。')
         mode = 'editor-only'
     home = _safe(data_root())
     runtime = _safe(Path(os.environ.get('HIGHLIGHT_RUNTIME_ROOT', home)))
@@ -444,7 +478,7 @@ def _install(mode, *, offline, bundle, source=None, prepare_only=False):
 
 
 def install_ai(mode='auto', *, offline=False, bundle=None):
-    """Prepare isolated Linux AI dependencies, without changing the editor.
+    """Prepare isolated local AI dependencies, without changing the editor.
 
     Call synchronously from a background job after explicit user consent.
     Returns 'cpu' or 'cuda'; propagates installation errors. Never fetches weights.
@@ -458,10 +492,10 @@ def main(argv=None, *, source=None):
     parser = argparse.ArgumentParser(
         description=('可选：从源码新建独立编辑器环境。' if source else
                      '可选：为已安装的编辑器准备独立 AI 运行库，不重装当前环境。') +
-                    '不下载 WeMM 和 ViCLIP 权重。Linux 默认自动选择 CUDA 12.9 / CPU。', allow_abbrev=False)
+                    '不下载 WeMM 和 ViCLIP 权重。Windows 自动选择 CUDA 12.8 / CPU，Linux 选择 CUDA 12.9 / CPU，Intel Mac 使用 CPU。', allow_abbrev=False)
     modes = parser.add_mutually_exclusive_group()
     for mode, message in [('auto', '自动检测兼容驱动和可见的 BF16 显卡'), ('cpu', '使用 CPU 运行库'),
-                          ('cuda', '指定 CUDA 12.9 运行库，也可使用 CPU'),
+                          ('cuda', '指定 CUDA 运行库，Windows 12.8、Linux 12.9，也可使用 CPU'),
                           ('editor-only', '仅编辑器，跳过 AI；已装软件仅准备离线包')]:
         modes.add_argument('--' + mode, dest='mode', action='store_const', const=mode, help=message)
     parser.add_argument('--offline', action='store_true', help='仅校验并使用本地依赖，不联网')
@@ -492,4 +526,8 @@ def main(argv=None, *, source=None):
 
 
 if __name__ == '__main__':
+    if sys.platform == 'win32':
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, 'reconfigure'):
+                stream.reconfigure(encoding='utf-8')
     raise SystemExit(main())

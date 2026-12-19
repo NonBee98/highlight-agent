@@ -152,6 +152,8 @@ class _Pool:
         self.stopping = self.again = False
 
     def prefetch(self):
+        if rt._NATIVE:
+            return  # 原生任务一律从新解释器启动，不进入 memfd/fork 预读协议。
         with self.cv:
             if self.stopping or self.active is not None:
                 return

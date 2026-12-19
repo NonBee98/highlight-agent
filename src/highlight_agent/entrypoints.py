@@ -13,9 +13,21 @@ def _prepare_data() -> Path:
     media_platform()  # Reject unsupported hosts before creating any directories.
     try:
         root = data_root()
+        if sys.platform in ('win32', 'darwin'):
+            from .native_bundle import _safe
+            from .paths import wemm_python
+            _safe(Path(os.environ.get('HIGHLIGHT_RUNTIME_ROOT', root)))
+            python = wemm_python()  # never resolve a user-selected venv symlink
+            if 'HIGHLIGHT_WEMM_PYTHON' not in os.environ:
+                _safe(python.parent)
+                if sys.platform == 'win32':
+                    _safe(python)
+                elif not python.resolve().is_relative_to(python.parents[1]):
+                    raise StartupError('独立解释器指向环境外。外置解释器请设置 HIGHLIGHT_WEMM_PYTHON。')
         if sys.platform == 'win32':
             from .win_media import prepare_data
             prepare_data(root)
+            os.environ.setdefault('HIGHLIGHT_RUNTIME_ROOT', str(root))
             return root
         if (root.anchor != '/' or '..' in root.parts or os.pathsep in str(root)
                 or any(p.is_symlink() for p in (root, *root.parents))
@@ -24,7 +36,7 @@ def _prepare_data() -> Path:
             raise StartupError('请将 HIGHLIGHT_HOME 指向安装目录外、不含符号链接和冒号的私有目录。')
         for directory in (root, root / 'assets', root / 'runs'):
             private_dir(directory)
-        if sys.platform == 'linux' and 'HIGHLIGHT_WEMM_PYTHON' not in os.environ:
+        if sys.platform == 'darwin' or (sys.platform == 'linux' and 'HIGHLIGHT_WEMM_PYTHON' not in os.environ):
             # Fresh pip installs keep model data and GPU leases under one root.
             # Existing external WSL workers retain their original paths.
             os.environ.setdefault('HIGHLIGHT_RUNTIME_ROOT', str(root))

@@ -37,7 +37,8 @@ from .agent import tools as T
 from .agent.tools import DIMENSIONS
 from .agent.config import RUNS_DIR
 from .agent.local_models import LOCAL_MODELS, WEMM
-from .agent.preprocess import DEFAULTS as PREP_DEFAULTS, VICLIP_UNAVAILABLE, preprocess_video
+from .agent.model_devices import native_ai_issue
+from .agent.preprocess import DEFAULTS as PREP_DEFAULTS, preprocess_video
 from .nle_assets import NLE_JS, NLE_CSS
 from .clip_gallery import GALLERY_HTML
 from . import weight_ui
@@ -79,13 +80,18 @@ def _scene_enabled(module_name):
 
 
 SCENE_LAB = _scene_enabled(__name__)
-_LOCAL_CHOICES = (WEMM,) if SCENE_LAB else LOCAL_MODELS
+_NATIVE_DESKTOP = sys.platform in ("darwin", "win32")
+_WIN_WARM = sys.platform == "win32" and os.environ.get("HIGHLIGHT_WIN_WARM") == "1"
+if _WIN_WARM:
+    # 物理测量已在帧间并行。OpenCV 的线程数是进程设置，只在 UI 启动时配置。
+    from .agent import motion
+    motion.configure_ui_threads()
+
+_LOCAL_CHOICES = (WEMM,) if SCENE_LAB or _NATIVE_DESKTOP else LOCAL_MODELS
 ROUTE_CHOICES = [label for key, label in _ROUTE_LABELS.items() if not SCENE_LAB or key in ("d", "e", "f")]
-_BASIC_EDITOR = sys.platform in ("darwin", "win32")
-_LOCAL_UNAVAILABLE = "macOS 和 Windows 不支持 WeMM 等 Linux 本地小模型，不会自动转云。手工剪辑和预处理仍可用。"
-if _BASIC_EDITOR:
-    # 空选项保留未授权状态。旧的本地设置不能按列表位置变成首个云端选项。
-    ROUTE_CHOICES = [("云端 · " + label, label) for label in ROUTE_CHOICES if label != _ROUTE_LABELS["f"]]
+if _NATIVE_DESKTOP:
+    ROUTE_CHOICES = [(label if label == _ROUTE_LABELS["f"] else "云端 · " + label, label)
+                     for label in ROUTE_CHOICES]
 ROUTE_KEY = {alias: key for key, label in _ROUTE_LABELS.items()
              for alias in (label, key.upper(), key)}  # 兼容旧显示名/内部键
 ROUTE_KEY["本地小模型 WeMM 2B"] = "f"
@@ -792,9 +798,13 @@ def _proxy_echo(v, prep):
         return False
 
 
+def _warm_enabled():
+    return SCENE_LAB and (not _NATIVE_DESKTOP or _WIN_WARM)
+
+
 def _discard_wemm():
     """只清预读和闲置实例；正在分析的任务仍由自己的取消事件管理。"""
-    if SCENE_LAB and not _BASIC_EDITOR:
+    if _warm_enabled():
         try:
             from .agent.wemm_runtime import discard_wemm
             discard_wemm()
@@ -804,9 +814,11 @@ def _discard_wemm():
 
 def _prefetch_wemm(label, model, path):
     # 只读本页控件，不用别的页面刚保存的设置。预读接口不接收素材或任务。
-    if not _BASIC_EDITOR and SCENE_LAB and ROUTE_KEY.get(label) == "f" and model == WEMM and path:
+    if _warm_enabled() and ROUTE_KEY.get(label) == "f" and model == WEMM and path:
         try:
             if os.path.isfile(path):
+                if _WIN_WARM and (accel.preference() == "cpu" or native_ai_issue("wemm")):
+                    return
                 from .agent.wemm_runtime import prefetch_wemm
                 prefetch_wemm()
         except Exception:
@@ -1270,6 +1282,8 @@ def on_del_task(task_id, state):
         # 全删光（含默认项目）→ 回到「未上传视频」初始状态：
         # **不再自动重建项目1**（用户：此时应该没有项目标签）——
         # tasks 空表、标签栏空、监视器/视频源清空、预处理 State 作废
+        if _WIN_WARM:
+            _discard_wemm()  # 不依赖浏览器随后是否回送 video.change(None)。
         state["active_task"] = None
         return {**reset, "tl_state": state,
                 "tl_html": _timeline_html([], 0, 25.0, preview=False,
@@ -1716,9 +1730,58 @@ def _download_snapshot(text, state):
     return task["id"], task["video_path"], clips, data["n"]
 
 
+def _render_track(video, clips, output, cancel):
+    """只给本次导出提供交卡工厂；探测、选卡和 CPU 编码均不取锁。"""
+    from .agent.track_video import render_track
+    if not (_WIN_WARM and SCENE_LAB) or accel.selected(cancel) == "cpu":
+        return render_track(video, clips, output, cancel)
+    cancel.before_encode = _encode_handoff
+    try:
+        return render_track(video, clips, output, cancel)
+    finally:
+        del cancel.before_encode
+
+
+@contextmanager
+def _encode_handoff(cancel):
+    # 互斥量可能先于进程退出可用。先确认旧进程已回收，再申请硬编锁。
+    from .agent.wemm_windows_pool import pool
+    with pool.gpu_handoff(cancel), _encode_mutex(cancel):
+        yield
+
+
+@contextmanager
+def _encode_mutex(cancel):
+    from ctypes import wintypes as wt
+    from .agent.native_runtime import _win_api
+
+    # 与 native_runtime.acquire_gpu 同名。FFmpeg 不会自行取锁；在本线程同步等到它退出。
+    create = _win_api("CreateMutexW", wt.HANDLE, wt.LPVOID, wt.BOOL, wt.LPCWSTR)
+    wait = _win_api("WaitForSingleObject", wt.DWORD, wt.HANDLE, wt.DWORD)
+    release = _win_api("ReleaseMutex", wt.BOOL, wt.HANDLE)
+    close = _win_api("CloseHandle", wt.BOOL, wt.HANDLE)
+    handle = create(None, False, r"Local\HighlightAgent_NativeAI_GPU_v1")
+    if not handle:
+        raise accel.DeviceError("无法建立本地显卡锁。")
+    try:
+        deadline = time.monotonic() + 600
+        while not cancel.is_set():
+            status = wait(handle, 100)
+            if status in (0, 0x80):  # 包括持锁的模型进程已经退出。
+                try:
+                    yield
+                    return
+                finally:
+                    release(handle)
+            if status != 0x102 or time.monotonic() >= deadline:
+                raise accel.DeviceError("等待本地显卡失败。")
+        raise InterruptedError("视频导出已取消")
+    finally:
+        close(handle)
+
+
 def download_track(text, state):
     """只交付所选轨的合并视频。不打开新项目，不重用上一次渲染产物。"""
-    from .agent.track_video import render_track
     try:
         tid, video, clips, seq = _download_snapshot(text, state)
     except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
@@ -1737,7 +1800,7 @@ def download_track(text, state):
         yield {track_out: None, file_notice: _file_notice(start), agent_prog: _prog_html(None, start)}
         with tempfile.TemporaryDirectory(prefix="track-export-", dir=RUNS_DIR) as folder:
             output = os.path.join(folder, f"track-{seq}.mp4")
-            render_track(video, clips, output, cancel)
+            _render_track(video, clips, output, cancel)
             if not cancel.is_set() and not cancel.source.get("expired"):
                 # Gradio 在取得下一帧前将文件移入缓存，最后一帧不重复交付。
                 yield {track_out: output, file_notice: _file_notice("所选轨道视频已生成，等待下载。" + device_ui.usage(cancel)),
@@ -1954,14 +2017,13 @@ def project_action(text, state, stage, request: gr.Request):
                 edl.pop('_nonce', None)
                 saved = store.write_export(root, name, '.json', json.dumps(edl, ensure_ascii=False, indent=2).encode())
             else:
-                from .agent.track_video import render_track
                 cancel = _job_register(tid, state.setdefault('_source', {}))
                 if cancel is None:
                     return reply(error="当前项目正在处理，请稍后重试。")
                 try:
                     with tempfile.TemporaryDirectory(prefix='track-export-', dir=RUNS_DIR) as folder:
                         output = os.path.join(folder, 'track.mp4')
-                        render_track(path, clips, output, cancel)
+                        _render_track(path, clips, output, cancel)
                         if cancel.is_set():
                             return reply(error="已取消视频导出。")
                         project_folder.resolve(chosen, token, root)
@@ -2237,10 +2299,9 @@ def _render_edited_impl(state):
     yield {"log": f"开始渲染 · {len(edl)} 个切片", "agent_prog": _prog_html(None, "渲染中…")}
     try:
         if SCENE_LAB or any(scene_ui.annotated(c) for c in edl):
-            from .agent.track_video import render_track
             run_dir = tempfile.mkdtemp(dir=RUNS_DIR, prefix="scene-render-")
             r = {"compilation": os.path.join(run_dir, "compilation.mp4"), "clips": []}
-            render_track(task["video_path"], edl, r["compilation"], cancel)
+            _render_track(task["video_path"], edl, r["compilation"], cancel)
         else:
             r = T.render_clips(task["video_path"], edl,
                                os.path.join(run_dir, "clips"), cancel_event=cancel)
@@ -2568,8 +2629,6 @@ def _repeat_value(value):
 
 _MERGE_DEFAULT = PREP_DEFAULTS["merge_threshold"]
 _MERGE_ENCODERS = [("极速 · MobileNet", "mobilenet"), ("精细 · ViCLIP", "viclip")]
-if _BASIC_EDITOR:
-    _MERGE_ENCODERS = [("极速 · MobileNet", "mobilenet")]
 _MERGE_ENCODER_DEFAULT = PREP_DEFAULTS["merge_encoder"]
 _MERGE_LABELS = {key: label for label, key in _MERGE_ENCODERS}
 
@@ -2581,8 +2640,6 @@ def _saved_merge_encoder(settings):
 
 
 def _validate_merge_encoder(value):
-    if _BASIC_EDITOR and value == "viclip":
-        raise ValueError(VICLIP_UNAVAILABLE)
     if not isinstance(value, str) or value not in _MERGE_LABELS:
         raise ValueError("合并模型无效，请在「预处理」中选择 MobileNet 或 ViCLIP")
     return value
@@ -2923,6 +2980,8 @@ def _assess_worker(messages, video, clip, options, cancel):
         try:
             if options.get("mode") == "local":
                 device_ui.check_device(cancel, model=True)
+                if issue := native_ai_issue("wemm"):
+                    raise AssessmentError(issue)
             result = assess_clip(video, clip["start"], clip["end"], **options,
                                  cancel_event=cancel, progress=lambda s: messages.put(("progress", s)))
         except (AssessmentError, accel.DeviceError) as exc:
@@ -2981,9 +3040,6 @@ def _commit_assessment(state, request, replacement, cursor):
 
 
 def on_clip_assess(text, state, mode, local_model, provider, model, model_owner, cursor):
-    if _BASIC_EDITOR and mode != "cloud":
-        yield {"log": "⚠️ " + _LOCAL_UNAVAILABLE}
-        return
     try:
         request = _assessment_request(text, state, cursor)
     except accel.DeviceError:
@@ -3069,7 +3125,7 @@ def _run_preprocess_impl(video, strategy, scene_sens, smart_th, min_clip_d,
         progress, target_clips = target_clips, 0
     try:
         merge_encoder = _validate_merge_encoder(merge_encoder)
-        if _BASIC_EDITOR and strategy == "smart_cut" and not _SMART_CUT_AVAILABLE:
+        if _NATIVE_DESKTOP and strategy == "smart_cut" and not _SMART_CUT_AVAILABLE:
             raise ValueError("智能镜头切缺少可选依赖，请选择按场景变换切、按关键帧切或运动分析切。")
         target_clips = _prep_target_value(target_clips)
         if target_clips is None:
@@ -3142,6 +3198,9 @@ def _preprocess_events(video, strategy, scene_sens, smart_th, min_clip_d,
             if SCENE_LAB:
                 # 默认 preprocess_latest 会被另一项目下次预处理清空。
                 extra["run_dir"] = tempfile.mkdtemp(dir=RUNS_DIR, prefix="scene-prep-")
+                if _WIN_WARM and merge_encoder == "viclip" and accel.selected(cancel_ev) != "cpu":
+                    from .agent.wemm_windows_pool import pool
+                    cancel_ev.before_viclip = pool.gpu_handoff
             state["stats"] = preprocess_video(
                 video, strategy=strategy,
                 # UI 是「敏感度」（调大=更敏感=切得细），内部取反映射为阈值
@@ -3336,6 +3395,11 @@ def _save_settings(changes):
 
 def _save_setting(key, value):
     _save_settings({key: value})
+
+
+def _save_wemm_batch(value):
+    if type(value) is bool:
+        _save_setting("wemm_batch", value)
 
 
 _UI_SETTINGS = _load_settings()          # 模块级一次读盘，建组件时用
@@ -3603,7 +3667,7 @@ def clear_prep_outputs(p_state, prep_state, cur_video=None):
 
 def run_agent(video, route, interval, target_clips, target_duration,
               auto, prep_state, tl_state=None, local_model=WEMM, progress=gr.Progress(),
-              auto_clips=False, auto_duration=False, overwrite_track=False):
+              auto_clips=False, auto_duration=False, overwrite_track=False, wemm_batch=True):
     """开始运行入口：按下先置按钮为「处理中…」禁连点，结束（含失败）恢复。
     build67：高级处理期间「开始预处理」同步禁用，结束恢复。
     build68：渲染/导出同步禁用；恢复时按轨道实际状态（_btns_upd）。"""
@@ -3615,17 +3679,16 @@ def run_agent(video, route, interval, target_clips, target_duration,
             target_duration = None
     yield from _run_agent_impl(video, route, interval, target_clips, target_duration,
                                auto, prep_state, tl_state, progress=progress,
-                               local_model=local_model, public=True, overwrite_track=overwrite_track is True)
+                               local_model=local_model, public=True, overwrite_track=overwrite_track is True,
+                               wemm_batch=wemm_batch is not False)
 
 
 def _run_agent_impl(video, route, interval, target_clips, target_duration,
                     auto, prep_state, tl_state=None, progress=gr.Progress(), *,
-                    local_model=WEMM, public=False, overwrite_track=False):
-    if _BASIC_EDITOR and ROUTE_KEY.get(route) in (None, "f"):
-        yield {"log": "⚠️ " + _LOCAL_UNAVAILABLE, "agent_prog": ""}
-        return
+                    local_model=WEMM, public=False, overwrite_track=False, wemm_batch=True):
     local = ROUTE_KEY.get(route) == "f" and local_model in LOCAL_MODELS
-    worker = functools.partial(_agent_events, overwrite_track=overwrite_track) if SCENE_LAB else _agent_events
+    worker = (functools.partial(_agent_events, overwrite_track=overwrite_track, wemm_batch=wemm_batch)
+              if SCENE_LAB else _agent_events)
     yield from _job_stream(tl_state, public, "start_btn", worker,
                            video, route, interval, target_clips, target_duration,
                            auto, prep_state, local_model, progress=progress,
@@ -3705,7 +3768,8 @@ def _check_scene_anchors(result, edl, prepared):
             raise ValueError("高光不是本事件的唯一主片")
 
 
-def _scene_events(key, local_model, auto, prepared, state, tid, track_id, cancel, progress, *, overwrite_track=False):
+def _scene_events(key, local_model, auto, prepared, state, tid, track_id, cancel, progress, *,
+                  overwrite_track=False, wemm_batch=True):
     """沿用项目锁、后台队列和自动渲染，按点击时的设置落轨。不经过旧 Agent.run。"""
     manual = bool(prepared and prepared.get('manual'))
     matches = scene_ui.manual_current if manual else scene_ui.matches
@@ -3721,9 +3785,6 @@ def _scene_events(key, local_model, auto, prepared, state, tid, track_id, cancel
                 "agent_prog": _prog_html(0, message)}
 
     logs = []
-    if _BASIC_EDITOR and key == "f":
-        yield failure(_LOCAL_UNAVAILABLE)
-        return
     if key not in ("d", "e", "f") or (key == "f" and local_model != WEMM):
         yield failure("场景高光仅支持 WeMM 2B 或云端 LLM Agent、运动增强 Agent。")
         return
@@ -3756,6 +3817,9 @@ def _scene_events(key, local_model, auto, prepared, state, tid, track_id, cancel
                 raise InterruptedError
             if mode == "wemm" or auto:
                 device_ui.check_device(cancel, model=mode == "wemm")
+            if mode == "wemm" and (issue := native_ai_issue("wemm")):
+                events.put(("error", issue))
+                return
             measured = prepared
             if manual:
                 error = '当前轨道切片测量失败，已保留原轨道。请检查素材或重新预处理。'
@@ -3780,23 +3844,31 @@ def _scene_events(key, local_model, auto, prepared, state, tid, track_id, cancel
             clips = copy.deepcopy(measured["clips"])
             options = dict(mode=mode, run_dir=folder, seams=tuple(sorted(barriers)),
                            cancel_event=cancel, progress=report)
-            session = None
             if mode == "wemm":
+                # 冷、热启动共用点击快照；后端按实际设备和运行时能力决定是否成批。
+                options["wemm_batch"] = wemm_batch
+            session = None
+            # 只经运行时的公共入口；Windows 使用原生池，不直接导入 Linux 快照池。
+            if mode == "wemm" and _warm_enabled():
                 try:
                     from .agent.wemm_runtime import warm_session
                     session = warm_session(folder, cancel_event=cancel)
                 except ImportError:
                     pass  # 旧运行时或缺少延迟导入的预读模块，由 analyze 按任务冷启动。
             if session is None:
+                if _WIN_WARM and mode == "wemm" and not current():
+                    raise InterruptedError
                 result = analyze(video, clips, **options)
             else:
                 with session as runtime:
                     if not current():
                         raise InterruptedError
-                    # 注入客户端时后端允许无比较器的旧协议，GUI 不可静默改路线。
-                    if "compare_pair" not in dir(runtime) or not callable(runtime.compare_pair):
-                        raise RuntimeError("WeMM 运行时缺少片对比较能力")
-                    result = analyze(video, clips, runtime=runtime, **options)
+                    if runtime is not None or not _WIN_WARM:
+                        # 注入客户端时后端允许无比较器的旧协议，GUI 不可静默改路线。
+                        if "compare_pair" not in dir(runtime) or not callable(runtime.compare_pair):
+                            raise RuntimeError("WeMM 运行时缺少片对比较能力")
+                        options["runtime"] = runtime
+                    result = analyze(video, clips, **options)
             error = "场景结果未通过原切片校验，未渲染或修改轨道。"
             edl = scene_ui.checked_edl(result, measured)
             if manual:
@@ -3824,13 +3896,12 @@ def _scene_events(key, local_model, auto, prepared, state, tid, track_id, cancel
                 events.put(('record', f'⚠️ {warning}'))
             compilation = None
             if auto and edl:
-                from .agent.track_video import render_track
                 if not current():
                     raise InterruptedError
                 error = "场景高光渲染失败，未修改轨道。"
                 events.put(("progress", (.92, "自动渲染", None)))
                 compilation = os.path.join(folder, "compilation.mp4")
-                render_track(video, edl, compilation, cancel)
+                _render_track(video, edl, compilation, cancel)
                 if not os.path.isfile(compilation) or not os.path.getsize(compilation):
                     raise ValueError
             events.put(("result", (result, edl, folder, compilation, measured)))
@@ -3911,12 +3982,13 @@ def _scene_events(key, local_model, auto, prepared, state, tid, track_id, cancel
 
 def _agent_events(video, route, interval, target_clips, target_duration, auto,
                   prep_state, local_model=WEMM, *, tl_state, progress, start_task_id, start_track_id,
-                  cancel_ev, segments, task_video=None, scene_prep=None, overwrite_track=False):
+                  cancel_ev, segments, task_video=None, scene_prep=None, overwrite_track=False, wemm_batch=True):
     """点击「开始运行」：按所选路线（B/C/D/E/F）流式更新 UI。"""
     key = ROUTE_KEY.get(route)
     if SCENE_LAB:
         yield from _scene_events(key, local_model, auto is True, scene_prep, tl_state,
-                                 start_task_id, start_track_id, cancel_ev, progress, overwrite_track=overwrite_track)
+                                 start_task_id, start_track_id, cancel_ev, progress,
+                                 overwrite_track=overwrite_track, wemm_batch=wemm_batch)
         return
     if not key:
         yield {"log": "❌ 请重新选择高级处理方式"}
@@ -3927,9 +3999,6 @@ def _agent_events(video, route, interval, target_clips, target_duration, auto,
         if prep_state and prep_state.get('task_id') != start_task_id:
             prep_state = None
     if key == "f":
-        if _BASIC_EDITOR:
-            yield {"log": "⚠️ " + _LOCAL_UNAVAILABLE}
-            return
         if local_model not in _LOCAL_CHOICES:
             yield {"log": f"❌ {_INVALID_LOCAL_MODEL}", "agent_state": None,
                    "agent_prog": _prog_html(0, "请选择本地模型")}
@@ -4005,6 +4074,9 @@ def _agent_events(video, route, interval, target_clips, target_duration, auto,
     thoughts = []
     if key == "f":
         device_ui.check_device(cancel_ev, model=True)
+        if local_model == WEMM and (issue := native_ai_issue("wemm")):
+            yield {"log": "⚠️ " + issue, "agent_state": None, "agent_prog": ""}
+            return
         try:
             if local_model == WEMM:
                 from .agent.pipeline_wemm import WeMMAgent
@@ -4355,10 +4427,12 @@ def _smart_cut_available():
 
 
 def _smart_cut_hint():
+    import sys
     from highlight_agent.bootstrap import can_install_ai
 
     where = ("请在「设置 → 通用 → 本地模型」安装独立 AI 运行库（`torch` 和 `transnetv2_pytorch`）后重启，"
-             if can_install_ai() else "请在当前 Python 环境安装 `torch` 和 `transnetv2_pytorch` 后重启，")
+             if sys.platform == "linux" and can_install_ai()
+             else "请在当前 Python 环境安装 `torch` 和 `transnetv2_pytorch` 后重启，")
     return " **缺少可选依赖。** " + where + "或手动选择「按场景变换切」。"
 
 
@@ -4394,6 +4468,8 @@ _ROUTE_DESC = {
     "f": "**本地小模型** WeMM 结合画面和声音选段；Qwen3-VL 和 InternVL3.5 做纯视觉粗剪。"
          "全程离线，串行处理，用完释放显存。",
 }
+if _NATIVE_DESKTOP:
+    _ROUTE_DESC["f"] = "**本地小模型** WeMM 2B 结合画面和声音离线选段。请先在「通用 → 本地模型」安装运行库和权重。"
 
 
 def _route_state(route, automatic=True):
@@ -4401,18 +4477,17 @@ def _route_state(route, automatic=True):
     if not isinstance(route, str):
         route = None
     key = ROUTE_KEY.get(route)
-    if _BASIC_EDITOR and key in (None, "f"):
-        return dict(label=None, description=_LOCAL_UNAVAILABLE + "如需云端分析，请手动选择路线。",
-                    supports_auto=False, automatic=automatic, interval=False, targets=False,
-                    asr=False, local=False, cloud=False)
     supports_auto = key in ("d", "e", "f")
     if SCENE_LAB:
         description = "**高级处理** 只分析当前剪辑轨的全部切片。手动切片、预处理和上次高级处理的结果都能继续处理。"
         if key in ("d", "e"):
             description += "所选云端模型将收到切片采样帧，比较后保留整片或合并相邻片，不裁短。"
         elif key == "f":
-            description += ("WeMM 2B 全程离线。有素材时后台预读模型，连续任务可复用；点击「开始运行」才分析。"
-                            "同一事件的切片按需双向比选。有争议就补比，主片确定后跳过不影响结果的比较。"
+            description += ("WeMM 2B 全程离线。有素材时可后台预读模型，连续任务可复用；点击「开始运行」才分析。"
+                            if _warm_enabled() else "WeMM 2B 全程离线，点击「开始运行」时按需加载模型。")
+            if _NATIVE_DESKTOP:
+                description += "请先在「通用 → 本地模型」安装运行库和权重。"
+            description += ("同一事件的切片按需双向比选。有争议就补比，主片确定后跳过不影响结果的比较。"
                             "照常检查相邻补片，仅给建议，不自动合并。只写入审核通过的主片，不删除源素材。")
         return {"label": _ROUTE_LABELS[key] if supports_auto else None,
                 "description": description, "supports_auto": supports_auto, "automatic": automatic,
@@ -4429,7 +4504,7 @@ def _route_state(route, automatic=True):
 
 def _saved_route(settings):
     automatic = settings.get("auto", True)
-    default = None if _BASIC_EDITOR else _ROUTE_LABELS["f" if SCENE_LAB else "d"]
+    default = _ROUTE_LABELS["f" if SCENE_LAB or _NATIVE_DESKTOP else "d"]
     return _route_state(settings.get("route", default), automatic if isinstance(automatic, bool) else True)
 
 
@@ -4475,6 +4550,7 @@ _INITIAL_MANUAL = _saved_manual(_UI_SETTINGS)
 
 def _route_visibility(view):
     cloud = view["cloud"]
+    local_options = {wemm_batch: gr.update(visible=view["local"])} if SCENE_LAB else {}
     # 切路线不读取或提交云端设置，进入本地时清空页面上的口令。
     key_update = gr.update(visible=True) if cloud else gr.update(visible=False, value="")
     return {route_mode: (view["label"], view["automatic"]),
@@ -4486,7 +4562,7 @@ def _route_visibility(view):
             route_desc: gr.update(value=view["description"]),
             local_model: gr.update(visible=view["local"]),
             provider: gr.update(visible=cloud), api_key_in: key_update,
-            model_row: gr.update(visible=cloud), cloud_shown: cloud}
+            model_row: gr.update(visible=cloud), cloud_shown: cloud, **local_options}
 
 
 def _select_route(label, automatic, previous):
@@ -4519,6 +4595,8 @@ def _restore_route():
     updates[route] = gr.update(value=view["label"], interactive=True)
     updates[route_cfg_btn] = gr.update(interactive=True)
     updates[auto]["value"] = view["automatic"]
+    if SCENE_LAB:
+        updates[wemm_batch].update(value=settings.get("wemm_batch") is not False, interactive=True)
     for control in overwrite_controls:
         updates[control] = gr.update(value=settings.get("overwrite_track") is True, interactive=True)
     for switch, name in target_switches:
@@ -4538,8 +4616,6 @@ def _restore_route():
 
 # 单片评估只共用已有厂商配置和内存中的模型清单，不切换全局厂商、不拉 /models。
 _ASSESS_MODES = [("本地小模型", "local"), ("云端模型", "cloud")]
-if _BASIC_EDITOR:
-    _ASSESS_MODES = [("云端模型（需主动选择）", "cloud")]
 _ASSESS_LABEL = "设置"
 
 
@@ -4557,8 +4633,6 @@ def _assess_models(key, settings):
 
 def _saved_assessment(settings):
     mode = settings.get("assess_mode", "local")
-    if _BASIC_EDITOR and mode != "cloud":
-        mode = None
     local = settings.get("assess_local", WEMM)
     key = settings.get("assess_provider", config.current_provider())
     if not isinstance(key, str) or key not in PROVIDER_LABELS:
@@ -4682,7 +4756,7 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
                                       elem_classes=["btn-run"])
                 # ---------- 高级处理（box：下拉+⚙ 一行，开始运行全宽） ----------
                 with gr.Group(elem_classes=["side-box"]):
-                    gr.Markdown("**高级处理** · 仅云端（可选）" if _BASIC_EDITOR else "**高级处理**")
+                    gr.Markdown("**高级处理**")
                     with gr.Row(elem_id="route_row"):
                         # 等本页 load 读完最新配置再允许操作，避免迟到的旧快照盖掉新输入。
                         route = gr.Dropdown(
@@ -4782,7 +4856,11 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
                 undo_limit_apply = gr.Button("应用", elem_id="undo_limit_apply", interactive=False,
                                              variant="primary", scale=0, min_width=78)
             accel_device, accel_status, accel_refresh = device_ui.panel(
-                app, _local_editor, _load_device(), _save_device, portable=config.PORTABLE or _BASIC_EDITOR)
+                app, _local_editor, _load_device(), _save_device, portable=config.PORTABLE or _NATIVE_DESKTOP)
+            if _NATIVE_DESKTOP:
+                gr.Markdown("WeMM 和 ViCLIP 使用 CPU；自动模式可另用 VideoToolbox 编码。" if sys.platform == "darwin"
+                            else "WeMM 和 ViCLIP 支持 CPU 或 NVIDIA CUDA。QSV、AMF 仅用于编码；智能镜头切使用 CPU。",
+                            elem_classes=["modal-desc"])
             weight_ui.panel(_local_editor)
 
         with _settings_panel("prep_pop_wrap", "预处理"):
@@ -4813,7 +4891,7 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
                             elem_classes=["modal-desc", "merge-heading"])
                 merge_encoder = gr.Radio(
                     _MERGE_ENCODERS, label="合并模型", elem_id="merge_encoder",
-                    info=VICLIP_UNAVAILABLE if _BASIC_EDITOR else None,
+                    info="精细合并需要独立运行库和 ViCLIP 权重，见「通用 → 本地模型」。" if _NATIVE_DESKTOP else None,
                     elem_classes=["settings-choice"], interactive=True,
                     value=_saved_merge_encoder(_UI_SETTINGS))
                 with gr.Row(elem_classes=["settings-pair"]):
@@ -4867,6 +4945,10 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
                 visible=_INITIAL_ROUTE["supports_auto"], value=_INITIAL_ROUTE["automatic"])
             if SCENE_LAB:
                 advanced_overwrite_track = _overwrite_checkbox("advanced_overwrite_track")
+                wemm_batch = gr.Checkbox(label="批量生成", elem_id="wemm_batch",
+                                         info="WeMM 在支持 BF16 的 NVIDIA 显卡上每次处理两片。显存预检未通过时逐片处理。",
+                                         visible=_INITIAL_ROUTE["local"], interactive=False,
+                                         value=_UI_SETTINGS.get("wemm_batch") is not False)
             with gr.Group(visible=_INITIAL_ROUTE["interval"],
                           elem_classes=["manual-only"] if _INITIAL_ROUTE["supports_auto"] else []) as cd_box:
                 interval = gr.Number(label="抽帧间隔", interactive=True, value=_INITIAL_MANUAL["interval"])
@@ -4910,7 +4992,7 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
                         elem_classes=["modal-desc"])
             assess_mode = gr.Radio(
                 _ASSESS_MODES, label="评估方式", elem_id="assess_mode",
-                info=_LOCAL_UNAVAILABLE if _BASIC_EDITOR else None,
+                info="本地评估使用 WeMM，不会自动转云。" if _NATIVE_DESKTOP else None,
                 elem_classes=["settings-choice"], interactive=True, value=_INITIAL_ASSESS["mode"])
             assess_local = gr.Dropdown(
                 _LOCAL_CHOICES, label="本地模型", elem_id="assess_local",
@@ -5175,6 +5257,11 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
                       show_progress="hidden")
     route_outputs = [route_mode, b_box, cd_box, d_box, auto, route_desc, local_model,
                      provider, api_key_in, model_row, cloud_shown]
+    if SCENE_LAB:
+        route_outputs.append(wemm_batch)
+        wemm_batch.input(_save_wemm_batch, [wemm_batch], None, trigger_mode="always_last",
+                         concurrency_id="wemm_batch", concurrency_limit=1, show_progress="hidden",
+                         api_visibility="private")
     app.load(_restore_route, None, [route, route_cfg_btn, *route_outputs,
                                    *(comp for comp, _ in manual_inputs), repeat_strength,
                                    merge_threshold, merge_encoder, prep_target_clips,
@@ -5260,7 +5347,7 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
     start_btn.click(wrap(run_agent),
                     [video, route, interval, target_clips, target_duration,
                      auto, prep_state, tl_state, local_model, auto_clips, auto_duration,
-                     *([advanced_overwrite_track] if SCENE_LAB else [])],
+                     *([advanced_overwrite_track, wemm_batch] if SCENE_LAB else [])],
                     list(dict.fromkeys(outs.values())),
                     show_progress="hidden")   # build68：黄进度框不盖时间轴
     render_btn.click(wrap(render_edited), [tl_state],

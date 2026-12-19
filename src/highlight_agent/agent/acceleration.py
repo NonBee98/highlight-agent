@@ -454,9 +454,9 @@ def summary() -> str:
     result = f'当前选择：{current}。' + detected
     kinds = {d.kind for d in devices}
     if 'videotoolbox' in kinds:
-        return result + 'VideoToolbox 仅加速导出编码，由系统调度；预处理和解码使用 CPU。'
+        return result + 'VideoToolbox 仅加速导出编码，由系统调度；WeMM 和 ViCLIP 使用 CPU。'
     if sys.platform == 'win32':
-        return result + '显卡仅加速导出编码；预处理和解码使用 CPU。'
+        result += 'WeMM 和 ViCLIP 支持 NVIDIA CUDA 或 CPU；智能镜头切和解码使用 CPU。'
     if kinds & {'qsv', 'amf'}:
         result += '、'.join(k.upper() for k in ('qsv', 'amf') if k in kinds) + ' 仅用于视频。'
     if gpu and gpu.kind != 'cuda':
@@ -492,12 +492,10 @@ def candidates(cancel=None, *, model=False) -> tuple[Device, ...]:
     key = selected(cancel)
     if key == 'cpu':
         return (_CPU,)
-    if model and sys.platform in ('win32', 'darwin'):
-        # These editions use native GPUs for video encoding only. In particular,
-        # a Windows NVENC device does not imply a Linux CUDA worker or flock.
+    if model and sys.platform == 'darwin':
         if key == 'auto':
             return (_CPU,)
-        raise DeviceError('本平台的 GPU 仅用于视频导出编码，智能镜头切请使用自动或 CPU。')
+        raise DeviceError('VideoToolbox 只支持视频编码，本地推理请选择自动或 CPU。')
     # 指定卡和 Windows DXGI 序号在使用前重新解析，绝不沿用上次的 GPU 0。
     devices = inventory(refresh=key != 'auto' or sys.platform == 'win32')
     if key == 'auto':

@@ -1,6 +1,7 @@
-"""净片 → ViCLIP-B/16。应用只做 CPU 解码；匿名缓冲区一次传至多四个切片。"""
+"""净片 → ViCLIP-B/16。应用只做 CPU 解码；匿名缓冲区或管道一次传至多四个切片。"""
 from collections import deque
-from contextlib import contextmanager, nullcontext
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from fractions import Fraction
 import math
@@ -42,7 +43,7 @@ def _environment(home, gpu):
     mask = gpu or ''
     if mask and not is_cuda_uuid(mask):
         raise accel.DeviceError('ViCLIP 需要指定唯一的 CUDA 显卡')
-    return {
+    env = {
         **({'HIGHLIGHT_RUNTIME_ROOT': _ROOT} if _ROOT is not None else {}),
         'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'HOME': home, 'TMPDIR': home,
         'LD_LIBRARY_PATH': '/usr/lib/wsl/lib', 'XDG_CACHE_HOME': home, 'TORCH_HOME': home,
@@ -54,6 +55,20 @@ def _environment(home, gpu):
         'CUDA_VISIBLE_DEVICES': mask,
         'OMP_NUM_THREADS': '4', 'MKL_NUM_THREADS': '4', 'OPENBLAS_NUM_THREADS': '1',
     }
+    if sys.platform in ('win32', 'darwin'):
+        if _ROOT is None:
+            raise RuntimeError('ViCLIP 缺少本地模型数据目录')
+        del env['LD_LIBRARY_PATH']
+        env.update(USERNAME='highlight', TORCHINDUCTOR_CACHE_DIR=str(Path(home) / 'inductor'))
+        if sys.platform == 'win32':
+            # 仅查询系统目录和注册表白名单，不执行 smi、不继承应用的 PATH。
+            _, system = accel._windows_smi()
+            if not system.get('SystemRoot'):
+                raise RuntimeError('ViCLIP 无法核实 Windows 系统目录')
+            env.update(system, USERPROFILE=home, APPDATA=home, LOCALAPPDATA=home, TEMP=home, TMP=home)
+        elif mask:
+            raise accel.DeviceError('ViCLIP 在 Intel Mac 上仅支持 CPU')
+    return env
 
 
 def _ranges(clips):
@@ -156,7 +171,7 @@ def _lease(mask=''):
         yield None
         return
     if sys.platform != 'linux':
-        raise accel.DeviceError('ViCLIP 仅支持 Linux。')
+        raise accel.DeviceError('ViCLIP 不能在本平台传递显卡锁描述符')
     if not is_cuda_uuid(mask):
         raise accel.DeviceError('ViCLIP 需要指定唯一的 CUDA 显卡')
     import fcntl
@@ -191,8 +206,9 @@ def _finish(proc, check):
     if proc.returncode == 21:
         raise _GPUUnavailable('ViCLIP 所选显卡不可用、显存不足或不支持原生 BF16')
     if proc.returncode:
-        reason = {22: '模型或源码 SHA256 校验失败',
-                  23: '视觉塔加载失败', 24: '模型推理失败'}.get(proc.returncode, '进程异常退出')
+        reason = {22: '模型或源码 SHA256 校验失败' if sys.platform == 'linux' else '权重缺失或 SHA256 校验失败',
+                  23: '视觉塔加载失败，请检查本地推理环境', 24: '模型推理失败',
+                  25: '可用内存不足'}.get(proc.returncode, '进程异常退出')
         raise RuntimeError('ViCLIP ' + reason)
 
 
@@ -217,11 +233,54 @@ def _exchange(proc, count, check):
             _finish(proc, check)
             raise RuntimeError('ViCLIP 响应不完整')
         packet.extend(chunk)
+    return _unpack(packet, count)
+
+
+def _unpack(packet, count):
     peaks = struct.unpack_from('<QQ', packet)
     vectors = np.frombuffer(packet, '<f4', offset=16).reshape(count, 512)
     if not np.isfinite(vectors).all() or (np.abs(np.linalg.norm(vectors, axis=1) - 1) > 1e-4).any():
         raise RuntimeError('ViCLIP 切片向量异常')
     return vectors, peaks
+
+
+def _pipe_batch(proc, batch):
+    # Windows 匿名管道不能 poll；把双向阻塞 I/O 都留给同一个线程。只在
+    # 收到完整响应后才提交下一批，不把像素写入工作目录或命令行。
+    for part in (bytes([len(batch)]), *batch):
+        view = memoryview(part).cast('B')
+        while view:
+            sent = proc.stdin.write(view)
+            if not sent:
+                raise BrokenPipeError
+            view = view[sent:]
+    size = 24 + len(batch) * 512 * 4  # venv 启动器 PID 不一定是推理进程 PID
+    packet = bytearray()
+    while len(packet) < size:
+        chunk = proc.stdout.read(size - len(packet))
+        if not chunk:
+            raise EOFError
+        packet.extend(chunk)
+    return packet
+
+
+def _native_exchange(pool, proc, batch, check, worker_pid):
+    check()
+    future = pool.submit(_pipe_batch, proc, tuple(batch))
+    while not future.done():
+        check()
+        wait((future,), timeout=.05)
+    try:
+        packet = future.result()
+    except (EOFError, OSError):
+        _finish(proc, check)
+        raise RuntimeError('ViCLIP 响应不完整') from None
+    pid, = struct.unpack_from('<Q', packet)
+    from .native_runtime import matches_worker
+    if not (matches_worker(proc.pid, pid) if worker_pid is None else pid == worker_pid):
+        raise RuntimeError('ViCLIP 进程编号异常')
+    vectors, peaks = _unpack(memoryview(packet)[8:], len(batch))
+    return vectors, peaks, pid
 
 
 @contextmanager
@@ -277,36 +336,149 @@ def _prefetch(path, spans, check):
         decoder.join()
 
 
+def _stop_windows_job(job):
+    import _winapi as win
+    import ctypes as ct
+    from contextlib import ExitStack
+    from ctypes import wintypes as wt
+    from .native_runtime import _win_api
+
+    class Members(ct.Structure):  # JOBOBJECT_BASIC_PROCESS_ID_LIST
+        _fields_ = [('total', wt.DWORD), ('count', wt.DWORD), ('pids', ct.c_size_t * 64)]
+
+    query = _win_api('QueryInformationJobObject', wt.BOOL, wt.HANDLE, wt.INT, wt.LPVOID, wt.DWORD, wt.LPVOID)
+    member = _win_api('IsProcessInJob', wt.BOOL, wt.HANDLE, wt.HANDLE, ct.POINTER(wt.BOOL))
+    terminate = _win_api('TerminateJobObject', wt.BOOL, wt.HANDLE, wt.UINT)
+    # TerminateJobObject 返回、Job 活跃数归零时，进程仍可能占用工作目录。
+    # 终止前固定成员句柄，逐个等到内核确认退出；不按任何 PID 杀进程。
+    with ExitStack() as stack:
+        members, handles = Members(), []
+        try:
+            if not query(job, 3, ct.byref(members), ct.sizeof(members), None):
+                raise RuntimeError('ViCLIP 无法核实隔离进程')
+            for pid in members.pids[:members.count]:
+                try:
+                    handle = win.OpenProcess(win.SYNCHRONIZE | 0x1000, False, pid)
+                except OSError as exc:
+                    if exc.winerror == 87:  # ERROR_INVALID_PARAMETER: 已退出
+                        continue
+                    raise
+                stack.callback(win.CloseHandle, handle)
+                inside = wt.BOOL()
+                if not member(handle, job, ct.byref(inside)):
+                    raise RuntimeError('ViCLIP 无法核实进程身份')
+                if inside.value:
+                    handles.append(handle)
+        finally:
+            if not terminate(job, 1):
+                raise RuntimeError('ViCLIP 无法回收隔离进程')
+        for handle in handles:
+            if win.WaitForSingleObject(handle, win.INFINITE) != 0:
+                raise RuntimeError('ViCLIP 无法确认进程退出')
+
+
+@contextmanager
+def _windows_job(proc, channel):
+    """挂起启动器，先纳入本次独占的匿名 Job，再允许它派生真正的解释器。"""
+    import _winapi as win
+    import ctypes as ct
+    from ctypes import wintypes as wt
+    from .native_runtime import _win_api
+
+    assign = _win_api('AssignProcessToJobObject', wt.BOOL, wt.HANDLE, wt.HANDLE)
+    close = _win_api('CloseHandle', wt.BOOL, wt.HANDLE)
+    # Popen 已关闭主线程句柄，只用它保留的进程句柄，不按响应中的 PID 打开进程。
+    resume = ct.WinDLL('ntdll.dll', winmode=0x800).NtResumeProcess
+    resume.argtypes, resume.restype = (wt.HANDLE,), wt.LONG
+    job = _win_api('CreateJobObjectW', wt.HANDLE, wt.LPVOID, wt.LPCWSTR)(None, None)
+    if not job:
+        raise RuntimeError('ViCLIP 无法建立进程隔离')
+    try:
+        if not assign(job, proc._handle) or resume(proc._handle) != 0:
+            raise RuntimeError('ViCLIP 无法启动隔离进程')
+        try:
+            yield
+        except BaseException:
+            # EOF 与阻塞读写在同一线程串行。若卡在写像素或读半包，结束本次
+            # Job 才能解阻。即使跳板先退出，也检查并回收仍属本次 Job 的进程。
+            try:
+                eof = channel.submit(proc.stdin.close)
+                win.WaitForSingleObject(proc._handle, 500)
+            finally:
+                _stop_windows_job(job)
+            eof.result()
+            raise
+        finally:
+            channel.shutdown(wait=True)
+    finally:
+        if not close(job):
+            raise RuntimeError('ViCLIP 无法关闭进程隔离句柄')
+
+
+@contextmanager
+def _worker_lifetime(proc, channel):
+    try:
+        with _windows_job(proc, channel) if sys.platform == 'win32' else nullcontext():
+            yield
+    finally:
+        # Windows 隔离建立失败时，启动器仍处于挂起状态，尚未派生解释器。
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
 def _run(path, spans, lease, check, selected=None, *, mask=''):
-    gpu = lease is not None
-    if gpu != bool(mask):
+    native = sys.platform in ('darwin', 'win32')
+    gpu = bool(mask)
+    if (lease is not None) != (gpu and not native):
         raise accel.DeviceError('ViCLIP 设备与显卡锁不匹配')
+    if native and not _PYTHON.is_file():
+        raise RuntimeError('ViCLIP 缺少本地推理环境，请检查安装')
     rows = {i: j for j, i in enumerate(selected)} if selected is not None else None
     result = np.empty((len(spans) if rows is None else len(rows), 512), np.float32)
-    with tempfile.TemporaryDirectory(prefix='viclip-') as home, \
-            os.fdopen(os.memfd_create('viclip-rgb'), 'wb', buffering=0) as shared, \
+    transport = (ThreadPoolExecutor(max_workers=1, thread_name_prefix='viclip-pipe') if native else
+                 os.fdopen(os.memfd_create('viclip-rgb'), 'wb', buffering=0))
+    with transport as channel, tempfile.TemporaryDirectory(prefix='viclip-') as home, \
             _prefetch(path, spans, check) as samples:
-        fd = shared.fileno()
-        lock = lease.fileno() if gpu else -1
-        cmd = [str(_PYTHON), '-IB', str(_WORKER), str(os.getpid()), str(fd), str(lock)]
+        cmd = [str(_PYTHON), '-IB', str(_WORKER), str(os.getpid())]
+        if native:
+            cmd.append('cuda' if gpu else 'cpu')
+            options = dict(creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            if sys.platform == 'win32':
+                options['creationflags'] |= 0x4  # CREATE_SUSPENDED
+        else:
+            fd = channel.fileno()
+            lock = lease.fileno() if gpu else -1
+            cmd.extend([str(fd), str(lock)])
+            options = dict(start_new_session=True, pass_fds=(fd, lock) if gpu else (fd,))
         check()
-        with subprocess.Popen(cmd, cwd=home, env=_environment(home, mask), start_new_session=True,
-                              pass_fds=(fd, lock) if gpu else (fd,), bufsize=0, close_fds=True,
+        with subprocess.Popen(cmd, cwd=home, env=_environment(home, mask), **options,
+                              bufsize=0, close_fds=True,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL) as proc:
-            try:
-                indices = []
+            with _worker_lifetime(proc, channel):
+                indices, batch = [], []
+                pid = None if native else proc.pid
                 done = encoded = received = largest = 0
                 for i, pixels in samples:
                     check()
-                    if os.pwrite(fd, pixels, len(indices) * pixels.nbytes) != pixels.nbytes:
+                    if native:
+                        batch.append(pixels)
+                    elif os.pwrite(fd, pixels, len(indices) * pixels.nbytes) != pixels.nbytes:
                         raise RuntimeError('ViCLIP 采样传输失败')
                     indices.append(i)
                     if len(indices) == 4 or done + len(indices) == len(spans):
                         # 保持原来所有窗口的 PTS、空段检查、采样和分批。只跳过
                         # 整批均不参与比较的前向，不能重排或凑批改变数值路径。
                         if rows is None or any(index in rows for index in indices):
-                            vectors, peaks = _exchange(proc, len(indices), check)
+                            if native:
+                                vectors, peaks, pid = _native_exchange(channel, proc, batch, check, pid)
+                            else:
+                                vectors, peaks = _exchange(proc, len(indices), check)
+                            if gpu and not 0 < peaks[0] <= peaks[1] <= 3_000_000_000:
+                                raise accel.DeviceError('ViCLIP 显存统计异常')
+                            if not gpu and peaks != (0, 0):
+                                raise accel.DeviceError('ViCLIP CPU 隔离异常')
                             encoded += len(indices)
                             largest = max(largest, len(indices))
                             for index, vector in zip(indices, vectors):
@@ -315,22 +487,36 @@ def _run(path, spans, lease, check, selected=None, *, mask=''):
                                     received += 1
                         done += len(indices)
                         indices.clear()
+                        batch.clear()
                 proc.stdin.close()
                 _finish(proc, check)
                 if done != len(spans) or received != len(result):
                     raise RuntimeError('ViCLIP 缺少切片向量')
-                if gpu and not 0 < peaks[0] <= peaks[1] <= 3_000_000_000:
-                    raise accel.DeviceError('ViCLIP 显存统计异常')
-                if not gpu and peaks != (0, 0):
-                    raise accel.DeviceError('ViCLIP CPU 隔离异常')
-                return result, dict(device='cuda' if gpu else 'cpu', pid=proc.pid,
+                return result, dict(device='cuda' if gpu else 'cpu', pid=pid,
                                     dtype='autocast_bf16' if gpu else 'float32',
                                     batch=largest, clips=encoded, sampled=done, returned=received,
                                     peak_allocated=peaks[0], peak_reserved=peaks[1])
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                proc.wait()
+
+
+class _HandoffFailure(Exception):
+    """只标记交接的进入和退出失败，与可重试的推理设备故障分开。"""
+
+
+@contextmanager
+def _windows_handoff(cancel):
+    # 只转换交接自身的错误；_run 的设备不可用仍由原有策略处理。
+    def require(action):
+        try:
+            action()
+        except Exception as exc:
+            raise _HandoffFailure from exc
+
+    stack = ExitStack()
+    require(lambda: stack.enter_context(cancel.before_viclip(cancel)))
+    try:
+        yield
+    finally:
+        require(stack.close)
 
 
 def extract_centers(cleaned_path, clips, *, cancel_event=None, indices=None) -> np.ndarray:
@@ -339,8 +525,8 @@ def extract_centers(cleaned_path, clips, *, cancel_event=None, indices=None) -> 
     仍顺序检查整份净片的所有切片。仅自动模式可换设备，按完全相同的候选子集重跑。
     """
     _STATS.set(None)
-    if sys.platform != 'linux':
-        raise RuntimeError('ViCLIP 仅支持 Linux，macOS 和 Windows 请使用 MobileNet。')
+    if sys.platform not in ('linux', 'darwin', 'win32'):
+        raise RuntimeError('ViCLIP 需要 Linux、Windows x64 或 Intel Mac（macOS 13 以上）。')
     deadline = time.monotonic() + _TIMEOUT
 
     def check():
@@ -368,7 +554,13 @@ def extract_centers(cleaned_path, clips, *, cancel_event=None, indices=None) -> 
         for i, (device, mask) in enumerate(devices):
             check()
             try:
-                with _lease(mask) if mask else nullcontext() as lease:
+                guard = nullcontext()
+                if mask and sys.platform == 'linux':
+                    guard = _lease(mask)
+                elif mask and sys.platform == 'win32' and getattr(cancel_event, 'before_viclip', None):
+                    guard = _windows_handoff(cancel_event)
+                with guard as lease:
+                    check()
                     output, stats = _run(path, spans, lease, check, indices, mask=mask)
             except _GPUUnavailable:
                 check()
@@ -380,7 +572,14 @@ def extract_centers(cleaned_path, clips, *, cancel_event=None, indices=None) -> 
                 accel.note(cancel_event, 'viclip', device)
             _STATS.set(stats)
             return output
-    except accel.DeviceError:
+    except _HandoffFailure as exc:
+        # 取消优先，但不能让交接期间跨过的总时限覆盖已有错误，触发片长降级。
+        if cancel_event.is_set():
+            raise InterruptedError('ViCLIP 任务已取消') from None
+        if isinstance(exc.__cause__, InterruptedError):
+            raise exc.__cause__ from None
+        raise accel.DeviceError('ViCLIP 显卡交接失败。') from exc.__cause__
+    except (InterruptedError, accel.DeviceError):
         check()
         raise
     except Exception as exc:

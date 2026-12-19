@@ -2,9 +2,9 @@
 
 把一段长视频剪成可逐片复查的时间轴。可以自己标记起止帧，也可以先按场景或关键帧切片，再让模型从当前剪辑轨选出高光。分析结果默认写入新轨道，方便对照、修剪和撤销。
 
-**1.2.0 源码版** · Python 3.12 · Windows x64 · WSL2 / Linux x86-64 · Intel Mac
+**1.3.0 源码版** · Python 3.12 · Windows x64 · Linux x86-64 · Intel Mac
 
-新版可以指定预处理目标切片数。本地 WeMM 提前准备依赖和权重，选主片时跳过不影响结论的比较。Intel Mac 提供基础剪辑，安装时使用适配的 OpenCV 和 NumPy，不需要自行编译 OpenCV。
+同一套编辑器、时间轴和命令行。预处理可以指定目标切片数，ViCLIP 提取视频特征，WeMM 根据画面和声音选高光。模型运行库与权重按需安装，不影响基础剪辑。
 
 [直接安装](#直接安装) · [第一次剪辑](#用时间轴剪第一条视频) · [命令行](#命令行) · [可选模型](#可选模型) · [项目结构](#项目结构)
 
@@ -17,10 +17,10 @@
 
 ## 直接安装
 
-在 Windows x64、x86-64 Linux、WSL2 或 Intel Mac 上，进入 Python 3.12 环境后直接安装并启动。不需要 Git、克隆仓库或额外运行安装器。
+三端共用同一份源码。Windows 原生运行，无需 WSL。Linux 也可运行在 WSL2 中。进入独立 Python 3.12 环境后执行：
 
 ```sh
-python -m pip install --upgrade --only-binary=:all: https://github.com/NonBee98/highlight-agent/archive/refs/tags/v1.2.0.zip
+python -m pip install --upgrade --only-binary=:all: https://github.com/NonBee98/highlight-agent/archive/refs/heads/main.zip
 highlight-agent
 ```
 
@@ -32,23 +32,21 @@ highlight-agent
 
 在 PowerShell 中使用上面的两条命令。如果装了多个 Python，确认 `python` 来自当前 3.12 环境。若命令目录不在 PATH，可用 `python -m highlight_agent` 启动。如果默认端口被 WSL 或其他进程占用，用 `highlight-agent --port 7861` 并打开 `http://127.0.0.1:7861/`。不要为切换版本而停止正在剪辑的服务。
 
-原生 Windows 可选择 CPU 和可用的硬件视频编码器。MobileNet 权重可在设置里下载。需要本地 WeMM 或 ViCLIP 时请使用 Linux 或 WSL2。
+编辑器不要求系统安装 CUDA。使用 WeMM 或 ViCLIP 时，选择 CPU 或兼容的 NVIDIA 显卡。NVENC、QSV 和 AMF 是视频编码器，能硬件导出不代表可以运行 CUDA 推理。
 
 ### Intel Mac
 
-使用原生 x86-64 Python 3.12，直接执行上面的两条命令。已经下载源码的用户也可以在解压目录运行 `python -m pip install --only-binary=:all: .`。
+使用 macOS 13 及以上版本和 x86-64 Python 3.12。若 Python 报告的是兼容版本 10.16，程序会向系统查询实际版本，无需更改全局环境变量。
 
 如果此前遇到 `Failed building wheel for opencv-python-headless`，请使用本版的完整依赖清单重装，不要先安装最新版 OpenCV。若镜像源缺包，换用官方 PyPI。新开终端后需要重新激活虚拟环境，也可直接用 `.venv/bin/highlight-agent` 启动。程序不自动打开网页，请用浏览器访问上方本机地址。
 
-基础剪辑包括导入、手工剪辑、场景和关键帧预处理、保存项目、导出剪点和视频。硬件视频编码与 AI 推理是两回事。不要在 Mac 上执行 `scripts/install-ai.sh`，本地 WeMM 和 ViCLIP 推理环境需要 Linux。此版本不是免安装包。
+Intel Mac 的 WeMM 和 ViCLIP 使用 CPU。VideoToolbox 只用于视频编码。不要把 Linux 的 CUDA 环境复制到 Mac，也不要在编辑器环境中直接安装最新版 PyTorch。
 
-### 可选：从 Git 仓库开发
+### 可选：源码开发
 
-以下是 Linux、WSL2 和 Intel Mac 的开发流程，使用 Python 3.12、`venv`、pip 和 Git。脚本会在仓库中创建 `.venv`，不改系统 Python。
+以下是 Linux、WSL2 和 Intel Mac 的开发流程。在项目根目录运行，脚本会创建 `.venv`，不改系统 Python。
 
 ```sh
-git clone --branch v1.2.0 https://github.com/NonBee98/highlight-agent.git
-cd highlight-agent
 bash scripts/install.sh
 source .venv/bin/activate
 highlight-agent
@@ -77,6 +75,14 @@ highlight-agent
 打开 **预处理设置 → 切片合并 → 目标切片数**。设为 `0` 时仍按余弦相似度阈值自动合并。设为正整数时，按目标数合并相邻片段，优先保留画面变化大的剪点。此时相似度用于排序，不再用阈值阻止合并。
 
 例如，初切有 14 段，设为 `8` 会尝试合成 8 段，再交给高级处理。只调整剪点，不另删画面。目标数不是最终高光数量。数值太小可能把不同动作放进同一段，建议先复查缩略图和边界。目标高于现有段数时不会为凑数拆片。删减接缝、片长限制或缺少可用特征可能使实际数量与目标不同，请查看预处理日志。
+
+### 批量生成
+
+**设置 → 高级处理 → 批量生成** 默认开启，也可以从高级处理旁的齿轮进入。关闭后按原顺序逐片处理。选择会保存，改动从下一次运行生效。
+
+本地 WeMM 在支持 BF16 的 CUDA 显卡上一次处理两个切片。先分别观察各自的画面和声音，再用每片自己的描述匹配事件。两片不会拼成一段输入。CPU、落单的切片和未通过显存预检的批次仍逐条处理。云端路线、单片评估和主片比选不使用这个开关。
+
+批量和逐条生成的措辞或细节可能不同，后续选片也可能受影响。需要和逐条结果对照时，关闭开关后选中原剪辑轨重新运行。
 
 ### WeMM 如何选主片
 
@@ -169,6 +175,7 @@ highlight-agent/
 │   │   ├── target_merge.py      受时间边界约束的目标数聚类
 │   │   ├── scene_anchor.py      按需双向比选与补片证据
 │   │   ├── wemm_pool.py         预读与空闲回收
+│   │   ├── wemm_batch.py        WeMM 双条生成与显存预检
 │   │   ├── scene_highlight.py   场景识别、主片选择与复核
 │   │   ├── scene_backend.py     本地和云端模型调用
 │   │   ├── project_store.py     工程存取

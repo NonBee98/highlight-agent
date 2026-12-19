@@ -1,4 +1,4 @@
-"""ViCLIP 离线视觉塔。仅由 viclip_runtime 通过 .venv-wemm/bin/python -IB 启动。"""
+"""ViCLIP 离线视觉塔。仅由 viclip_runtime 通过独立 Python -IB 启动。"""
 from contextlib import nullcontext
 import ctypes
 import errno
@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import runpy
 import signal
+import stat
 import struct
 import sys
 import zipfile
@@ -19,6 +20,7 @@ _MODEL = Path(_ROOT) / 'viclip' if _ROOT is not None else Path('/mnt/e/cache/hig
 _LOCK = Path(_ROOT) / 'runtime/gpu.lock' if _ROOT is not None else Path('/mnt/e/cache/highlight_wemm/runtime/gpu.lock')
 # OpenGVLab/ViCLIP-B-16-hf @ 8484a9cb5b1b86e43c3ded53abe7485f52d8b789
 _WEIGHTS_SHA = 'af9cfba8b30a4d62fec6bf7a033f748514ae86d04bd53b3a47f17dd4c7af2741'
+_WEIGHTS_SIZE = 598_452_684
 _VISION_SHA = 'd4098f7dce2b572cdab8c02feb4e325e5e1f0891a4243dff5f5ea109c8ff04fd'
 # viclip_vision.py + einops 0.8.1 / timm 1.0.22 的全部 .py，按相对路径排序。
 _SOURCE_SHA = '5074eb19dcb6aca03c73395ab16752a9d117cf9780d59400e4bb4f7df7c08b3c'
@@ -28,7 +30,7 @@ _check_visible = runpy.run_path(str(Path(__file__).with_name('model_devices.py')
 
 def _isolate(parent, lock):
     if sys.platform != 'linux':
-        raise RuntimeError('ViCLIP 仅支持 Linux。')
+        raise RuntimeError('ViCLIP 非 Linux 进程不能使用描述符隔离')
     import fcntl
     import resource
     if ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0) or os.getppid() != parent:
@@ -89,7 +91,7 @@ def _snapshot(code, weights):
     if digest.hexdigest() != _SOURCE_SHA:
         raise ValueError
     path = _MODEL / 'viclip.safetensors'
-    if path.resolve(strict=True) != path or not path.is_file() or path.stat().st_size != 598452684:
+    if path.resolve(strict=True) != path or not path.is_file() or path.stat().st_size != _WEIGHTS_SIZE:
         raise ValueError
     digest = hashlib.sha256()
     with path.open('rb') as src:
@@ -99,6 +101,22 @@ def _snapshot(code, weights):
     if digest.hexdigest() != _WEIGHTS_SHA:
         raise ValueError
     return _seal(code), _seal(weights)
+
+
+def _native_snapshot():
+    # 原生平台没有封印 memfd。一次读取为不可变 bytes，验证和反序列化使用
+    # 同一对象，绝不按原路径重开、映射可变权重或执行模型目录里的代码。
+    path = _MODEL / 'viclip.safetensors'
+    if path.resolve(strict=True) != path or not path.is_file():
+        raise ValueError
+    with path.open('rb') as src:
+        info = os.fstat(src.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size != _WEIGHTS_SIZE:
+            raise ValueError
+        data = src.read(_WEIGHTS_SIZE)
+        if len(data) != _WEIGHTS_SIZE or src.read(1) or hashlib.sha256(data).hexdigest() != _WEIGHTS_SHA:
+            raise ValueError
+    return data
 
 
 def _vision_tower():
@@ -173,22 +191,25 @@ def _vision_tower():
 
 def _load(code, weights):
     import torch
-    from safetensors import safe_open
     torch.set_num_threads(4)
     torch.set_num_interop_threads(1)
-    # 源码快照仍须完整校验和封印，但不再加入 sys.path 或执行其中的代码。
+    # Linux 源码快照仍须完整校验和封印。两条路径都只执行内置视觉塔。
     with torch.device('cpu'):
         model = _vision_tower()
-    with safe_open(weights, framework='pt', device='cpu') as tensors:
-        prefix = 'vision_encoder.'
-        state = {k.removeprefix(prefix): tensors.get_tensor(k)
-                 for k in tensors.keys() if k.startswith(prefix)}
-        if (state.keys() != model.state_dict().keys() or
-                any(t.dtype != torch.float32 for t in state.values())):
-            raise ValueError
-        # 直接持有已封印 memfd 的 CPU 张量，免去额外的整塔主存副本。
-        # safe_open 关闭后底层映射由张量持有；照常由 strict 检查所有形状。
-        model.load_state_dict(state, strict=True, assign=True)
+    prefix = 'vision_encoder.'
+    if isinstance(weights, bytes):
+        from safetensors.torch import load
+        state = {k.removeprefix(prefix): v for k, v in load(weights).items() if k.startswith(prefix)}
+    else:
+        from safetensors import safe_open
+        # Linux 张量继续持有已封印 memfd 映射，免去额外的整塔主存副本。
+        with safe_open(weights, framework='pt', device='cpu') as tensors:
+            state = {k.removeprefix(prefix): tensors.get_tensor(k)
+                     for k in tensors.keys() if k.startswith(prefix)}
+    if (state.keys() != model.state_dict().keys() or
+            any(t.dtype != torch.float32 for t in state.values())):
+        raise ValueError
+    model.load_state_dict(state, strict=True, assign=True)
     if code in sys.path or (os.environ['CUDA_VISIBLE_DEVICES'] and torch.cuda.is_initialized()):
         raise RuntimeError
     return model.eval()
@@ -197,7 +218,8 @@ def _load(code, weights):
 def _preflight():
     """NVML 不受 CUDA_VISIBLE_DEVICES 重排影响，必须按完整 UUID 查询所选整卡。"""
     target = _check_visible().encode('ascii')
-    nv = ctypes.CDLL('libnvidia-ml.so.1')
+    nv = (ctypes.WinDLL('nvml.dll', winmode=0x800) if sys.platform == 'win32'
+          else ctypes.CDLL('libnvidia-ml.so.1'))  # Windows 只从 System32 加载
     if nv.nvmlInit_v2():
         raise RuntimeError
     try:
@@ -274,7 +296,10 @@ def _serve(model, fd, gpu, output):
             if not 1 <= n <= 4:
                 raise ValueError
             pixels = np.empty((n, 8, 224, 224, 3), np.uint8)
-            if os.preadv(fd, [pixels], 0) != pixels.nbytes:
+            if fd is None:
+                if sys.stdin.buffer.readinto(pixels) != pixels.nbytes:
+                    raise ValueError
+            elif os.preadv(fd, [pixels], 0) != pixels.nbytes:
                 raise ValueError
             if gpu:
                 _headroom(torch.cuda)
@@ -289,12 +314,66 @@ def _serve(model, fd, gpu, output):
                 peaks = torch.cuda.max_memory_allocated(0), torch.cuda.max_memory_reserved(0)
             else:
                 peaks = 0, 0
+            if fd is None:
+                output.write(struct.pack('<Q', os.getpid()))
             output.write(struct.pack('<QQ', *peaks))
             output.write(vectors.tobytes())
             output.flush()
 
 
+def _offline(event, args):
+    # 原生系统没有 Linux seccomp。额外拦截 Python 侧联网及派生进程，
+    # 不将审计钩子当作原生扩展的沙箱；模型目录始终仅提供固定哈希的数据。
+    if event in ('socket.__new__', 'socket.connect', 'socket.getaddrinfo', 'socket.bind',
+                 'subprocess.Popen', 'os.exec', 'os.spawn', 'os.posix_spawn', 'os.system'):
+        raise PermissionError
+
+
+def _native_main():
+    global _native_lease  # 一次性进程持有到退出；包括 CUDA 清理和异常退出路径。
+    stage = 20
+    try:
+        parent, kind = sys.argv[1:]
+        parent = int(parent)
+        if (_ROOT is None or not sys.flags.isolated or not sys.flags.dont_write_bytecode
+                or kind not in ('cpu', 'cuda') or (kind == 'cuda' and sys.platform != 'win32')):
+            raise RuntimeError
+        gpu = kind == 'cuda'
+        _check_visible(cpu=not gpu)
+        native = runpy.run_path(str(Path(__file__).with_name('native_runtime.py')))
+        native['watch_parent'](parent)
+        sys.addaudithook(_offline)
+        with os.fdopen(os.dup(1), 'wb') as output:
+            os.dup2(2, 1)
+            if gpu:
+                stage = 21
+                _native_lease = native['acquire_gpu'](Path(_ROOT), parent)
+                if _native_lease is None:
+                    raise RuntimeError
+                _preflight()
+            # 为不可变快照、反序列化、Torch 和四片前向预留主存。
+            stage = 23
+            if native['available_ram']() < 3_000_000_000:
+                raise MemoryError
+            stage = 22
+            weights = _native_snapshot()
+            stage = 23
+            model = _load(None, weights)
+            del weights
+            stage = 24
+            _serve(model, None, gpu, output)
+        return 0
+    except _GPUUnavailable:
+        return 21
+    except MemoryError:
+        return 25
+    except Exception:
+        return stage
+
+
 def _main():
+    if sys.platform in ('win32', 'darwin'):
+        return _native_main()
     # 错误只用退出码传递，库输出和异常信息不进入应用。GPU 失败必须等进程退出，
     # 自动模式由父进程重启同一视觉塔，不能留着 CUDA 上下文继续推理。
     stage = 20

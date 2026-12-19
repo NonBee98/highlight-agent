@@ -33,7 +33,6 @@ _ROOT = os.environ.get('HIGHLIGHT_RUNTIME_ROOT')
 if _ROOT is not None and (not Path(_ROOT).is_absolute() or '..' in Path(_ROOT).parts):
     raise ValueError('HIGHLIGHT_RUNTIME_ROOT 必须是绝对路径，且不能包含 ..')
 _GPU_LOCK = Path(_ROOT) / 'runtime/gpu.lock' if _ROOT is not None else Path('/mnt/e/cache/highlight_wemm/runtime/gpu.lock')
-VICLIP_UNAVAILABLE = "ViCLIP 仅支持 Linux，macOS 和 Windows 请使用 MobileNet。"
 
 
 def _check_cancel(cancel_event):
@@ -162,7 +161,7 @@ if __name__ == "__main__":
 from . import acceleration as accel
 from . import tools as T
 from .config import RUNS_DIR
-from .model_devices import check_visible as _check_visible, model_devices
+from .model_devices import check_visible as _check_visible, model_devices, native_ai_issue
 from ..bootstrap import transnet_python
 
 # 预切片方式
@@ -229,7 +228,14 @@ def _transnet_attempt(video, threshold, mask, cancel_event):
 def extract_transnet_cuts(video, threshold=0.5, *, cancel_event=None):
     """先取任务设备快照；沿用 detect_scenes 的起始帧 / fps。"""
     _check_cancel(cancel_event)
-    for device, mask in model_devices(cancel_event):
+    if sys.platform in ("darwin", "win32"):
+        # 只有 WeMM 和 ViCLIP 使用原生 CUDA 运行库。智能切仍不接收非 Linux GPU 租约。
+        if accel.bind(cancel_event) not in ("auto", "cpu"):
+            raise accel.DeviceError("智能镜头切的 CUDA 推理仅支持 Linux，请选择自动或 CPU。")
+        devices = ((accel._CPU, ""),)
+    else:
+        devices = model_devices(cancel_event)
+    for device, mask in devices:
         try:
             frames = _transnet_attempt(video, threshold, mask, cancel_event)
         except _TransNetUnavailable:
@@ -795,7 +801,10 @@ def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimu
             except Exception as exc:
                 if reporting or isinstance(exc, (InterruptedError, accel.DeviceError)):
                     raise
-                fallback = f"{type(exc).__name__}: {exc}"
+                if sys.platform in ("win32", "darwin") and isinstance(exc, FileNotFoundError):
+                    fallback = "缺少 MobileNet 权重，请在「设置 → 通用 → 本地模型」校验并下载。"
+                else:
+                    fallback = f"{type(exc).__name__}: {exc}"
                 features = None
     _check_cancel(cancel_event)
 
@@ -833,7 +842,8 @@ def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimu
         except Exception as exc:
             if reporting or isinstance(exc, (InterruptedError, accel.DeviceError)):
                 raise
-            fallback = f"{type(exc).__name__}: {exc}"
+            issue = native_ai_issue("viclip") if merge_encoder == "viclip" else None
+            fallback = issue or f"{type(exc).__name__}: {exc}"
     _check_cancel(cancel_event)
     if fallback:
         encoder = None
@@ -909,8 +919,6 @@ def preprocess_video(video, run_dir=None, strategy="scene_cut",
         raise ValueError(f"未知策略 {strategy}，可选：{STRATEGIES}")
     if not isinstance(merge_encoder, str) or merge_encoder not in ("mobilenet", "viclip"):
         raise ValueError("切片合并编码器 merge_encoder 只能为 mobilenet 或 viclip")
-    if sys.platform in ("darwin", "win32") and merge_encoder == "viclip":
-        raise ValueError(VICLIP_UNAVAILABLE)
     if type(target_clips) is not int or not 0 <= target_clips <= 9999:
         raise ValueError("目标切片数 target_clips 必须是 0 到 9999 之间的整数")
     if not 0 <= repeat_strength <= 1:

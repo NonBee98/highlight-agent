@@ -55,6 +55,9 @@ def _parser():
     p = Parser(prog='highlight', description='本地视频剪辑。时间单位为秒，输出文件必须不存在。')
     commands = p.add_subparsers(dest='command', required=True, title='命令', metavar='命令')
     commands.add_parser('devices', description='查看可用加速设备及 --device 选项', help='列出可用加速设备')
+    weights = commands.add_parser('weights', help='离线检查本地 AI 权重，指定 --install 才下载')
+    weights.add_argument('model', choices=('wemm', 'viclip'), help='选择 WeMM 或 ViCLIP')
+    weights.add_argument('--install', action='store_true', help='校验并从官方来源补齐所选权重，不安装运行库')
     for name, description in (
         ('probe', '读取本地视频时长、分辨率、帧率和音轨信息'),
         ('preprocess', '按场景变换切片，过滤黑屏、静止和模糊，导出净片'),
@@ -69,6 +72,8 @@ def _parser():
             cmd.add_argument('-o', '--output', metavar='OUT.mp4', required=True,
                              help='输出到已有目录，相对路径以当前工作目录为准')
         if name in ('preprocess', 'auto'):
+            cmd.add_argument('--merge-encoder', choices=('mobilenet', 'viclip'), default='mobilenet',
+                             help='相邻切片合并：mobilenet（默认）或 viclip（需要独立运行库和权重）')
             cmd.add_argument('--target-clips', metavar='N', type=_target_clips, default=0,
                              help='预处理目标切片数，1–9999 按视觉相似度合并，不跨剔除接缝；0（默认）按阈值合并。不是高光片数。')
         if name == 'preprocess':
@@ -80,7 +85,7 @@ def _parser():
         if name == 'auto':
             mode = cmd.add_mutually_exclusive_group()
             mode.add_argument('--allow-cloud', action='store_true', help='明确同意把采样画面和文本发送给所选云服务商，可能产生费用')
-            mode.add_argument('--wemm', action='store_true', help='仅使用已安装的 Linux / WSL 本地 WeMM，不回退云端')
+            mode.add_argument('--wemm', action='store_true', help='仅使用已安装的本地 WeMM，不回退云端')
             cmd.add_argument('--provider', metavar='NAME', help='volcengine（默认）、kimi、dashscope、zhipu、openrouter，使用对应的服务商大写名_API_KEY 环境变量')
             cmd.add_argument('--key-stdin', action='store_true', help='改从标准输入管道读取一行密钥，不接受命令行明文')
     return p
@@ -107,23 +112,27 @@ def _route(args):
         yield None, None
         return
     if args.wemm:
-        if sys.platform in ('darwin', 'win32'):
-            raise CLIError('macOS 和 Windows 不支持本地 WeMM，不会自动转云。可用 preprocess、render 进行本地剪辑。')
         if args.provider is not None or args.key_stdin:
             raise CLIError('--wemm 不能与 --provider 或 --key-stdin 一起使用。')
         root = os.environ.get('HIGHLIGHT_RUNTIME_ROOT')
         if root is not None and (not Path(root).is_absolute() or '..' in Path(root).parts):
             raise CLIError('HIGHLIGHT_RUNTIME_ROOT 必须是绝对路径，且不能包含 ..')
-        if (os.environ.get('HIGHLIGHT_PORTABLE') == '1' or sys.platform != 'linux'
-                or (root is None and 'microsoft' not in os.uname().release.lower())):
-            raise CLIError('--wemm 需要 WSL 或已设置 HIGHLIGHT_RUNTIME_ROOT 的 Linux 独立运行环境。')
-        from .agent.wemm_runtime import _PYTHON, _WORKER
-        if not _PYTHON.is_file() or not _WORKER.is_file():
-            raise CLIError('未安装 WeMM 独立运行环境。')
+        if os.environ.get('HIGHLIGHT_PORTABLE') == '1':
+            raise CLIError('此便携版不含 WeMM 独立运行环境，不会自动转云。')
+        if sys.platform in ('darwin', 'win32'):
+            from .agent.model_devices import native_ai_issue
+            if issue := native_ai_issue('wemm'):
+                raise CLIError(issue)
+        else:
+            if sys.platform != 'linux' or (root is None and 'microsoft' not in os.uname().release.lower()):
+                raise CLIError('--wemm 需要 WSL 或已设置 HIGHLIGHT_RUNTIME_ROOT 的 Linux 独立运行环境。')
+            from .agent.wemm_runtime import _PYTHON, _WORKER
+            if not _PYTHON.is_file() or not _WORKER.is_file():
+                raise CLIError('未安装 WeMM 独立运行环境。')
         yield 'wemm', None
         return
     if not args.allow_cloud:
-        raise CLIError('云端分析会发送采样画面和文本；请显式指定 --allow-cloud。')
+        raise CLIError('本地分析请指定 --wemm；云端分析会发送采样画面和文本，须显式指定 --allow-cloud。')
     from .agent import config
     provider = args.provider if args.provider is not None else config.DEFAULT_PROVIDER
     if provider not in config.PROVIDERS:
@@ -266,10 +275,11 @@ def _process(args, video, info, output, sidecar, mode, root, settings):
     from .agent import device_ui
     from .agent.track_video import render_track
     cancel = threading.Event()
+    viclip = getattr(args, 'merge_encoder', None) == 'viclip'
     try:
         # Explicit even for the default: never inherit or mutate a GUI preference.
         accel.bind(cancel, getattr(args, 'device', device_ui.DEFAULT_DEVICE))
-        device_ui.check_device(cancel, model=mode == 'wemm')
+        device_ui.check_device(cancel, model=mode == 'wemm' or viclip)
     except accel.DeviceError:
         raise CLIError(device_ui.CLI_NOT_READY) from None
     result = dict(command=args.command)
@@ -280,6 +290,8 @@ def _process(args, video, info, output, sidecar, mode, root, settings):
         from .agent.preprocess import preprocess_video
         target = getattr(args, 'target_clips', 0)
         options = {'target_clips': target} if target else {}
+        if viclip:
+            options['merge_encoder'] = 'viclip'
         try:
             stats = preprocess_video(str(video), run_dir=str(root), strategy=device_ui.DEFAULT_STRATEGY,
                                      cancel_event=cancel, **options)
@@ -292,6 +304,8 @@ def _process(args, video, info, output, sidecar, mode, root, settings):
         result.update(strategy=stats['strategy'], removed_seconds=stats['removed_total'],
                       segments=stats['n_segments'], merge_encoder=merge['encoder'],
                       merge_fallback=bool(merge.get('fallback')))
+        if viclip and merge.get('fallback'):
+            result['merge_note'] = '精细合并未完成，仅校正片长。请检查 MobileNet、ViCLIP 权重及独立 AI 运行库。'
         if target:
             # 仅返回固定的中文说明，不公开异常详情、路径或其他模型日志。
             result.update(target_clips=merge['target_clips'], target_note=merge['target_note'])
@@ -334,7 +348,32 @@ def _process(args, video, info, output, sidecar, mode, root, settings):
     return result
 
 
+def _weights(args):
+    from . import weight_manager
+    if args.install:
+        # 快查只看清单和文件大小，不能把同大小的损坏文件当成校验成功。
+        verified = False
+
+        def progress(fraction, _text):
+            nonlocal verified
+            verified = fraction == 1.
+
+        try:
+            message = weight_manager.install(args.model, progress, threading.Event())
+        except weight_manager.WeightError:
+            raise CLIError('权重安装失败，请检查网络、磁盘空间及已有文件。') from None
+    status = weight_manager.status(args.model)
+    if args.install and (not verified or '已就位' not in status):
+        raise CLIError('权重安装未通过校验：' + message)
+    return dict(command='weights', model=args.model, status=status)
+
+
 def _run(args):
+    if args.command == 'weights' or getattr(args, 'merge_encoder', None) == 'viclip':
+        if os.environ.get('HIGHLIGHT_PORTABLE') == '1':
+            raise CLIError('此便携版不含 WeMM 和 ViCLIP。')
+        if args.command == 'weights':
+            return _weights(args)
     if args.command == 'devices' or getattr(args, 'device', 'auto') not in ('auto', 'cpu'):
         from .agent import device_ui
         choices, kinds = device_ui.device_options(refresh=args.command == 'devices')

@@ -3,6 +3,7 @@ from fractions import Fraction
 import io
 import math
 import os
+import sys
 import zlib
 
 
@@ -11,6 +12,8 @@ _CACHE_BYTES = 256 * 1024 * 1024
 
 
 def _stamp(stat):
+    if sys.platform == 'win32':
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_birthtime_ns
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 

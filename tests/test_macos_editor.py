@@ -63,22 +63,31 @@ class DesktopEditorTest(unittest.TestCase):
                 store.write_export(root, 'edl', '.json', b'[]')
             self.assertFalse(list(dest.iterdir()))
 
-    def test_no_linux_worker_or_cloud_fallback(self):
+    def test_native_routes_require_components_not_cloud(self):
         args = cli._parser().parse_args(['auto', 'src.mp4', '--wemm', '-o', 'out.mp4'])
+        runtime = SimpleNamespace(_PYTHON=self.root / 'python', _WORKER=Path(__file__))
         for platform in ('darwin', 'win32'):
             with self.subTest(platform=platform), patch.object(sys, 'platform', platform), \
-                    patch.object(weights, '_directory', side_effect=AssertionError), \
-                    patch.object(accel, 'inventory', side_effect=AssertionError), \
+                    patch.dict(os.environ, HIGHLIGHT_RUNTIME_ROOT=str(self.root), HIGHLIGHT_PORTABLE='0'), \
+                    patch.dict(sys.modules, {'highlight_agent.agent.wemm_runtime': runtime}), \
+                    patch.object(weights, 'status', return_value='缺少权重') as status, \
+                    patch.object(weights, 'install', side_effect=AssertionError), \
+                    patch.object(accel, 'inventory', return_value=()), \
                     patch.object(subprocess, 'Popen', side_effect=AssertionError):
-                for key in ('viclip', 'wemm'):
-                    self.assertIn('Linux', weights.status(key))
-                    self.assertIn('Linux', weights.install(key, None, None))
-                with self.assertRaisesRegex(cli.CLIError, '不会自动转云'):
+                with self.assertRaisesRegex(cli.CLIError, '运行库.*不会自动转云'):
                     cli._run(args)
-                with self.assertRaisesRegex(ValueError, 'Linux'):
-                    prep.preprocess_video('unused', str(self.root), merge_encoder='viclip')
-                with self.assertRaisesRegex(RuntimeError, 'Linux'):
-                    viclip.extract_centers('unused', [])
+                status.assert_not_called()
+                runtime._PYTHON.touch()
+                with self.assertRaisesRegex(cli.CLIError, '权重.*不会自动转云'):
+                    cli._run(args)
+                status.return_value = 'WeMM 文件已就位，加载时完整校验'
+                with cli._route(args) as choice:
+                    self.assertEqual(choice, ('wemm', None))
+                runtime._PYTHON.unlink()
+                with patch.object(prep, 'prepare_preprocess_dir', side_effect=InterruptedError):
+                    with self.assertRaises(InterruptedError):
+                        prep.preprocess_video('unused', str(self.root), merge_encoder='viclip')
+                self.assertEqual(viclip.extract_centers('unused', []).shape, (0, 512))
                 with hw._lease(threading.Event()) as lock:
                     self.assertIsNone(lock)
                 event = threading.Event()
