@@ -149,7 +149,7 @@ class NativeCLI(unittest.TestCase):
             base = ['auto', 'input', '-o', 'out.mp4', '--merge-encoder', 'viclip', '--device', GPU.key]
             parser = cli._parser()
             with self.assertRaisesRegex(cli.CLIError, '--allow-cloud'):
-                cli._run(parser.parse_args(base))
+                cli._run(parser.parse_args(base + ['--provider', 'kimi']))
             with self.assertRaises(cli.CLIError):
                 parser.parse_args(base + ['--allow-cloud', '--wemm'])
             args = parser.parse_args(base + ['--wemm'])

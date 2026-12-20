@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import uuid
 
 
 class CLIError(Exception):
@@ -52,6 +53,7 @@ def _target_clips(text):
 
 
 def _parser():
+    default_encoder = 'mobilenet' if os.getenv('HIGHLIGHT_PORTABLE') == '1' else 'viclip'
     p = Parser(prog='highlight', description='本地视频剪辑。时间单位为秒，输出文件必须不存在。')
     commands = p.add_subparsers(dest='command', required=True, title='命令', metavar='命令')
     commands.add_parser('devices', description='查看可用加速设备及 --device 选项', help='列出可用加速设备')
@@ -72,8 +74,8 @@ def _parser():
             cmd.add_argument('-o', '--output', metavar='OUT.mp4', required=True,
                              help='输出到已有目录，相对路径以当前工作目录为准')
         if name in ('preprocess', 'auto'):
-            cmd.add_argument('--merge-encoder', choices=('mobilenet', 'viclip'), default='mobilenet',
-                             help='相邻切片合并：mobilenet（默认）或 viclip（需要独立运行库和权重）')
+            cmd.add_argument('--merge-encoder', choices=('mobilenet', 'viclip'), default=default_encoder,
+                             help='相邻切片合并：viclip（精细）或 mobilenet（极速），默认 %(default)s')
             cmd.add_argument('--target-clips', metavar='N', type=_target_clips, default=0,
                              help='预处理目标切片数，1–9999 按视觉相似度合并，不跨剔除接缝；0（默认）按阈值合并。不是高光片数。')
         if name == 'preprocess':
@@ -85,7 +87,7 @@ def _parser():
         if name == 'auto':
             mode = cmd.add_mutually_exclusive_group()
             mode.add_argument('--allow-cloud', action='store_true', help='明确同意把采样画面和文本发送给所选云服务商，可能产生费用')
-            mode.add_argument('--wemm', action='store_true', help='仅使用已安装的本地 WeMM，不回退云端')
+            mode.add_argument('--wemm', action='store_true', help='仅使用本地 WeMM（默认），按需补齐权重，不回退云端')
             cmd.add_argument('--provider', metavar='NAME', help='volcengine（默认）、kimi、dashscope、zhipu、openrouter，使用对应的服务商大写名_API_KEY 环境变量')
             cmd.add_argument('--key-stdin', action='store_true', help='改从标准输入管道读取一行密钥，不接受命令行明文')
     return p
@@ -107,32 +109,34 @@ def _quiet():
 
 
 @contextmanager
-def _route(args):
+def _route(args, *, defer_local=False):
     if args.command != 'auto':
         yield None, None
         return
-    if args.wemm:
+    if not args.allow_cloud:
         if args.provider is not None or args.key_stdin:
-            raise CLIError('--wemm 不能与 --provider 或 --key-stdin 一起使用。')
+            if args.wemm:
+                raise CLIError('--wemm 不能与 --provider 或 --key-stdin 一起使用。')
+            raise CLIError('--provider 或 --key-stdin 需要显式指定 --allow-cloud。')
         root = os.environ.get('HIGHLIGHT_RUNTIME_ROOT')
         if root is not None and (not Path(root).is_absolute() or '..' in Path(root).parts):
             raise CLIError('HIGHLIGHT_RUNTIME_ROOT 必须是绝对路径，且不能包含 ..')
         if os.environ.get('HIGHLIGHT_PORTABLE') == '1':
             raise CLIError('此便携版不含 WeMM 独立运行环境，不会自动转云。')
         if sys.platform in ('darwin', 'win32'):
-            from .agent.model_devices import native_ai_issue
-            if issue := native_ai_issue('wemm'):
-                raise CLIError(issue)
+            if not defer_local:
+                from .agent.model_devices import native_ai_issue
+                if issue := native_ai_issue('wemm'):
+                    raise CLIError(issue)
         else:
             if sys.platform != 'linux' or (root is None and 'microsoft' not in os.uname().release.lower()):
                 raise CLIError('--wemm 需要 WSL 或已设置 HIGHLIGHT_RUNTIME_ROOT 的 Linux 独立运行环境。')
-            from .agent.wemm_runtime import _PYTHON, _WORKER
-            if not _PYTHON.is_file() or not _WORKER.is_file():
-                raise CLIError('未安装 WeMM 独立运行环境。')
+            if not defer_local:
+                from .agent.wemm_runtime import _PYTHON, _WORKER
+                if not _PYTHON.is_file() or not _WORKER.is_file():
+                    raise CLIError('未安装 WeMM 独立运行环境。')
         yield 'wemm', None
         return
-    if not args.allow_cloud:
-        raise CLIError('本地分析请指定 --wemm；云端分析会发送采样画面和文本，须显式指定 --allow-cloud。')
     from .agent import config
     provider = args.provider if args.provider is not None else config.DEFAULT_PROVIDER
     if provider not in config.PROVIDERS:
@@ -270,7 +274,42 @@ def _select(stats, mode, root, cancel, settings):
     return edl, len(result['scenes'])
 
 
-def _process(args, video, info, output, sidecar, mode, root, settings):
+def _bind_cli_models(cancel, session):
+    """已通过输入、输出、视频和设备校验的本地命令；同次调用共用一个会话。"""
+    from .agent import acceleration as accel, device_ui
+    from .agent.preprocess import ModelPreparationError
+    started = False
+
+    def ensure(key):
+        nonlocal started
+        if cancel.is_set():
+            raise InterruptedError
+        try:
+            from . import model_fetch
+            if key in ('wemm', 'viclip') and not started:
+                from . import runtime_setup
+                runtime_setup.start()
+                started = True
+            error = model_fetch.ensure(key, cancel, lambda *_: None, session=session)
+        except (KeyboardInterrupt, InterruptedError):
+            cancel.set()
+            raise
+        except accel.DeviceError:
+            raise
+        except Exception as exc:
+            if device_ui.device_error(exc):
+                raise accel.DeviceError from None
+            error = '本地模型准备失败，请检查独立运行库和模型安装。'
+        if cancel.is_set():
+            raise InterruptedError
+        if error:
+            cancel.model_issue = error  # 仅记录 ensure 的安全回执，不转发底层异常。
+            raise ModelPreparationError(error)
+
+    cancel.ensure_model = ensure
+
+
+def _process(args, video, info, output, sidecar, mode, root, settings, *, session=None):
     from .agent import acceleration as accel
     from .agent import device_ui
     from .agent.track_video import render_track
@@ -287,14 +326,16 @@ def _process(args, video, info, output, sidecar, mode, root, settings):
     if args.command == 'render':
         clips = _cuts(args, info['duration'])
     else:
-        from .agent.preprocess import preprocess_video
+        from .agent.preprocess import ModelPreparationError, preprocess_video
+        if session:
+            _bind_cli_models(cancel, session)
         target = getattr(args, 'target_clips', 0)
         options = {'target_clips': target} if target else {}
-        if viclip:
-            options['merge_encoder'] = 'viclip'
         try:
             stats = preprocess_video(str(video), run_dir=str(root), strategy=device_ui.DEFAULT_STRATEGY,
-                                     cancel_event=cancel, **options)
+                                     merge_encoder=args.merge_encoder, cancel_event=cancel, **options)
+        except InterruptedError:
+            raise
         except Exception as exc:
             if device_ui.device_error(exc):
                 raise CLIError(device_ui.CLI_NOT_READY) from None
@@ -304,8 +345,10 @@ def _process(args, video, info, output, sidecar, mode, root, settings):
         result.update(strategy=stats['strategy'], removed_seconds=stats['removed_total'],
                       segments=stats['n_segments'], merge_encoder=merge['encoder'],
                       merge_fallback=bool(merge.get('fallback')))
-        if viclip and merge.get('fallback'):
-            result['merge_note'] = '精细合并未完成，仅校正片长。请检查 MobileNet、ViCLIP 权重及独立 AI 运行库。'
+        if merge.get('fallback'):
+            stage = {'sidecar': '旁路抽帧', 'mobile': 'MobileNet 视觉特征提取',
+                     'viclip': 'ViCLIP 精细合并', 'merge': '视觉聚类'}.get(merge.get('fallback_stage'), '视觉合并')
+            result['merge_note'] = f'{stage}未完成，仅校正片长。' + getattr(cancel, 'model_issue', '')
         if target:
             # 仅返回固定的中文说明，不公开异常详情、路径或其他模型日志。
             result.update(target_clips=merge['target_clips'], target_note=merge['target_note'])
@@ -325,8 +368,17 @@ def _process(args, video, info, output, sidecar, mode, root, settings):
             _publish([(video, output), *exports])
             return dict(result, **info, edl=sidecar is not None)
         try:
+            if session and mode == 'wemm':
+                if not stats['n_segments']:
+                    raise CLIError('预处理没有可分析的切片。')
+                cancel.ensure_model('wemm')
+                from .agent.model_devices import native_ai_issue
+                if issue := native_ai_issue('wemm'):
+                    raise CLIError(issue)
             clips, scenes = _select(stats, mode, root, cancel, settings)
-        except CLIError:
+        except ModelPreparationError as exc:
+            raise CLIError(f'{exc} 不会自动转云。') from None
+        except (CLIError, InterruptedError):
             raise
         except Exception as exc:
             if device_ui.device_error(exc):
@@ -385,8 +437,14 @@ def _run(args):
     for name in (args.video, getattr(args, 'edl', None), getattr(args, 'output', None)):
         if name and ('://' in name or name.replace('\\', '/').startswith('//')):
             raise CLIError('仅接受本地文件路径。')
-    with _route(args) as (mode, settings):
-        video = Path(args.video).absolute()
+    video = Path(args.video).absolute()
+    # 单独调用 _route 和输入不存在时仍做原有的离线预检。云端命令不授予下载权。
+    local = args.command == 'preprocess' or (args.command == 'auto' and not args.allow_cloud)
+    automatic = local and not any(os.getenv(k) == '1' for k in (
+        'HIGHLIGHT_PORTABLE', 'HF_HUB_OFFLINE', 'HIGHLIGHT_OFFLINE'))
+    route = (_route(args, defer_local=True) if automatic and args.command == 'auto' and video.is_file()
+             else _route(args))
+    with route as (mode, settings):
         if not video.is_file():
             raise CLIError('输入视频不存在或不是本地文件。')
         if args.command == 'probe':
@@ -399,7 +457,8 @@ def _run(args):
         from .agent.config import RUNS_DIR
         Path(RUNS_DIR).mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='cli-', dir=RUNS_DIR) as tmp:
-            return _process(args, video, info, output, sidecar, mode, Path(tmp).absolute(), settings)
+            return _process(args, video, info, output, sidecar, mode, Path(tmp).absolute(), settings,
+                            session='cli-' + uuid.uuid4().hex if automatic else None)
 
 
 def main(argv: list[str]) -> int:
@@ -413,7 +472,7 @@ def main(argv: list[str]) -> int:
         return int(exc.code or 0)
     except CLIError as exc:
         message = str(exc)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, InterruptedError):
         message = '操作已取消。'
     except FileExistsError:
         message = '目标文件已存在，未覆盖。'

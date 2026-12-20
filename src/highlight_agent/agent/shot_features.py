@@ -10,6 +10,7 @@ from .config import ROOT_DIR
 
 # MobileNetV3-Small ImageNet，去掉分类头。输出全局平均池化的 576 维特征。
 _MODEL = Path(ROOT_DIR) / 'assets' / 'shot_features.onnx'
+_MAX_MODEL_BYTES = 8 * 1024 * 1024
 _SHA = '3308ff3e78f0219ebd5432f4bbf7ebf182d4750478f695c9f5df32842b20ccc9'
 _SHAPE = (96, 160, 3)
 _BYTES = math.prod(_SHAPE)
@@ -20,10 +21,12 @@ _STD = np.float32([.229, .224, .225])
 def _encoder():
     import cv2
     with _MODEL.open('rb') as f:
-        if hashlib.file_digest(f, 'sha256').hexdigest() != _SHA:
-            raise ValueError('切片特征模型校验失败')
+        data = f.read(_MAX_MODEL_BYTES + 1)
+    if len(data) > _MAX_MODEL_BYTES or hashlib.sha256(data).hexdigest() != _SHA:
+        raise ValueError('切片特征模型校验失败')
+    # 直接解析已校验的字节，避免 OpenCV 在 Windows 上重新打开中文路径。
     # 每个任务独立的 CPU net，避免多个会话交错 setInput/forward。
-    return cv2.dnn.readNetFromONNX(str(_MODEL))
+    return cv2.dnn.readNetFromONNX(np.frombuffer(data, dtype=np.uint8))
 
 
 def _indices(start, end, count):

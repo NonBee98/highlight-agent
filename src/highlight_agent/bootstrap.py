@@ -1,7 +1,8 @@
-"""Optional offline bundle and isolated local AI tools; never run at app startup."""
+"""Hash-locked offline bundles and isolated AI environments. No work on import."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
+import errno
 import hashlib
 import http.client
 import importlib.util
@@ -18,7 +19,77 @@ import tempfile
 import time
 from urllib.parse import quote
 
-from .paths import data_root
+from .media_tools import StartupError
+from .paths import data_root, _wemm_at
+
+
+# The installer may outlive the GUI. Only these events, never pip output,
+# paths, URLs or exception text, are allowed back into the editor.
+_STAGES = {
+    'select': '正在检查 PyTorch 运行平台和可用设备…',
+    'cpu': '正在准备并校验 PyTorch CPU 依赖包…',
+    'cuda': '正在准备并校验 PyTorch CUDA 依赖包…',
+    'conda': '正在安装 Intel Mac 预编译 PyTorch CPU 环境…',
+    'install': '正在安装独立 PyTorch 运行库和推理依赖…',
+    'verify': '正在独立进程中验证 PyTorch 和推理依赖…',
+}
+_ERRORS = {
+    'space': '磁盘空间不足', 'access': '目录权限不足或文件被占用',
+    'exists': '已有安装目录或其他安装任务，未覆盖', 'network': '无法下载依赖包，请检查网络',
+    'cache': '缺少本地依赖文件', 'verify': '依赖完整性校验未通过或目录不安全',
+    'subprocess': '独立环境安装或依赖检查未通过', 'other': '请检查网络、磁盘空间和目录权限',
+}
+_events = None
+
+
+def _send(key):
+    try:
+        os.write(_events, (key + '\n').encode('ascii'))
+    except OSError:  # A closed GUI must not interrupt pip or rollback.
+        pass
+
+
+def _stage(key):
+    if _events is None:
+        print(_STAGES[key], flush=True)
+    else:
+        _send(key)
+
+
+def offline_requested():
+    return any(os.getenv(key) == '1' for key in ('HIGHLIGHT_OFFLINE', 'HF_HUB_OFFLINE'))
+
+
+class InstallError(RuntimeError):
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(_ERRORS[reason])
+
+
+def _reason(exc):
+    if isinstance(exc, InstallError):
+        return exc.reason
+    cause = exc.__cause__ or exc
+    if isinstance(cause, OSError) and cause.errno == errno.ENOSPC:
+        return 'space'
+    if isinstance(cause, PermissionError):
+        return 'access'
+    if isinstance(cause, FileExistsError):
+        return 'exists'
+    if isinstance(cause, FileNotFoundError):
+        return 'cache'
+    if isinstance(cause, (ConnectionError, TimeoutError, ssl.SSLError, http.client.HTTPException)) or (
+            isinstance(exc, RuntimeError) and isinstance(cause, OSError)):
+        return 'network'
+    if isinstance(cause, ValueError):
+        return 'verify'
+    if isinstance(cause, subprocess.SubprocessError):
+        return 'subprocess'
+    return 'other'
+
+
+def safe_error(exc):
+    return 'PyTorch 运行库安装失败：' + _ERRORS[_reason(exc)] + '。请在「设置 → 通用 → 本地模型」重试。'
 
 
 # Release lock: SHA-256 and files.pythonhosted.org/packages/ paths from PyPI.
@@ -141,6 +212,12 @@ def _require_new(path):
         raise FileExistsError(f'{path} 已存在，不覆盖或混装。请先备份并移开，或换用新的安装目录。')
 
 
+def _outside_workers(home, *paths):
+    if any(p.is_relative_to(home / d) for p in paths
+           for d in ('.venv-wemm', '.venv-transnet', '.ai-cuda', '.ai-cuda-ready')):
+        raise ValueError('数据和离线包不能位于独立环境内。')
+
+
 def _env(tmp, offline):
     # Empty temporary HOME keeps pip, urllib and the backend away from user
     # settings, netrc, keyrings, proxies, caches and alternative package feeds.
@@ -152,8 +229,9 @@ def _env(tmp, offline):
                HF_HUB_OFFLINE='1', CUDA_CACHE_DISABLE='1', OPENBLAS_NUM_THREADS='1')
     if offline:
         env['PIP_NO_INDEX'] = '1'
-    if 'CUDA_VISIBLE_DEVICES' in os.environ:
-        env['CUDA_VISIBLE_DEVICES'] = os.environ['CUDA_VISIBLE_DEVICES']
+    for key in ('CUDA_VISIBLE_DEVICES', 'CUDA_DEVICE_ORDER'):
+        if key in os.environ:
+            env[key] = os.environ[key]
     return env
 
 
@@ -257,13 +335,15 @@ def _minimal_venv(path):
 
 
 @contextmanager
-def _venv(path, env):
+def _venv(path, env, *, installing=False):
     # Console scripts contain absolute paths. Create in place and only roll
     # back the newly owned inode if an exception/interrupt leaves it unfinished.
     _require_new(_safe(path))
     path.mkdir(mode=0o700)
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        if installing:
+            (path / '.installing').touch(exist_ok=False)
         if importlib.util.find_spec('venv') is None:
             _minimal_venv(path)
         else:
@@ -324,6 +404,9 @@ def _defaults(python, home, runtime_root):
     site = python.parents[1] / 'lib/python3.12/site-packages'
     with (site / 'highlight_roots.pth').open('x', encoding='ascii') as out:
         for key, path in [('HIGHLIGHT_HOME', home), ('HIGHLIGHT_RUNTIME_ROOT', runtime_root)]:
+            if (key == 'HIGHLIGHT_RUNTIME_ROOT' and 'HIGHLIGHT_WEMM_PYTHON' in os.environ
+                    and key not in os.environ):
+                continue
             print(f'import os; os.environ.setdefault({key!r}, {ascii(str(path))})', file=out)
 
 
@@ -370,45 +453,298 @@ def can_install_ai():
     if not _managed_linux() or 'HIGHLIGHT_WEMM_PYTHON' in os.environ:
         return False
     try:
+        _platform()
         _safe(Path(os.environ['HIGHLIGHT_RUNTIME_ROOT']))
         home = _safe(data_root())
-        return not any(os.path.lexists(home / d) for d in ('.venv-wemm', '.venv-transnet'))
-    except (ValueError, OSError):
+        return not any(os.path.lexists(home / d) for d in ('.venv-wemm', '.venv-transnet')) and not ai_busy()
+    except (ValueError, RuntimeError, OSError):
         return False
 
 
 def transnet_python():
     """Detect the isolated worker without executing its Python or importing torch."""
-    if not _managed_linux():
+    if sys.platform != 'linux' or os.getenv('HIGHLIGHT_PORTABLE') == '1':
         return None
+    home = _active_home(data_root())
+    if not _managed_linux():
+        # A pip-installed bootstrap can precede entrypoint initialization. Only
+        # infer the default root for a verified pair, never a legacy lone venv.
+        if 'HIGHLIGHT_RUNTIME_ROOT' in os.environ or 'HIGHLIGHT_WEMM_PYTHON' in os.environ:
+            return None
+        try:
+            _verified_mode(home)
+        except (OSError, RuntimeError, ValueError, StartupError):
+            return None
+    return _transnet_at(home)
+
+
+def _transnet_at(home):
     from importlib.machinery import PathFinder
     try:
-        root = _safe(data_root() / '.venv-transnet')
+        root = _safe(home / '.venv-transnet')
         python = _safe(root / 'bin') / 'python'  # venv symlink; do not resolve it
         site = _safe(root / 'lib/python3.12/site-packages')
-        if (not python.is_file() or not os.access(python, os.X_OK)
-                or not _safe(root / 'pyvenv.cfg').is_file() or (root / '.installing').exists()):
+        if (not python.is_file() or not os.access(python, os.X_OK) or not python.stat().st_size
+                or not _safe(root / 'pyvenv.cfg').is_file() or os.path.lexists(root / '.installing')):
             return None
-        if all(PathFinder.find_spec(name, [str(site)]) is not None
-               for name in ('torch', 'transnetv2_pytorch', 'ffmpeg', 'numpy', 'tqdm')):
-            return python
+        for name in ('torch', 'transnetv2_pytorch', 'ffmpeg', 'numpy', 'tqdm'):
+            spec = PathFinder.find_spec(name, [str(site)])
+            if not spec or not spec.origin or not _safe(Path(spec.origin)).is_file():
+                return None
+        return python
     except (OSError, ImportError, ValueError):
         pass
     return None
 
 
 @contextmanager
-def _ai_lock(home):
+def _ai_lock(home, *, probe=False):
     import fcntl
-    fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    if sys.platform == 'darwin':
+        # Some Mac filesystems do not support flock on a directory.
+        flags = os.O_RDONLY if probe else os.O_RDWR | os.O_CREAT
+        fd = os.open(home / '.wemm-lock', flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    else:
+        fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        if sys.platform == 'darwin' and not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError('运行库安装锁异常。')
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, (fcntl.LOCK_SH if probe else fcntl.LOCK_EX) | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise RuntimeError('已有进程正在安装本地 AI 运行库。') from None
+            raise InstallError('exists') from None
         yield
     finally:
         os.close(fd)
+
+
+def ai_busy():
+    """Observe another installer without creating a lock or touching a venv."""
+    from .native_bundle import _safe as safe_home
+    home = safe_home(data_root())
+    if sys.platform == 'win32':
+        import _winapi
+        from .win_media import _open
+        # A live O_TEMPORARY lock denies the read-only sharing mode. A
+        # leftover ordinary file must neither be removed nor waited on forever.
+        try:
+            _winapi.CloseHandle(_open(home / '.wemm-installing', folder=False))
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            if exc.winerror == 32:  # ERROR_SHARING_VIOLATION
+                return True
+            raise
+        raise InstallError('exists')
+    try:
+        with _ai_lock(home, probe=True):
+            return False
+    except FileNotFoundError:
+        return False
+    except InstallError:
+        return True
+
+
+def ai_state():
+    """A Python executable alone is not evidence of a completed installation."""
+    if os.getenv('HIGHLIGHT_PORTABLE') == '1' or 'HIGHLIGHT_WEMM_PYTHON' in os.environ:
+        return 'external'
+    if ai_busy():
+        return 'busy'
+    state = _worker_state(_active_home(data_root()))
+    if state == 'ready' and sys.platform == 'linux' and transnet_python() is None:
+        return 'incomplete'
+    return state
+
+
+def _worker_state(home):
+    from .native_bundle import _safe as safe_path
+    root = safe_path(home / '.venv-wemm')
+    if os.path.lexists(root / '.installing'):
+        return 'incomplete'
+    if not os.path.lexists(root):
+        return 'missing'
+    if not safe_path(root / '.highlight-verified').is_file():
+        return 'existing'  # Older and user-built environments stay untouched.
+    python = _wemm_at(home)
+    safe_path(python.parent)
+    if sys.platform == 'win32':
+        safe_path(python)
+    site = root / ('Lib/site-packages' if sys.platform == 'win32' else 'lib/python3.12/site-packages')
+    if (not python.is_file() or not os.access(python, os.X_OK) or not python.stat().st_size
+            or (sys.platform == 'darwin' and not python.resolve().is_relative_to(root))
+            or any(not safe_path(site / pkg / '__init__.py').is_file()
+                   for pkg in ('torch', 'torchvision', 'transformers', 'safetensors', 'av'))):
+        return 'incomplete'
+    return 'ready'
+
+
+def _torch_mode(root):
+    # Old .highlight-verified files are empty. Read only the directory names
+    # of the locked packages, never import torch or run the existing interpreter.
+    from .native_bundle import _safe as safe
+    site = safe(root / ('Lib/site-packages' if sys.platform == 'win32' else 'lib/python3.12/site-packages'))
+
+    def unique_info(name):
+        infos = list(site.glob(f'{name}-*.dist-info', case_sensitive=False))
+        if len(infos) != 1 or not safe(infos[0]).is_dir():
+            raise InstallError('verify')
+        return infos[0].name
+
+    if sys.platform == 'darwin':
+        # The conda package is called pytorch; the Python distribution is
+        # torch. Use the same untagged pins as the native install probe.
+        from .native_bundle import _plan
+        pins = dict(pin.split('==') for pin in _plan('darwin', 'cpu')[2])
+        for name in ('torch', 'torchvision'):
+            if name not in pins or unique_info(name) != f'{name}-{pins[name]}.dist-info':
+                raise InstallError('verify')
+        return 'cpu'
+    info = unique_info('torch')
+    tag = 'cu128' if sys.platform == 'win32' else 'cu129'
+    for mode, build in (('cpu', 'cpu'), ('cuda', tag)):
+        if info == f'torch-2.10.0+{build}.dist-info':
+            return mode
+    raise InstallError('verify')
+
+
+def _verified_mode(home):
+    if _worker_state(home) != 'ready':
+        raise InstallError('verify')
+    from .native_bundle import _safe as safe
+    root = home / '.venv-wemm'
+    if sys.platform != 'darwin' and not safe(root / 'pyvenv.cfg').is_file():
+        raise InstallError('verify')
+    mode = _torch_mode(root)
+    if sys.platform == 'linux':
+        other = _transnet_at(home)
+        if other is None or _torch_mode(other.parents[1]) != mode:
+            raise InstallError('verify')
+        for python in (_wemm_at(home), other):
+            # Linux venv normally links to the creating base Python.
+            if python.is_symlink() and not python.samefile(sys._base_executable):
+                raise InstallError('verify')
+    return mode
+
+
+def _active_home(home):
+    """Select a committed pair without probing hardware, including on CPU-only hosts."""
+    if (sys.platform not in ('win32', 'linux') or os.getenv('HIGHLIGHT_PORTABLE') == '1'
+            or 'HIGHLIGHT_WEMM_PYTHON' in os.environ):
+        return home
+    from .native_bundle import _safe as safe
+    try:
+        receipt = safe(home / '.ai-cuda-ready')
+        if receipt.is_file():
+            slot = safe(home / '.ai-cuda')
+            verified = safe(slot / '.venv-wemm/.highlight-verified')
+            if (receipt.samefile(verified) and not os.path.lexists(slot / '.wemm-installing')
+                    and _verified_mode(home) == 'cpu' and _verified_mode(slot) == 'cuda'):
+                return slot
+    except (OSError, RuntimeError, ValueError, StartupError):
+        pass  # A broken optional upgrade must never break the primary worker.
+    return home
+
+
+def _reuse_or_upgrade(home, *, offline, bundle, requested='auto'):
+    from . import native_bundle as native
+    safe = native._safe
+    runtime = safe(Path(os.environ.get('HIGHLIGHT_RUNTIME_ROOT', home)))
+    cache = safe(Path(bundle).expanduser().absolute() if bundle is not None else home / 'offline')
+    _outside_workers(home, runtime, cache)
+    with ExitStack() as stack:
+        native._directory(stack, home, create=True)
+        stack.enter_context(native._install_lock(home))
+        current = _verified_mode(_active_home(home))
+        if requested != 'auto':
+            if current != requested:
+                raise InstallError('exists')
+            return current
+        if current == 'cuda':
+            return 'cuda'  # The locked CUDA wheel also supports CPU inference.
+        if sys.platform == 'darwin':
+            return 'cpu'
+        with tempfile.TemporaryDirectory(dir=home, prefix='.bootstrap-') as tmp:
+            env = native._env(Path(tmp)) if sys.platform == 'win32' else _env(Path(tmp), offline)
+            if not _cuda(env):
+                return 'cpu'
+
+        # Venv paths are embedded in scripts. Install at the final location
+        # under its own lock, but only publish from this parent after success.
+        slot = safe(home / '.ai-cuda')
+        receipt = safe(home / '.ai-cuda-ready')
+        _require_new(receipt)
+        _require_new(slot)
+        slot.mkdir(mode=0o700)
+        original = slot.lstat()
+        try:
+            with ExitStack() as pins:
+                native._directory(pins, slot, create=False)
+                mode = _isolated('cuda', offline, cache, _print_stage, target_home=slot)
+                if (mode != 'cuda' or not os.path.samestat(original, safe(slot).lstat())
+                        or os.path.lexists(slot / '.wemm-installing')
+                        or _verified_mode(slot) != 'cuda' or _verified_mode(home) != 'cpu'):
+                    raise InstallError('verify')
+                # Atomic, exclusive, and bound to this worker's actual marker.
+                os.link(safe(slot / '.venv-wemm/.highlight-verified'), safe(receipt))
+        except BaseException:
+            try:
+                if os.path.samestat(original, safe(slot).lstat()):
+                    slot.rmdir()  # Empty after normal child rollback; never recurse.
+            except (OSError, ValueError, StartupError):
+                pass
+            raise
+    return 'cuda'
+
+
+def _print_stage(text):
+    print(text, flush=True)
+
+
+def _ensure_ai(mode, *, offline, bundle, progress=None):
+    """Install if missing; only auto may upgrade an existing verified worker."""
+    from . import native_bundle as native
+    if os.getenv('HIGHLIGHT_PORTABLE') == '1' or 'HIGHLIGHT_WEMM_PYTHON' in os.environ:
+        raise InstallError('exists')
+    if sys.platform == 'linux':
+        _platform()
+        home = native._safe(data_root())
+    else:
+        home, _ = native._roots()
+    if ai_busy():
+        raise InstallError('exists')
+    state = _worker_state(home)
+    if state == 'missing':
+        if sys.platform == 'linux':
+            _require_new(home / '.venv-transnet')
+        return install_ai(mode, offline=offline, bundle=bundle, progress=progress)
+    if state != 'ready':
+        raise InstallError('exists' if state == 'existing' else 'verify')
+    return _reuse_or_upgrade(home, offline=offline, bundle=bundle, requested=mode)
+
+
+def prepare_initial_ai(mode='auto', *, offline=False, bundle=None, prepare_only=False, required=False):
+    """Full source installs require a usable worker; optional callers may skip conflicts."""
+    if required:
+        offline = offline or offline_requested()
+    if (mode == 'editor-only' or os.getenv('HIGHLIGHT_PORTABLE') == '1'
+            or 'HIGHLIGHT_WEMM_PYTHON' in os.environ
+            or (mode == 'auto' and os.getenv('HIGHLIGHT_AUTO_RUNTIME') == '0')
+            or (offline_requested() and not offline)):
+        print('已跳过自动准备 PyTorch，未修改独立环境。')
+        return 'editor-only'
+    if prepare_only:
+        return _install(mode, offline=offline, bundle=bundle, prepare_only=True)
+    os.environ.setdefault('HIGHLIGHT_RUNTIME_ROOT', str(data_root()))
+    if not can_install_ai():
+        state = ai_state()
+        if state == 'ready' and (mode == 'auto' or required):
+            return _ensure_ai(mode, offline=offline, bundle=bundle, progress=_print_stage)
+        if required:
+            raise InstallError('verify' if state == 'incomplete' else 'exists')
+        print('已有安装目录或不适用，未修改独立环境。')
+        return 'editor-only'
+    return install_ai(mode, offline=offline, bundle=bundle, progress=_print_stage)
 
 
 def _install(mode, *, offline, bundle, source=None, prepare_only=False):
@@ -422,15 +758,26 @@ def _install(mode, *, offline, bundle, source=None, prepare_only=False):
     if sys.platform == 'win32':
         raise RuntimeError('Windows 请用 pip 安装编辑器，再用 python -m highlight_agent.bootstrap 安装 AI。')
     system = _platform()
-    if system == 'darwin':
-        if mode == 'cuda' or (not source and not prepare_only):
-            raise RuntimeError('Intel Mac 不支持 CUDA。安装编辑器后请用 python -m highlight_agent.bootstrap --cpu。')
-        mode = 'editor-only'
+    if system == 'darwin' and (mode == 'cuda' or (not source and not prepare_only)):
+        raise RuntimeError('Intel Mac 仅支持原生 CPU 运行库。')
     home = _safe(data_root())
     runtime = _safe(Path(os.environ.get('HIGHLIGHT_RUNTIME_ROOT', home)))
     cache = _safe(Path(bundle).expanduser().absolute() if bundle is not None else home / 'offline')
+    _outside_workers(home, runtime, cache)
+    if source and mode != 'editor-only':
+        # A source editor and its optional AI environment are separate
+        # transactions. A runtime failure must not remove a working editor.
+        _install('editor-only', offline=offline, bundle=cache, source=source, prepare_only=prepare_only)
+        if (prepare_only and system == 'darwin' and offline and mode == 'auto'
+                and not (cache / 'wemm-osx-64').is_dir()):
+            print('离线包仅含编辑器，已跳过 PyTorch。')
+            return 'editor-only'
+        return prepare_initial_ai(mode, offline=offline, bundle=cache, prepare_only=prepare_only,
+                                  required=not prepare_only)
     ai = mode != 'editor-only'
     if ai:
+        if os.getenv('HIGHLIGHT_PORTABLE') == '1' or 'HIGHLIGHT_WEMM_PYTHON' in os.environ:
+            raise RuntimeError('便携版或外置解释器模式下不安装独立运行库。')
         from . import ai_bundle as backend
     worker_dir = home / '.venv-wemm'
     editor_dir = source / '.venv' if source else home / '.venv-transnet'
@@ -441,50 +788,118 @@ def _install(mode, *, offline, bundle, source=None, prepare_only=False):
                 raise ValueError('数据、运行库和离线包不能位于虚拟环境内。')
     if offline and not cache.is_dir():
         raise FileNotFoundError(f'离线包目录不存在：{cache}，未联网。')
-    from .media_tools import private_dir, StartupError
+    from .media_tools import private_dir
     try:
         private_dir(home)
     except StartupError as exc:
         raise RuntimeError(str(exc)) from exc
-    print(f'依赖包：{cache}', flush=True)
     with tempfile.TemporaryDirectory(dir=home, prefix='.bootstrap-') as scratch, ExitStack() as stack:
         if ai and not prepare_only:
             stack.enter_context(_ai_lock(home))
+            _require_new(editor_dir)
+            _require_new(worker_dir)
         env = _env(Path(scratch), offline)
+        if ai:
+            _stage('select')
         pip, wheels = _wheels(cache, system, offline, editor=bool(source or prepare_only))
         if ai:
             if mode == 'auto':
                 mode = 'cuda' if _cuda(env) else 'cpu'
-            print(f'准备 {mode.upper()} 运行库（含智能镜头切），不下载 WeMM 和 ViCLIP 权重。', flush=True)
+            _stage(mode)
             result = backend.prepare(mode=mode, cache=cache, offline=offline, pip=pip, env=env)
             if result != mode:
                 raise RuntimeError('AI 运行库模式与所选安装模式不符。')
         if prepare_only:
             return mode
-        editor = stack.enter_context(_venv(editor_dir, env))
-        if ai and not source:
-            (editor_dir / '.installing').touch(exist_ok=False)
+        editor = stack.enter_context(_venv(editor_dir, env, installing=ai))
         if source:
             _install_editor(source, editor, env, pip, wheels)
         _defaults(editor, home, runtime)
         if ai:
-            worker = stack.enter_context(_venv(worker_dir, env))
+            _stage('install')
+            worker = stack.enter_context(_venv(worker_dir, env, installing=True))
+            created = [(p, p.lstat()) for p in (editor_dir, worker_dir)]
             _defaults(worker, home, runtime)
             backend.install(mode=mode, cache=cache, pip=pip, env=env, editor=editor,
                             worker=worker, runtime_root=runtime)
-            if not source:
-                (editor_dir / '.installing').unlink()
+            _stage('verify')
+            probe_env = dict(env, CUDA_VISIBLE_DEVICES='', TORCH_COMPILE_DISABLE='1',
+                             TORCH_DEVICE_BACKEND_AUTOLOAD='0', HF_HUB_DISABLE_TELEMETRY='1')
+            _run(editor, probe_env, '-c', 'import torch, ffmpeg, numpy, tqdm, transnetv2_pytorch')
+            _run(worker, probe_env, '-c', 'import torch, torchvision, av, scipy, soundfile, psutil, accelerate; '
+                 'from transformers import AutoModelForImageTextToText, AutoProcessor')
+            if not all(os.path.samestat(info, path.lstat()) for path, info in created):
+                raise ValueError('独立环境目录已更换。')
+            (worker_dir / '.highlight-verified').touch(exist_ok=False)
+            (editor_dir / '.installing').unlink()
+            (worker_dir / '.installing').unlink()
     return mode
 
 
-def install_ai(mode='auto', *, offline=False, bundle=None):
+def _installer_main():
+    # This runs ONLY inside a fresh interpreter. Keep a private, non-inherited
+    # status pipe. Even nested pip/micromamba processes get null stdio.
+    global _events
+    _events = os.dup(1)
+    os.dup2(2, 1)
+    try:
+        mode = install_ai(sys.argv[2], offline=sys.argv[3] == '1', bundle=sys.argv[4] or None)
+    except Exception as exc:
+        _send('error:' + _reason(exc))
+        return 1
+    _send('done:' + mode)
+    return 0
+
+
+def _isolated(mode, offline, bundle, progress, *, target_home=None):
+    # Do not redirect the editor's global stdout/stderr, even temporarily.
+    # The installer owns all temporary paths and the cross-process lock, so
+    # quitting the editor does not abandon a half-written environment.
+    package = Path(__file__).resolve().parents[1]
+    args = [sys.executable, '-IB', '-X', 'utf8', '-c',
+            'import sys; sys.path.insert(0,sys.argv[1]); '
+            'from highlight_agent.bootstrap import _installer_main; raise SystemExit(_installer_main())',
+            package, mode, '1' if offline else '0', str(Path(bundle).expanduser().absolute()) if bundle else '']
+    home = str(target_home or data_root())
+    env = {key: os.environ[key] for key in ('SystemRoot', 'WINDIR', 'SystemDrive', 'PROCESSOR_ARCHITECTURE',
+                                          'CUDA_VISIBLE_DEVICES', 'CUDA_DEVICE_ORDER',
+                                          'HIGHLIGHT_RUNTIME_ROOT', 'HIGHLIGHT_PORTABLE', 'HIGHLIGHT_WEMM_PYTHON')
+           if key in os.environ}
+    if target_home is not None:
+        env.setdefault('HIGHLIGHT_RUNTIME_ROOT', str(data_root()))
+    env.update(HIGHLIGHT_HOME=home, HOME=home, USERPROFILE=home, LANG='C.UTF-8', PATH=os.defpath)
+    if sys.platform == 'win32':
+        env['PATH'] = str(Path(env['SystemRoot']) / 'System32')
+    result, reason = None, 'subprocess'
+    with subprocess.Popen(args, cwd=package, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, close_fds=True, start_new_session=os.name == 'posix',
+                          creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)) as proc:
+        for line in proc.stdout:
+            key = line.strip().decode('ascii', 'replace')
+            if key in _STAGES:
+                progress(_STAGES[key])
+            elif key in ('done:cpu', 'done:cuda'):
+                result = key[5:]
+            elif key.startswith('error:') and key[6:] in _ERRORS:
+                reason = key[6:]
+        if proc.wait() or result is None:
+            raise InstallError(reason)
+    return result
+
+
+def install_ai(mode='auto', *, offline=False, bundle=None, progress=None):
     """Prepare isolated local AI dependencies, without changing the editor.
 
-    Call synchronously from a background job after explicit user consent.
+    With a progress sink, run in a separate, quiet installer process.
     Returns 'cpu' or 'cuda'; propagates installation errors. Never fetches weights.
     """
     if mode not in ('auto', 'cpu', 'cuda'):
         raise ValueError('请选择 auto、cpu 或 cuda。')
+    if os.getenv('HIGHLIGHT_PORTABLE') == '1' or 'HIGHLIGHT_WEMM_PYTHON' in os.environ:
+        raise RuntimeError('便携版或外置解释器模式下不安装独立运行库。')
+    offline = offline or offline_requested()
+    if progress is not None:
+        return _isolated(mode, offline, bundle, progress)
     return _install(mode, offline=offline, bundle=bundle)
 
 
@@ -494,7 +909,7 @@ def main(argv=None, *, source=None):
                      '可选：为已安装的编辑器准备独立 AI 运行库，不重装当前环境。') +
                     '不下载 WeMM 和 ViCLIP 权重。Windows 自动选择 CUDA 12.8 / CPU，Linux 选择 CUDA 12.9 / CPU，Intel Mac 使用 CPU。', allow_abbrev=False)
     modes = parser.add_mutually_exclusive_group()
-    for mode, message in [('auto', '自动检测兼容驱动和可见的 BF16 显卡'), ('cpu', '使用 CPU 运行库'),
+    for mode, message in [('auto', '按兼容驱动和可见显卡选择版本；加装显卡后可再次执行'), ('cpu', '使用 CPU 运行库'),
                           ('cuda', '指定 CUDA 运行库，Windows 12.8、Linux 12.9，也可使用 CPU'),
                           ('editor-only', '仅编辑器，跳过 AI；已装软件仅准备离线包')]:
         modes.add_argument('--' + mode, dest='mode', action='store_const', const=mode, help=message)
@@ -505,13 +920,17 @@ def main(argv=None, *, source=None):
     mode = args.mode or 'auto'
     prepare_only = args.prepare_only or (not source and mode == 'editor-only')
     try:
-        mode = _install(mode, offline=args.offline, bundle=args.bundle,
-                        source=source, prepare_only=prepare_only)
+        offline = args.offline or offline_requested()
+        if not source and not prepare_only:
+            mode = _ensure_ai(mode, offline=offline, bundle=args.bundle)
+        else:
+            mode = _install(mode, offline=offline, bundle=args.bundle,
+                            source=source, prepare_only=prepare_only)
     except KeyboardInterrupt:
         print('已取消。', file=sys.stderr)
         return 130
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, ImportError) as exc:
-        print(f'安装停止：{exc}', file=sys.stderr)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, ImportError, StartupError) as exc:
+        print('安装停止：' + _ERRORS[_reason(exc)] + '。', file=sys.stderr)
         return 1
     if prepare_only:
         print(f'已校验本机依赖包（{mode}）。请连同同版源码保存，重装时指定 --offline 和相同模式。')
@@ -521,7 +940,7 @@ def main(argv=None, *, source=None):
             print('启动编辑器：', shlex.quote(str(commands / 'highlight-agent')))
             print('命令行帮助：', shlex.quote(str(commands / 'highlight')), '--help')
         if mode != 'editor-only':
-            print(f'{mode.upper()} 运行库已安装。请重启编辑器，按需在「设置 → 通用 → 本地模型」下载权重。')
+            print(f'{mode.upper()} 运行库已就绪。请重启编辑器，按需在「设置 → 通用 → 本地模型」下载权重。')
     return 0
 
 

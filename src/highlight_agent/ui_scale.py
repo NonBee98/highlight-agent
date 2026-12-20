@@ -1,7 +1,7 @@
-"""Keep the editor's 125% desktop design in ordinary viewport CSS coordinates.
+"""Compose the responsive workspace with the editor's scalable component styles.
 
-Only the editor stylesheet is converted. In particular, dimensions measured by
-Gradio and the timeline in JS, percentages and viewport units stay in CSS pixels.
+The workspace and its splitters use viewport CSS pixels. Dialogs, ruler labels,
+hover previews and playhead sizing still share the original JS sizing reference.
 """
 
 import json
@@ -19,8 +19,9 @@ let nleUiScale = 1;
 (function () {
   const w = window, root = document.documentElement;
   if (!root || !root.dataset || w.top !== w || !w.visualViewport || !w.addEventListener) return;
+  // Window chrome cannot indicate page zoom in mobile browsers or webviews.
   const ua = w.navigator?.userAgent || '';
-  if (!/\b(?:Chrome|Chromium)\//.test(ua) || /Mobile|Android|Electron|\bwv\b/i.test(ua)
+  if (!ua || /Mobile|Android|Electron|\bwv\b/i.test(ua)
       || w.navigator.userAgentData?.mobile || !w.CSS?.supports?.('selector(&)')) return;
 
   const steps = __STEPS__, reference = __REFERENCE__;
@@ -202,8 +203,11 @@ def _design_css(css: str) -> str:
 
 def with_ui_scale(js: str, css: str) -> tuple[str, str]:
     """Compose once after all release-specific gallery, dialog and project assets."""
+    from .desktop_layout import DESKTOP_CSS
+    from .workspace_split import SPLIT_JS, SPLIT_CSS
+
     setup = _SETUP.replace('__STEPS__', json.dumps(_STEPS)).replace('__REFERENCE__', str(_REFERENCE))
     units = ''.join(f'{_page_selector(step)}{{--nle-ui:{_REFERENCE / step:.12g};}}\n'
                     for step in _STEPS if step != _REFERENCE)
-    return (';(function () {\n' + setup + js + '\n})();\n',
-            units + _theme_css() + _design_css(css + _EXTRA_CSS))
+    return (';(function () {\n' + setup + js + '\n' + SPLIT_JS + '\n})();\n',
+            units + _theme_css() + _design_css(css + _EXTRA_CSS) + DESKTOP_CSS + '\n' + SPLIT_CSS)

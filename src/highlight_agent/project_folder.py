@@ -24,7 +24,7 @@ try {
   $d.RootFolder = [Environment+SpecialFolder]::Desktop
   $d.SelectedPath = $start
   $d.ShowNewFolderButton = $true
-  $d.Description = '选择视频、EDL 或项目所在的文件夹'
+  $d.Description = '选择视频、剪辑表或项目所在的文件夹'
   # A transparent, active owner keeps only this picker above ordinary windows.
   $owner = New-Object System.Windows.Forms.Form
   try {
@@ -49,7 +49,7 @@ try {
 _MAC_SCRIPT = """
 try
     activate
-    set selectedFolder to choose folder with prompt "选择视频、EDL 或项目所在的文件夹"
+    set selectedFolder to choose folder with prompt "选择视频、剪辑表或项目所在的文件夹"
     return "OK:" & (POSIX path of selectedFolder)
 on error number -128
     return "CANCEL"

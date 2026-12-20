@@ -1,4 +1,4 @@
-"""Explicitly requested native WeMM/ViCLIP worker. No model or editor downloads."""
+"""Isolated native WeMM/ViCLIP worker. No model or editor downloads."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import os
@@ -44,15 +44,15 @@ def _roots():
     home = _safe(data_root())
     runtime = _safe(Path(os.environ.get('HIGHLIGHT_RUNTIME_ROOT', home)))
     worker = home / '.venv-wemm'
-    if runtime.is_relative_to(worker):
-        raise ValueError('模型目录不能位于虚拟环境内。')
+    boot._outside_workers(home, runtime)
     return home, worker
 
 
 def available():
     try:
         home, worker = _roots()
-        return not os.path.lexists(worker) and not os.path.lexists(home / '.wemm-installing')
+        return (not os.path.lexists(worker) and not os.path.lexists(home / '.wemm-installing')
+                and not boot.ai_busy())
     except (ValueError, RuntimeError, OSError, StartupError):
         return False
 
@@ -166,7 +166,9 @@ def _worker(root, tmp, env, files, conda):
     # against an existing prefix, even if another installer won the race.
     boot._require_new(root)
     if conda:
+        boot._stage('conda')
         staged = _conda_prefix(tmp, root, env, files, conda)
+        (staged / '.installing').touch(exist_ok=False)
         original = staged.lstat()
         boot._require_new(root)
         staged.rename(root)
@@ -177,12 +179,18 @@ def _worker(root, tmp, env, files, conda):
         with ExitStack() as pins:
             _directory(pins, root, create=False)
             if not conda:
+                (root / '.installing').touch(exist_ok=False)
                 boot._run(sys.executable, env, '-m', 'venv', '--without-pip', '--copies', root)
             python = root / ('bin/python' if conda else 'Scripts/python.exe')
             if not python.resolve(strict=True).is_relative_to(root.resolve()):
                 raise ValueError('独立解释器路径无效。')
             boot._run(python, env, '-c', _PREFIX, root)
             yield python
+            # Publish readiness only after pip check and the isolated import probe.
+            if not os.path.samestat(original, root.lstat()):
+                raise ValueError('独立环境目录已更换。')
+            (root / '.highlight-verified').touch(exist_ok=False)
+            (root / '.installing').unlink()
     except BaseException:
         if os.path.lexists(root) and os.path.samestat(original, root.lstat()):
             shutil.rmtree(root)
@@ -214,6 +222,7 @@ from transformers import AutoModelForImageTextToText, AutoProcessor
 
 
 def _install_wheels(python, env, files, records, pins):
+    boot._stage('install')
     if sys.platform == 'win32':
         record = boot._PIP.strip()
         pip = Path(env['TMPDIR']) / files[record].name
@@ -227,6 +236,7 @@ def _install_wheels(python, env, files, records, pins):
     boot._run(python, env, *runner, '--isolated', '--no-cache-dir', '--disable-pip-version-check',
               'install', '--no-index', '--no-deps', '--ignore-installed', '--require-hashes',
               '--only-binary=:all:', '--no-compile', '--quiet', *urls)
+    boot._stage('verify')
     boot._run(python, env, '-m', 'pip', '--isolated', '--disable-pip-version-check', 'check')
     boot._run(python, dict(env, CUDA_VISIBLE_DEVICES=''), '-c', _PROBE, *pins)
 
@@ -242,8 +252,7 @@ def _install(mode, *, offline, bundle, prepare_only):
     home, root = _roots()
     cache = _safe(Path(bundle).expanduser().absolute() if bundle is not None else home / 'offline')
     folder = _safe(cache / ('wemm-osx-64' if sys.platform == 'darwin' else 'wemm-win-amd64'))
-    if folder.is_relative_to(root):
-        raise ValueError('离线包不能位于虚拟环境内。')
+    boot._outside_workers(home, cache)
     if mode == 'cuda' and sys.platform == 'darwin':
         raise ValueError('Intel Mac 仅支持 CPU。')
     if not prepare_only:
@@ -256,10 +265,11 @@ def _install(mode, *, offline, bundle, prepare_only):
         _directory(stack, folder, create=not offline)
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=home, prefix='.bootstrap-')))
         env = _env(tmp)
+        boot._stage('select')
         if mode == 'auto':
             mode = 'cuda' if sys.platform == 'win32' and boot._cuda(env) else 'cpu'
         records, conda, pins = _plan(sys.platform, mode)
-        print(f'准备 WeMM 和 ViCLIP {mode.upper()} 运行库，不下载权重。依赖包：{folder}', flush=True)
+        boot._stage(mode)
         all_records = records + ([lock.MICROMAMBA, *conda] if conda else [])
         with ThreadPoolExecutor(max_workers=4) as pool:
             files = dict(zip(all_records, pool.map(lambda r: boot._wheel(folder, r, offline), all_records)))

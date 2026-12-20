@@ -11,6 +11,9 @@ prepare() {
     unset _PIP_RUNNING_IN_SUBPROCESS PIP_PYTHON PIP_TARGET PIP_PREFIX PIP_ROOT PIP_USER
     unset PIP_NO_BINARY PIP_REQUIREMENT PIP_NO_DEPS
     export PIP_CONFIG_FILE=/dev/null PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_ONLY_BINARY=:all:
+    if [[ ${HIGHLIGHT_OFFLINE:-} == 1 || ${HF_HUB_OFFLINE:-} == 1 ]]; then
+        export PIP_NO_INDEX=1
+    fi
     python=${PYTHON:-python3.12}
     if [[ -z ${PYTHON:-} ]] && ! command -v python3.12 >/dev/null; then python=python3; fi
     "$python" -IB -c 'import sys, venv; sys.exit(sys.version_info[:2] != (3, 12))' ||
@@ -67,7 +70,8 @@ pip_install() {
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     if [[ ${1:-} == --help ]]; then
-        printf '%s\n' '用法：bash scripts/install.sh  在仓库的全新 .venv 中安装基础剪辑器和 FFmpeg。'
+        printf '%s\n' '用法：bash scripts/install.sh  在全新 .venv 安装基础剪辑器和 FFmpeg，再准备独立 PyTorch 运行库。' \
+            '设置 HIGHLIGHT_AUTO_RUNTIME=0 可跳过自动准备。离线安装可用 python install.py --offline。'
         exit 0
     fi
     (( $# == 0 )) || fail '用法：bash scripts/install.sh'
@@ -80,6 +84,16 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     "$env_dir/bin/highlight-agent" --help >/dev/null
     "$env_dir/bin/highlight" --help >/dev/null
     trap - EXIT
+    # The verified editor is usable independently; never roll it back on
+    # runtime failure. The AI installer owns its own locks and rollback.
+    exec 9<&-
+    "$env_python" -IB -c 'from highlight_agent.bootstrap import prepare_initial_ai, safe_error
+try:
+    mode = prepare_initial_ai()
+except Exception as exc:
+    raise SystemExit(safe_error(exc) + "基础剪辑器已保留。")
+if mode != "editor-only":
+    print("独立 PyTorch " + mode.upper() + " 运行库已就绪。")'
     printf '基础安装完成，已包含 FFmpeg。直接运行：\n  %q\n  %q --help\n' \
         "$env_dir/bin/highlight-agent" "$env_dir/bin/highlight"
 fi

@@ -1182,6 +1182,37 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
     fileNotices.add(data.n);
     noteFile(data.message);
   }
+  // 模型信箱按会话递增，快任务可能只收到末帧；重挂、迟到帧不重复记。
+  var weightSeq = 0, weightPayload = '', weightDuringJob = [], weightLog = '', shownWeightError = null;
+  function receiveWeightNotices() {
+    // 矮屏时失败提示可能刚好在滚动区下方，只在首次出现时带出提示和官网入口。
+    var failure = q('#general_pop_wrap:not(.pop-hidden) #weight_note .weight-error');
+    if (failure !== shownWeightError) {
+      shownWeightError = failure;
+      if (failure && !document.activeElement?.matches?.('input, textarea'))
+        failure.closest('#weight_note').scrollIntoView({block:'nearest', inline:'nearest'});
+    }
+    var box = q('#weight_notice textarea, #weight_notice input'), log = q('#trace_log textarea');
+    if (!box || !log) return;
+    // 同时有剪辑任务全量刷新日志时，补回本次任务快照之后的模型消息。
+    if (weightLog && !log.value.startsWith(weightLog)) {
+      noteFile(weightDuringJob.join('\n'));
+      weightLog = log.value;
+    }
+    if (!window.NLE.logBusy) { weightDuringJob.length = 0; weightLog = ''; }
+    if (!box.value || box.value === weightPayload) return;
+    weightPayload = box.value;
+    var rows;
+    try { rows = JSON.parse(weightPayload); } catch (err) { return; }
+    if (!Array.isArray(rows)) return;
+    for (var row of rows) {
+      if (!Array.isArray(row) || !Number.isSafeInteger(row[0]) || row[0] <= weightSeq ||
+          typeof row[1] !== 'string' || !row[1].trim()) continue;
+      weightSeq = row[0];
+      noteFile(row[1]);
+      if (window.NLE.logBusy) { weightDuringJob.push(row[1]); weightLog = log.value; }
+    }
+  }
   // 只在点击时决定保存方式。取消/失败也保留明确结果，不能在回包时重开或改走下载。
   var edlTarget = null, pickingEdl = false;
   async function chooseEdlTarget() {
@@ -1190,9 +1221,9 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
     try {
       return {handle:await window.showSaveFilePicker({
         suggestedName:nleSrcBase() + '_clip.json',
-        types:[{description:'EDL JSON', accept:{'application/json':['.json']}}]})};
+        types:[{description:'剪辑表 JSON', accept:{'application/json':['.json']}}]})};
     } catch (err) {
-      noteFile(err.name === 'AbortError' ? '已取消保存 EDL。' : 'EDL 保存失败，请重试。');
+      noteFile(err.name === 'AbortError' ? '已取消保存剪辑表。' : '剪辑表保存失败，请重试。');
       return null;
     } finally { pickingEdl = false; }
   }
@@ -1210,14 +1241,14 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
         a.href = url;
         a.download = (payload.video || 'export').replace(/\.[^.]+$/, '') + '.json';
         a.click();
-        noteFile('EDL 已交给浏览器下载。');
+        noteFile('剪辑表已交给浏览器下载。');
         return;
       }
       var writer = await target.handle.createWritable();
       await writer.write(text);
       await writer.close();
-      noteFile('EDL 已保存。');
-    } catch (err) { noteFile('EDL 保存失败，请重试。'); }
+      noteFile('剪辑表已保存。');
+    } catch (err) { noteFile('剪辑表保存失败，请重试。'); }
   }
   document.addEventListener('click', function (e) {
     // 视频下载链接（监视器右上↧ 等）
@@ -1336,6 +1367,7 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
     window.NLE.logBusy = true;
     window.NLE.priorStage = q('#agent_prog .ag-prog-txt');
     window.NLE.priorText = window.NLE.priorStage && window.NLE.priorStage.textContent;
+    window.NLE.priorPercent = window.NLE.priorStage && window.NLE.priorStage.dataset.percent;
     busyTask = taskId;
     launchUntil = Date.now() + 5000;  // 提交失败、未出现 ⏳ 时也能自动释放
     setEditBusy(true);
@@ -1351,7 +1383,7 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
   }
   function processing() {
     var running = !!((transfer && transfer.rendering) || (projectOp && projectOp.rendering));
-    qa('button.btn-run, button.btn-gray-ghost, #assess_cfg_btn').forEach(function (b) {
+    qa('button.btn-run, button.btn-gray-ghost, button#render_btn, #assess_cfg_btn').forEach(function (b) {
       var active = (b.textContent || '').trim().indexOf('⏳') === 0;
       if (b.classList && b.classList.contains('nle-running') !== active) {
         b.classList.toggle('nle-running', active);
@@ -1400,8 +1432,8 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
   }
   document.addEventListener('click', function (e) {
     var run = e.target.closest && e.target.closest('button.btn-run');
-    var ghost = e.target.closest && e.target.closest('button.btn-gray-ghost');
-    if (ghost && (ghost.textContent || '').trim() === '渲染') run = ghost;
+    var button = e.target.closest && e.target.closest('button');
+    if (button && button.id === 'render_btn') run = button;
     if (run && e.isTrusted && !e.defaultPrevented && !run.disabled) {
       // 各处理入口共用一份启动锁；首帧前的连点也不能再交给 Gradio。
       if (frameWritePending() || processing()) {
@@ -1682,26 +1714,55 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
   // 所有按 id 的操作必须同时作用于全部同 id 元素，否则内层永远隐藏。
   var settingsOrigin = null;
   var settingsPanels = ['general_pop_wrap', 'prep_pop_wrap', 'route_pop_wrap', 'assess_pop_wrap'];
-  function popSet(id, show) {
+  // 只记住此浏览器手动选择的模型标识。读设置不写回，也不触发安装。
+  window.NLE.modelChoice = function (choice) {
+    var key = 'highlight-agent.weight-model.v1', choices = ['mobile', 'viclip', 'wemm'];
+    if (window.top !== window || !['localhost','127.0.0.1','[::1]'].includes(window.location?.hostname)) return null;
+    try {
+      if (arguments.length) {
+        if (choices.includes(choice)) window.localStorage.setItem(key, choice);
+      } else {
+        var saved = window.localStorage.getItem(key);
+        if (choices.includes(saved)) return saved;
+      }
+    } catch (_) {}  // 禁用本地存储时仍能正常检查和选择模型。
+    return null;
+  };
+  function showPopup(id, show) {
+    // Safari 点击按钮未必先转移焦点。先让当前数字框自然失焦，再隐藏面板。
+    var field = document.activeElement;
+    if (!show && settingsPanels.includes(id) && field?.closest?.('.pop-wrap')?.id === id &&
+        field.matches('input[type="number"], input[inputmode="decimal"], input[inputmode="numeric"], #undo_limit input'))
+      field.blur();
     document.querySelectorAll('#' + CSS.escape(id)).forEach(function (el) {
       el.classList.toggle('pop-hidden', !show);
     });
-    // 焦点留在原按钮会让空格再次点击它，关闭后续按键的隔离。
-    if (settingsPanels.includes(id)) {
-      if (show && id === 'general_pop_wrap') q('#weight_refresh')?.click();
-      var focus = show ? q('#' + id + ' .modal-head .modal-head') || q('#' + id + ' .modal-head')
-                       : settingsOrigin || q(id === 'general_pop_wrap' ? '#assess_cfg_btn' : '#' + id.replace('_pop_wrap', '_cfg_btn'));
-      if (!show) settingsOrigin = null;
-      if (focus) {
-        if (show) focus.tabIndex = -1;
-        focus.focus({preventScroll: true});
-      }
-    }
   }
-  function popToggle(id) {
+  function popSet(id, show, keyboard) {
+    showPopup(id, show);
+    if (!settingsPanels.includes(id)) return;
+    if (!show) {
+      if (keyboard) settingsOrigin?.focus({preventScroll:true});
+      settingsOrigin = null;
+      return;
+    }
+    if (id === 'general_pop_wrap') {
+      // Only a newly arriving failure may scroll the open panel, not an old receipt.
+      shownWeightError = q('#weight_note .weight-error');
+      q('#weight_refresh')?.click();
+    }
+    if (keyboard) q('#' + id + ' .settings-nav [aria-pressed="true"]')?.focus({preventScroll:true});
+    else if (settingsOrigin && document.activeElement === settingsOrigin) settingsOrigin.blur();
+    function resetTop() {
+      qa('#' + id + ':not(.pop-hidden) .modal-body').forEach(function (body) { body.scrollTop = 0; });
+    }
+    resetTop();
+    window.requestAnimationFrame?.(resetTop);
+  }
+  function popToggle(id, keyboard) {
     var els = document.querySelectorAll('#' + CSS.escape(id));
     if (!els.length) return;
-    popSet(id, els[0].classList.contains('pop-hidden'));
+    popSet(id, els[0].classList.contains('pop-hidden'), keyboard);
   }
   document.addEventListener('click', function (e) {
     var gear = e.target.closest &&
@@ -1713,7 +1774,7 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
         settingsOrigin = gear;
         // 设置总入口默认打开通用；旧页面尚未挂载通用面板时仍可使用原入口。
         popToggle(gear.id === 'assess_cfg_btn' && qa('#general_pop_wrap').length
-                  ? 'general_pop_wrap' : gear.id.replace('_cfg_btn', '_pop_wrap'));
+                  ? 'general_pop_wrap' : gear.id.replace('_cfg_btn', '_pop_wrap'), e.detail === 0);
       }
       return;
     }
@@ -1721,16 +1782,14 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
     if (tab && tab.closest('.settings-nav')) {
       var from = tab.closest('.pop-wrap'), to = tab.dataset.settings + '_pop_wrap';
       if (!from || from.id === to || !settingsPanels.includes(to) || !qa('#' + to).length) return;
-      qa('#' + CSS.escape(from.id)).forEach(function (el) { el.classList.toggle('pop-hidden', true); });
-      popSet(to, true);
-      var next = q('#' + to + ' .settings-nav [aria-pressed="true"]');
-      if (next) next.focus({preventScroll: true});
+      showPopup(from.id, false);
+      popSet(to, true, e.detail === 0);
       return;
     }
     var closeBtn = e.target.closest && e.target.closest('.pop-close');
     if (closeBtn) {
       var wc = closeBtn.closest('.pop-wrap');
-      if (wc && wc.id) popSet(wc.id, false);
+      if (wc && wc.id) popSet(wc.id, false, e.detail === 0);
       return;
     }
     var wrap = e.target.closest && e.target.closest('.pop-wrap');
@@ -2358,8 +2417,10 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
     if (popup) {
       if (e.key === 'Escape' && !e.isComposing) {
         // 展开的下拉先自行关闭；质量筛选的折叠栏也有 aria-expanded，但不应拦截 Esc。
-        if (!q('[role="combobox"][aria-expanded="true"], [aria-haspopup="listbox"][aria-expanded="true"]', popup))
-          popSet(popup.id, false);
+        if (!q('[role="combobox"][aria-expanded="true"], [aria-haspopup="listbox"][aria-expanded="true"]', popup)) {
+          if (settingsPanels.includes(popup.id)) { e.preventDefault(); e.stopImmediatePropagation(); }
+          popSet(popup.id, false, true);
+        }
       } else stepSettingRadio(e, popup);
       return;
     }
@@ -2432,7 +2493,7 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
         || !Array.isArray(edl) || !edl.length || busyNow || !!frameWritePending();
     if (v && !v.paused && !playingSlice) guardSelection(w, v);
     if (playingSlice) checkSlice(playingSlice, false);
-    if (!w) return;
+    if (!w) { receiveWeightNotices(); return; }
     // build83：倍率状态跨 gradio 重渲染/换源保持；按钮只显示倍率不常亮
     if (window.NLE.rate) {
       if (v && Math.abs((v.playbackRate || 1) - window.NLE.rate) > 0.01)
@@ -2488,14 +2549,23 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
     var stage = q('#agent_prog .ag-prog-txt'), status = q('.tl-progress-text', w);
     var assessing = q('#assess_cfg_btn.nle-running');
     var logEl = q('#trace_log textarea');
-    var live = stage && !assessing && (stage !== window.NLE.priorStage || stage.textContent !== window.NLE.priorText);
+    // 单片评估只在补模型时写入进度信箱；重挂的旧节点不代表新任务有进度。
+    var progressActive = assessing ? busyNow : running;
+    var live = stage && (stage.textContent !== window.NLE.priorText || stage.dataset.percent !== window.NLE.priorPercent
+                         || (!assessing && stage !== window.NLE.priorStage));
     var pct = live && stage.dataset.percent !== '' ? Number(stage.dataset.percent) : null;
     if (status) {
       var message = live ? stage.textContent : '准备处理…';
-      if (assessing) message = (logEl && logEl.value.split('\n').pop()) || '正在评估切片…';
-      if (transfer && transfer.rendering) message = transfer.writing ? '正在保存视频…' : '正在渲染所选轨道…';
-      if (projectOp && projectOp.rendering) { pct = null; message = '正在渲染所选轨道…'; }
-      var text = running ? message.replace(/^[⏳✅]\s*/, '') + (pct === null ? '' : ' · ' + pct + '%') : '';
+      if (assessing && !live) {
+        var currentLog = logEl && logEl.value || '', previousLog = window.NLE.logSnap || '';
+        if (currentLog.startsWith(previousLog)) currentLog = currentLog.slice(previousLog.length);
+        message = currentLog.split('\n').reverse().find(function (line) {
+          return /^⏳\s*(正在评估切片|AI 评估)/.test(line);
+        }) || '正在评估切片…';
+      }
+      if (transfer && transfer.rendering) message = transfer.writing ? '正在保存视频…' : '正在把切片合成视频…';
+      if (projectOp && projectOp.rendering) { pct = null; message = '正在把切片合成视频…'; }
+      var text = progressActive ? message.replace(/^[⏳✅]\s*/, '') + (pct === null ? '' : ' · ' + pct + '%') : '';
       if (status.textContent !== text) { status.textContent = text; status.title = text; }
     }
     // 处理进度条（build83）：挂在整个 .tl-panel 底沿，横跨左侧轨道栏
@@ -2511,9 +2581,9 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
         bar.innerHTML = "<div class='tl-prog-fill'></div>";
         box.appendChild(bar);
       }
-      bar.classList.toggle('on', running);
-      bar.classList.toggle('indet', running && pct === null);
-      bar.querySelector('.tl-prog-fill').style.width = (running && pct !== null ? pct : 0) + '%';
+      bar.classList.toggle('on', progressActive);
+      bar.classList.toggle('indet', progressActive && pct === null);
+      bar.querySelector('.tl-prog-fill').style.width = (progressActive && pct !== null ? pct : 0) + '%';
     })();
     // 日志保留（build67 用户要求不覆盖历史）：busy 上升沿快照；任务
     // 用全量文本覆盖日志时（不以快照头开头=发生了覆盖）把旧内容拼回
@@ -2524,6 +2594,7 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
       }
       window.NLE.logBusy = running;
       if (!running) window.NLE.logSnap = '';
+      receiveWeightNotices();
       // build73：日志任何更新都自动滚到底——gradio autoscroll 只在
       // 「用户本来就在底部」时生效，待办 ✅ 行在末尾，用户看不到等于没更新
       if (logEl.value !== window.NLE._lastLogVal) {
@@ -2992,6 +3063,7 @@ body { overflow-x: auto !important; }
   height: min(564px, 100dvh - 36px) !important; max-height: calc(100dvh - 36px) !important;
   width: min(var(--panel-width), 100vw - 32px) !important; min-width: 0 !important;
   display: flex !important; flex-flow: column nowrap !important; gap: 0 !important;
+  align-items: stretch !important; justify-content: flex-start !important;
   box-sizing: border-box; padding: 0 !important; overflow: visible !important;
   background: #1b1e23 !important; border: 1px solid #41464f !important;
   border-radius: 12px !important; box-shadow: 0 18px 65px #0009 !important;
@@ -3873,7 +3945,7 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
 /* 仅处理设置面板。Group 的内外两层可能有同一个 id 和 class，
    遮罩只铺一次；标题在滚动区外，内容超高时只滚动正文。 */
 #nle-tab .settings-panel.pop-wrap {
-  --panel-padding: 24px; --panel-gap: 16px; --layout-gap: var(--panel-gap);
+  --panel-padding: 20px; --panel-gap: 12px; --layout-gap: var(--panel-gap);
   border-radius: 0 !important; overflow: visible !important;
 }
 #nle-tab .settings-panel .settings-panel { background: transparent !important; }
@@ -3882,8 +3954,9 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
 }
 #nle-tab .settings-panel .modal-head {
   display: flex; flex-flow: row nowrap !important; align-items: center !important;
+  box-sizing: border-box; flex: none !important; min-width: 0 !important;
   justify-content: space-between !important; gap: 10px !important;
-  margin: 0 !important; padding: 11px 14px 11px var(--panel-padding) !important;
+  margin: 0 !important; padding: 8px 12px 8px var(--panel-padding) !important;
   border-bottom: 1px solid #373c44; border-radius: 12px 12px 0 0; background: #20242a;
 }
 #nle-tab .settings-panel :is(.panel-title, .modal-desc, .prose, .md) {
@@ -3903,15 +3976,19 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
 }
 #nle-tab .settings-panel .pop-close img { width: 13px !important; height: 13px !important; opacity: .82; }
 #nle-tab .settings-panel .pop-close:hover { background: #343942 !important; }
-#nle-tab .settings-panel .modal-body {
+#nle-tab .settings-panel .modal-card .modal-body:not(:has(.modal-body)) {
   --block-label-background-fill: transparent !important;
   --block-title-background-fill: transparent !important;
   box-sizing: border-box; width: 100% !important; min-width: 0 !important; min-height: 0 !important;
-  flex: 0 1 auto !important; flex-wrap: nowrap !important; gap: var(--panel-gap) !important;
-  padding: 18px var(--panel-padding) 22px !important; overflow: auto !important;
+  display: flex !important; flex: 1 1 0 !important; flex-flow: column nowrap !important;
+  align-items: stretch !important; justify-content: flex-start !important; gap: var(--panel-gap) !important;
+  margin: 0 !important; padding: 16px var(--panel-padding) 20px !important;
+  overflow: hidden auto !important; overflow-anchor: none; scroll-padding-block: 16px; scroll-behavior: auto;
   overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: #4c5360 transparent;
 }
-#nle-tab .settings-panel .modal-body > * { margin: 0 !important; flex: none !important; }
+#nle-tab .settings-panel .modal-body:not(:has(.modal-body)) > * {
+  margin: 0 !important; flex: none !important; min-width: 0 !important;
+}
 /* Gradio 用表单间隙露出的底色做分隔条；这里留真实空白，不叠底或边线。 */
 #nle-tab .settings-panel .modal-body :is(.form, .gr-form, .gr-group, .block, .gr-accordion) {
   min-width: 0 !important; border: 0 !important; padding: 0 !important; margin: 0 !important;
@@ -4054,9 +4131,9 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
   width: 14px; height: 14px; border: none; border-radius: 50%; background: var(--panel-accent);
 }
 @media (max-width: 520px), (max-height: 600px) {
-  #nle-tab .settings-panel.pop-wrap { --panel-gap: 12px; --panel-padding: 16px; }
+  #nle-tab .settings-panel.pop-wrap { --panel-gap: 10px; --panel-padding: 16px; }
   #nle-tab .settings-panel .modal-head { padding-block: 7px !important; }
-  #nle-tab .settings-panel .modal-body { padding-block: 14px !important; }
+  #nle-tab .settings-panel .modal-card .modal-body:not(:has(.modal-body)) { padding-block: 14px !important; }
   #nle-tab .settings-panel .settings-choice .wrap label { padding-inline: 8px !important; gap: 6px !important; }
 }
 
@@ -4287,23 +4364,24 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
 .tl-menu .tl-menu-item { padding: 7px 16px; font-size: 13px; }
 .tl-menu [data-m=play] { font-weight: 600; border-bottom: 1px solid #363b42; }
 /* 设置共用导航和尺寸，表单各自只挂载一次。 */
-#nle-tab .settings-nav-wrap { flex: none !important; min-width: 0 !important; padding: 0 !important; background: transparent !important; }
-#nle-tab .settings-nav { display: flex; padding-inline: var(--panel-padding); gap: clamp(8px, 3vw, 28px);
-  overflow-x: auto; scrollbar-width: thin; border-bottom: 1px solid #343942; }
+#nle-tab .settings-nav-wrap {
+  flex: none !important; min-width: 0 !important; margin: 0 !important; padding: 0 !important;
+  background: transparent !important; overflow: visible !important;
+}
+#nle-tab .settings-nav { display: flex; align-items: center; padding-inline: var(--panel-padding); gap: clamp(8px, 3vw, 28px);
+  overflow: auto hidden; scrollbar-width: thin; border-bottom: 1px solid #343942; }
 #nle-tab .settings-nav button { cursor: pointer; background: transparent; color: var(--panel-muted);
   flex: none; white-space: nowrap; line-height: 22px;
   font-size: 14px; font-weight: 500; height: 44px; padding: 0 2px; border: none; border-bottom: 2px solid transparent; }
 #nle-tab .settings-nav button:hover { color: white; }
 #nle-tab .settings-nav [aria-pressed=true] { color: #ffc56b; border-bottom-color: var(--panel-accent); }
-#nle-tab #general_pop_wrap #undo_limit_row { align-items: flex-end !important; gap: 12px !important; }
-#nle-tab #general_pop_wrap #undo_limit input { border-radius: 6px !important; font-variant-numeric: tabular-nums; }
-#nle-tab #general_pop_wrap #undo_limit_apply {
-  height: var(--field-height) !important; min-width: 80px !important; padding: 0 18px !important;
-  border-radius: 6px !important; background: var(--panel-accent) !important; color: #21180b !important;
-  font-size: 14px !important; line-height: 22px !important; white-space: nowrap;
+#nle-tab #general_pop_wrap #undo_limit_row {
+  flex: none !important; align-items: flex-start !important; min-height: max-content;
+  overflow: visible !important; gap: 8px !important;
 }
-#nle-tab #general_pop_wrap #undo_limit_apply:not(:disabled):hover { background: #ffbf57 !important; }
-#nle-tab .settings-panel .modal-body { flex: 1 1 0 !important; }
+#nle-tab #general_pop_wrap #undo_limit { overflow: visible !important; }
+#nle-tab #general_pop_wrap #undo_limit label { margin-block: 0 !important; line-height: 1.5 !important; }
+#nle-tab #general_pop_wrap #undo_limit input { border-radius: 6px !important; font-variant-numeric: tabular-nums; }
 #nle-tab .settings-panel .target-option .form { gap: 8px !important; }
 #nle-tab .settings-panel .target-option { padding: 12px 14px; border: 1px solid #343a43; border-radius: 8px; }
 #nle-tab .settings-panel .target-option:has(input[type=checkbox]:checked) { border-color: #806233; background: #29251f; }
@@ -4601,9 +4679,57 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
   #nle-tab .tl-toolbar .tl-speed { width:32px; margin-right:2px !important; }
   #nle-tab .tl-toolbar [data-act=prev], #nle-tab .tl-toolbar [data-act=add] { margin-left:4px !important; }
 }
-#general_pop_wrap #weight_title { border-top: 1px solid #363c44; padding-top: 12px; }
-#general_pop_wrap :is(#weight_title,#weight_status,#weight_note) p {
-  font-size: 13px; color: #dce5ea; line-height: 1.55; margin-block: 3px;
+#nle-tab #general_pop_wrap #weight_title {
+  border-top: 1px solid var(--panel-line) !important; padding-top: 12px !important;
+}
+#nle-tab #general_pop_wrap :is(#weight_title,#weight_status,#weight_note,#weight_location,#ai_runtime_note,#weight_progress) {
+  font-size: 13px; color: var(--panel-muted); line-height: 1.55; overflow-wrap: anywhere;
+}
+#general_pop_wrap #weight_title b { color: var(--panel-text); font-size: 16px; }
+#general_pop_wrap #weight_note:not(:has(.weight-message)):not(:has(.weight-error)),
+#general_pop_wrap #weight_location:not(:has(#weight_manual)),
+#general_pop_wrap:has(#weight_progress .weight-stage) #weight_status,
+#general_pop_wrap:has(#weight_note .weight-message) #weight_status,
+#general_pop_wrap:has(#weight_note .weight-error) #weight_status {
+  display: none !important;
+}
+#general_pop_wrap #weight_note .weight-error { color: #ffb6a6; }
+#general_pop_wrap :is(#weight_location,#weight_note) a {
+  color: #8dccff; text-decoration: underline; text-underline-offset: 3px;
+}
+#general_pop_wrap #weight_location .weight-folder {
+  padding: 8px 12px; background: #1a1e24; border-radius: 6px; color: var(--panel-muted);
+}
+#general_pop_wrap #weight_location b { font-weight: 500; }
+#general_pop_wrap #weight_location code {
+  font: 13px/1.5 ui-monospace, monospace; color: var(--panel-text); background: transparent;
+  white-space: pre-wrap; overflow-wrap: anywhere; -webkit-user-select: all; user-select: all;
+}
+#general_pop_wrap #weight_location .weight-path { display: block; cursor: text; padding: 0; }
+#general_pop_wrap #weight_location summary {
+  cursor: pointer; color: var(--panel-text); display: list-item; list-style-position: inside;
+  padding: 5px 0; line-height: 20px;
+}
+#general_pop_wrap #weight_location summary::marker { color: #ffbf57; }
+#general_pop_wrap #weight_location summary:hover { color: #ffcb78; }
+#general_pop_wrap #weight_manual .weight-steps { padding: 6px 0; }
+#general_pop_wrap #weight_others > div { padding: 3px 0; }
+#general_pop_wrap #weight_files li { padding: 2px 0; }
+#general_pop_wrap #weight_manual strong { color: #ffcb78; }
+#general_pop_wrap #weight_files ul {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 215px), 1fr)); gap: 2px 12px;
+  max-height: min(25vh, 180px); overflow-y: auto; scrollbar-width: thin;
+  padding: 4px 10px; margin: 0; list-style: none; border-radius: 6px; background: #1a1e24;
+}
+#general_pop_wrap #weight_progress:not(:has(.weight-stage)) { display: none; }
+#general_pop_wrap .weight-stage {
+  display: flex; justify-content: space-between; gap: 12px; overflow-wrap: anywhere;
+}
+#general_pop_wrap .weight-stage strong {
+  flex: none; white-space: nowrap; color: #ffcb68; font-variant-numeric: tabular-nums;
+}
+#general_pop_wrap .weight-stage + progress {
+  display: block; width: 100%; height: 10px; margin-top: 4px; accent-color: var(--panel-accent);
 }
 #general_pop_wrap #weight_actions { gap: 8px; flex-wrap: wrap !important; }
 #general_pop_wrap #weight_actions button { height: 34px; font-size: 13px; }

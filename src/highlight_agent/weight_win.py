@@ -8,14 +8,12 @@ import ctypes as ct
 from ctypes import wintypes as wt
 import hashlib
 import http.client
-import io
 import msvcrt
 import os
 from pathlib import Path
 import secrets
 import shutil
 import stat
-import time
 
 from . import weight_manager as wm
 from .agent.project_store_windows import _close, _mkdir, _open, _parts, _private, _rename_new, _set
@@ -29,6 +27,7 @@ _SHARE_READ, _SHARE_WRITE = 1, 2
 _CREATE_NEW, _OPEN_EXISTING = 1, 3
 _NO_FOLLOW = 0x00200000  # FILE_FLAG_OPEN_REPARSE_POINT
 _BACKUP = 0x02000000     # FILE_FLAG_BACKUP_SEMANTICS, required for directories
+_DELETE_ON_CLOSE = 0x04000000
 
 
 @contextmanager
@@ -56,6 +55,31 @@ def _pin(path, access, share, *, directory=False, create=False, security=None):
         os.close(fd)
 
 
+def _mobile_lock(pins, path, write):
+    # CREATE_NEW never follows or replaces a previous entry. Only our private,
+    # non-shared handle owns deletion, even if the process is terminated.
+    lock = path / '.mobile-install.lock'
+    if write:
+        with _private() as security:
+            handle = _open(str(lock), _READ | _DELETE, 0, security, _CREATE_NEW,
+                           _NO_FOLLOW | _DELETE_ON_CLOSE, None)
+            if handle != wt.HANDLE(-1).value:
+                pins.callback(_close, handle)
+                return
+            error = ct.get_last_error()
+            if error not in (5, 32, 80, 183):
+                raise ct.WinError(error)
+    else:
+        try:
+            with _pin(lock, _READ, _SHARE_READ):
+                pass
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            pass
+    raise WeightError('MobileNet 正在安装或安装锁被占用，请检查权限或稍后重试')
+
+
 @contextmanager
 def directory(path, write, *, create=False):
     # Use the same drive, component, alias and device checks as project storage.
@@ -63,6 +87,7 @@ def directory(path, write, *, create=False):
         _parts(str(path))
     except ValueError:
         raise WeightError('请使用本机磁盘上的普通目录') from None
+    mobile = path.name.lower() == 'assets' and path == _target().parent
     with ExitStack() as pins:
         def pin(folder, share):
             return pins.enter_context(_pin(folder, _LIST_DIRECTORY, share, directory=True))
@@ -73,7 +98,9 @@ def directory(path, write, *, create=False):
             # Deny sharing reads during install, but allow Windows FILE_ADD_FILE
             # for the no-replace rename. Readers never create missing directories.
             share = _SHARE_READ | _SHARE_WRITE
-            if folder == path:
+            # media_path holds GENERIC_READ on assets for the entire GUI/CLI
+            # lifetime. Keep denying delete/rename but lock this writer separately.
+            if folder == path and not mobile:
                 share = _SHARE_WRITE if write else _SHARE_READ
             try:
                 fd = pin(folder, share)
@@ -84,6 +111,8 @@ def directory(path, write, *, create=False):
                     if not _mkdir(str(folder), security) and ct.get_last_error() != 183:  # ERROR_ALREADY_EXISTS
                         raise ct.WinError(ct.get_last_error())
                 fd = pin(folder, share)  # Also check a competing creator's entry.
+        if mobile:
+            _mobile_lock(pins, path, write)
         yield fd
 
 
@@ -137,7 +166,7 @@ def run(path, files, progress, cancel, embedded):
     # Keep every verified input and every new file pinned through the entire
     # transaction. Roll back by handle even after partial publication.
     with directory(path, True, create=True), ExitStack() as pins, ExitStack() as rollback:
-        progress(0., '检查本地运行文件和磁盘空间')
+        wm._emit(progress, 0., '检查本地文件和磁盘空间', files[0].name, 0, files[0].size)
         have, missing = _inspect(path, files, pins, quick=False)
         staged = {}
         for f, tick in wm._steps(path, have, missing, progress, cancel, embedded):
@@ -152,7 +181,7 @@ def run(path, files, progress, cancel, embedded):
                 with os.fdopen(fd, 'w+b', closefd=False) as dst:
                     wm._write(f, dst, tick, cancel, embedded)
                 staged[f] = fd
-        progress(.99, '校验完成，准备安装')
+        wm._emit(progress, .99, '校验通过，准备安装', f.name, f.size, f.size)
         wm._check(cancel)
         for f, fd in staged.items():
             if os.fstat(fd).st_nlink != 1:
@@ -185,6 +214,8 @@ def _ready(target):
     from .mobile_restore import _MODEL_SHA
     try:
         with reader(target) as src:
+            if os.fstat(src.fileno()).st_nlink != 1:
+                raise WeightError('路径不安全：拒绝多重链接的模型文件')
             if not _matches(src, _MODEL_SIZE, _MODEL_SHA):
                 raise WeightError('MobileNet 校验失败，请移走异常文件再下载，未覆盖')
     except FileNotFoundError:
@@ -203,14 +234,18 @@ def _graph():
         yield mobile_restore.restore
 
 
+def mobile_state():
+    target = _target()
+    with directory(target.parent, False):
+        if _ready(target):
+            return 'ready'
+        with _graph():
+            return 'local' if wm._mobile_input(target.parent) is not None else 'missing'
+
+
 def status():
     try:
-        target = _target()
-        with directory(target.parent, False):
-            if _ready(target):
-                return _READY
-            with _graph():
-                return 'MobileNet 缺少权重，需下载约 10.3 MB'
+        return wm._mobile_status(mobile_state())
     except WeightError as exc:
         return str(exc)
     except FileNotFoundError:
@@ -219,44 +254,28 @@ def status():
         return 'MobileNet 无法检查，请检查应用组件和目录权限'
 
 
-def _download(progress, cancel):
-    last = 0.
-
-    def tick(n):
-        nonlocal last
-        now = time.monotonic()
-        if not n or now - last >= .15:
-            progress(.85 * n / wm._MOBILE.size, f'下载 MobileNet · {n / wm._MOBILE.size:.1%}')
-            last = now
-        wm._check(cancel)
-
-    # Keep the bounded, hash-checked archive in memory. Never execute pickle.
-    tick(0)
-    with io.BytesIO() as raw:
-        wm._transfer(wm._MOBILE, raw, tick, cancel)
-        progress(.9, '校验并转换 MobileNet 特征模型')
-        wm._check(cancel)
-        with _graph() as restore:
-            return restore(raw.getvalue())
-
-
 def install(progress, cancel):
     try:
         from .mobile_restore import _MODEL_SHA
         wm._check(cancel)
         target = _target()
         with directory(target.parent, True):
+            wm._emit(progress, 0., '检查本地文件', target.name, 0, _MODEL_SIZE)
+            wm._check(cancel)
             if _ready(target):
+                wm._emit(progress, 1., '本地校验通过', target.name, _MODEL_SIZE, _MODEL_SIZE)
                 return _READY
             with _graph():
                 if shutil.disk_usage(target.parent).free < _MODEL_SIZE + (32 << 20):
                     raise WeightError('磁盘空间不足，请预留至少 38 MB')
             tmp = target.parent / ('.mobile-' + secrets.token_hex(16))
             with staging(tmp, target) as dst:
-                data = _download(progress, cancel)
+                raw, action = wm._mobile_source(target.parent, progress, cancel)
+                with _graph() as restore:
+                    data = restore(raw)
                 if len(data) != _MODEL_SIZE or hashlib.sha256(data).hexdigest() != _MODEL_SHA:
                     raise WeightError('模型完整性校验失败，未安装')
-                progress(.98, '校验 MobileNet 安装文件')
+                wm._emit(progress, .98, '校验安装文件', target.name, len(data), _MODEL_SIZE)
                 wm._check(cancel)
                 if os.fstat(dst.fileno()).st_nlink != 1:
                     raise WeightError('临时文件已变化，已停止')
@@ -269,8 +288,8 @@ def install(progress, cancel):
                 wm._check(cancel)
             if not _ready(target):
                 raise WeightError('未找到已安装的 MobileNet，请重新检查')
-        progress(1., 'MobileNet 下载并校验完成')
-        return 'MobileNet 下载完成，校验通过'
+        wm._emit(progress, 1., action + '并校验完成', target.name, _MODEL_SIZE, _MODEL_SIZE)
+        return f'MobileNet {action}完成，校验通过'
     except WeightError as exc:
         return str(exc)
     except FileExistsError:

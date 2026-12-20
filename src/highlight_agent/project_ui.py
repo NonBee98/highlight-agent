@@ -98,7 +98,7 @@ PROJECT_JS = r"""
     var pending = restorePending, data = pending.view, S = window.NLE;
     var matched = w && w.dataset.taskId === data.task_id && w.dataset.trackId === data.track_id;
     if (!matched) {
-      if (Date.now() > pending.deadline) projectField('message').textContent = '项目已提交，仍在等待时间轴挂载…';
+      if (Date.now() > pending.deadline) projectField('message').textContent = '项目已打开，正在加载时间轴…';
       return;
     }
     // 历史绑定只依赖新时间轴，不能因为监视器加载较慢而丢弃。
@@ -132,7 +132,7 @@ PROJECT_JS = r"""
     if (!ready) {
       pending.stable = 0;
       if (Date.now() > pending.deadline) {
-        projectField('message').textContent = '编辑历史已恢复，正在等待监视器定位。可重新加载视频。';
+        projectField('message').textContent = '修改记录已恢复，视频还没跳到上次的位置。可以重试加载。';
         projectField('confirm').textContent = '重试加载'; projectField('confirm').disabled = !v;
       }
       return;
@@ -143,7 +143,18 @@ PROJECT_JS = r"""
     closeProjectDialog(); noteFile('已打开项目：' + pending.saved);
   }
 
-  var operations = {save:'保存项目',open:'打开项目',edl:'导出 EDL',video:'下载视频',monitor:'保存监视器视频'};
+  var operations = {save:'保存项目',open:'打开项目',edl:'导出剪辑表',video:'下载视频',monitor:'保存当前播放的视频'};
+  var actionHints = {
+    prep_start:'把视频分成切片。重跑会替换当前轨的切片，不改原片。',
+    advanced_start:'AI 从当前轨选片。云端模式会发送画面。',
+    prep_cfg_btn:'设置切片长短、合并方式和要跳过的画面',
+    route_cfg_btn:'设置选片模型，决定是否自动生成成片',
+    render_btn:'合成当前轨全部切片，在新标签预览。',
+    export_btn:'保存切片时间和说明，不是视频。要 MP4 请点「下载视频」。',
+    new_edit_track:'添加一条空白剪辑轨，不改变已有切片',
+    assess_cfg_btn:'设置剪辑方式、加速设备、模型下载和切片评估',
+    model_refresh:'联网获取所选服务商的模型列表'
+  };
   var extensions = {save:'.hproj',edl:'.json',video:'.mp4',monitor:'.mp4'};
   function projectField(id) { return projectDialog.querySelector('#project_' + id); }
   function projectControls(job, busy) {
@@ -163,7 +174,7 @@ PROJECT_JS = r"""
     } else {
       projectField('cancel').disabled = cmd.action !== 'open';
       projectField('message').textContent = ({save:'正在保存工作区与素材…',open:'正在校验项目与素材，可随时取消…',
-        edl:'正在导出 EDL…',video:'正在渲染所选轨道…',monitor:'正在保存视频…'})[cmd.action];
+        edl:'正在导出剪辑表…',video:'正在把切片合成视频…',monitor:'正在保存视频…'})[cmd.action];
       if (cmd.action === 'video') { projectOp.rendering = true; beginProcessing(cmd.task_id); }
     }
     push('project_command', JSON.stringify(cmd));
@@ -213,7 +224,7 @@ PROJECT_JS = r"""
         var player = vid();
         if (player && q('.tl-wrap') === restorePending.mounted) {
           projectField('confirm').disabled = true; restorePending.deadline = Date.now() + 30000;
-          projectField('message').textContent = '正在重新加载监视器视频…';
+          projectField('message').textContent = '正在重新加载视频…';
           player.src = restorePending.url; player.load();
         }
         return;
@@ -296,6 +307,11 @@ PROJECT_JS = r"""
     sendCommand({action:'list'});
   }
   function projectTick() {
+    // Gradio 按钮重建后也要有原生悬停提示，不根据按钮文字猜用途。
+    for (var id in actionHints) {
+      var actionButton = document.getElementById(id);
+      if (actionButton && actionButton.title !== actionHints[id]) actionButton.title = actionHints[id];
+    }
     qa('#nle_monitor a[download], #nle_monitor button[aria-label="Download"]').forEach(function (button) {
       if (button.title !== operations.monitor) button.title = operations.monitor;
     });
@@ -318,7 +334,7 @@ PROJECT_JS = r"""
     if (!box || !box.value || box.value === job.last) {
       if (elapsed > 30000) {
         projectField('cancel').disabled = commit;
-        projectField('message').textContent = commit ? '正在等待工作区提交结果，请勿关闭页面。' :
+        projectField('message').textContent = commit ? '正在打开项目，请勿关闭页面。' :
           job.pending === 'browse' ? '请查看系统文件夹选择窗口，选好后确认或取消。' :
           job.pending === 'list' ? '仍在读取工作目录，可取消后重试。' :
           job.action === 'open' ? '仍在读取项目，可取消并保留当前工作区。' : '操作未结束。关闭窗口不会取消后台任务。';
@@ -372,8 +388,10 @@ PROJECT_JS = r"""
         projectField('message').textContent = data.names.length ? '' : '此文件夹中没有已保存的项目，请更改位置。';
         if (data.names.length) { selectBox.selectedIndex = 0; selectBox.focus(); }
       } else {
-        projectField('message').textContent = job.action === 'save' ? '保留全部项目、轨道、编辑历史和素材。同名时另存为新版本。' :
-          job.action === 'monitor' ? '保存监视器中的原视频或成片，不会合并当前轨道的切片。' : '仅导出当前轨道的 ' + job.bounds.length + ' 个切片。同名文件不会被覆盖。';
+        projectField('message').textContent = job.action === 'save' ? '同名另存新版本。移动项目时请带上 project_media 文件夹。' :
+          job.action === 'monitor' ? '保存当前播放的视频，不合并切片。' :
+          job.action === 'edl' ? '只保存 ' + job.bounds.length + ' 段的时间和说明，不是视频。要 MP4 请点「下载视频」。' :
+          '将当前轨道的 ' + job.bounds.length + ' 个切片合成 MP4，不改原片。';
       }
       return;
     }

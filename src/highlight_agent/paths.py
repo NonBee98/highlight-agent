@@ -24,10 +24,14 @@ def data_root() -> Path:
     return base / '.local/share/highlight-agent'
 
 
+def _wemm_at(home: Path) -> Path:
+    return home / '.venv-wemm' / ('Scripts/python.exe' if sys.platform == 'win32' else 'bin/python')
+
+
 def wemm_python() -> Path:
     # venv 的 bin/python 往往是符号链接，resolve 会丢失独立环境。
     python = os.environ.get('HIGHLIGHT_WEMM_PYTHON')
     if python is not None:
         return _absolute(Path(python), 'HIGHLIGHT_WEMM_PYTHON')
-    root = data_root() / '.venv-wemm'
-    return root / ('Scripts/python.exe' if sys.platform == 'win32' else 'bin/python')
+    from .bootstrap import _active_home
+    return _wemm_at(_active_home(data_root()))

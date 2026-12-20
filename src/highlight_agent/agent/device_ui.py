@@ -11,7 +11,7 @@ from . import acceleration as accel
 DEFAULT_DEVICE = 'auto'
 DEFAULT_STRATEGY = 'scene_cut'
 SETTING = 'accel_device'
-NOT_READY = '所选设备未就绪或不支持此操作。请在「设置 → 通用」重新检测，或改选自动、CPU。'
+NOT_READY = '所选设备不可用，或不支持这项操作。到「设置 → 通用 → 加速设备」选「自动」或 CPU，也可以点「重新检测」。'
 CLI_NOT_READY = '加速设备无效、未就绪或不支持此操作。请用 highlight devices 查看设备，或指定 --device cpu。'
 _STAGES = {'encode': '视频编码', 'decode': '视频解码', 'wemm': 'WeMM', 'viclip': 'ViCLIP',
            'transnet': 'TransNet', 'mobile': 'MobileNet'}
@@ -69,22 +69,22 @@ def device_options(refresh=False):
 
 def _status(value, kinds, portable):
     if value == 'cpu':
-        return '本地处理和视频导出使用 CPU。'
+        return '只用处理器（CPU），速度可能较慢。'
     if value == DEFAULT_DEVICE and not kinds:
-        return '未检测到可用显卡，自动使用 CPU。连接显卡或更新驱动后可重新检测。'
+        return '未发现可用显卡，已选用 CPU。'
     if value != DEFAULT_DEVICE and value not in kinds:
         return '所选显卡未就绪，不会自动换卡。请重新检测或选择其他设备。'
     auto = value == DEFAULT_DEVICE
     cuda = 'cuda' in kinds.values() if auto else kinds[value] == 'cuda'
     if portable:
-        items = '可加速视频导出编码；MobileNet 使用 CPU，云端分析不受影响。'
+        items = '显卡可加速生成视频。'
     elif cuda:
-        items = '可加速视频导出编码和 WeMM、ViCLIP、TransNet 推理（需安装相应模型和运行库）。'
+        items = '显卡可加速视频和本地 AI。'
     elif auto:
-        items = '可加速视频导出编码；本地模型使用 CPU。'
+        items = '显卡加速视频，本地 AI 用 CPU。'
     else:
-        return '此卡仅可加速视频导出编码。运行本地 CUDA 模型请改选自动、CPU 或支持 CUDA 的显卡。'
-    return items + ('不可用时回退 CPU。' if auto else '设备不可用时停止。')
+        return '此显卡仅加速视频。本地 AI 请选「自动」或 CPU。'
+    return items + ('不可用时改用 CPU。' if auto else '不可用时停止，不自动换卡。')
 
 
 def panel(app, local_editor, saved, save, *, portable=False):
@@ -109,6 +109,7 @@ def panel(app, local_editor, saved, save, *, portable=False):
 
     with gr.Row(elem_id='accel_row'):
         picker = gr.Dropdown(choices, value=value, elem_id='accel_device', label='加速设备',
+                             info='推荐「自动」。更改只影响新任务。',
                              interactive=False, filterable=False, allow_custom_value=False,
                              min_width=0, scale=1)
         refresh = gr.Button('重新检测', elem_id='accel_refresh', scale=0, min_width=86)

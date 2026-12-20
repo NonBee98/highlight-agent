@@ -85,7 +85,15 @@ def gui() -> int:
     try:
         with media_path(_prepare_data()):
             os.environ.setdefault('GRADIO_ANALYTICS_ENABLED', 'False')
-            runpy.run_module('highlight_agent.app', init_globals={'_LISTEN_PORT': port}, run_name='__main__')
+            # Only a validated GUI launch starts the installer. Importing app,
+            # --help and CLI probes must stay offline and side-effect free.
+            from . import runtime_setup
+            runtime_setup.use_console(sys.stderr)
+            try:
+                runtime_setup.start()
+                runpy.run_module('highlight_agent.app', init_globals={'_LISTEN_PORT': port}, run_name='__main__')
+            finally:
+                runtime_setup.use_console(None)
     except StartupError as exc:
         print(f'highlight-agent: {exc}', file=sys.stderr)
         return 2

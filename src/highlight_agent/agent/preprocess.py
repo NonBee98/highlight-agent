@@ -40,6 +40,19 @@ def _check_cancel(cancel_event):
         raise InterruptedError("预处理已取消")
 
 
+class ModelPreparationError(RuntimeError):
+    """仅传递安装器可公开的提示，不包含底层请求、文件路径或异常原文。"""
+
+
+def _prepare_model(cancel_event, key):
+    # 只有发起作业的入口能授予下载权限；普通调用和预读始终只用本地文件。
+    _check_cancel(cancel_event)
+    ensure = getattr(cancel_event, 'ensure_model', None)
+    if ensure is not None:
+        ensure(key)
+        _check_cancel(cancel_event)
+
+
 class _TransNetUnavailable(Exception):
     """只有 CUDA 准入/分配故障才允许自动模式尝试下一个候选。"""
 
@@ -684,14 +697,18 @@ def _checked_partition(clips, result, seams=()):
     return result
 
 
-def _needs_visual_merge(clips, seams, maximum, target_clips, features=None):
+def _needs_visual_merge(clips, seams, maximum, target_clips, features=None, *, minimum=0):
     """目标模式不设余弦门槛；没有可合并的相邻对时也不必加载模型。"""
-    if not target_clips:
-        return len(clips) > 1
-    if len(clips) <= target_clips:
+    if len(clips) <= max(1, target_clips):
         return False
     joins = set(seams)
     upper = max(1, round(maximum * 1000)) if maximum > 0 else 0
+    if not target_clips:
+        from .shot_merge import _VISUAL_SPAN_MS
+        # 短段必须校正时，partition 还要用首尾特征判定向哪一侧合并。
+        if any(round(c['end'] - c['start'], 9) < minimum for c in clips):
+            return True
+        upper = min(upper or _VISUAL_SPAN_MS, _VISUAL_SPAN_MS)
     for i in range(1, len(clips)):
         if clips[i]["start"] in joins:
             continue
@@ -728,10 +745,11 @@ def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimu
         sample = bool(seams) or end >= 2 * minimum or 0 < maximum < end
     else:
         end = clips[-1]["end"]
-        sample = _needs_visual_merge(clips, seams, maximum, target_clips)
+        sample = _needs_visual_merge(clips, seams, maximum, target_clips, minimum=minimum)
     features = None
     encoder = None
     fallback = ""
+    stage = 'sidecar'
     reporting = False
 
     def notify(frac, desc):
@@ -755,8 +773,8 @@ def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimu
                 _render_cleaned(video, cleaned_path, good, has_audio, raw_path)
             except (InterruptedError, accel.DeviceError):
                 raise
-            except Exception as exc:
-                fallback = f"{type(exc).__name__}: {exc}"
+            except Exception:
+                fallback = "旁路抽帧失败，无法取出用于比较的画面。请检查剩余磁盘空间。"
                 stack.close()
                 raw_path = None
         _check_cancel(cancel_event)
@@ -769,7 +787,7 @@ def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimu
         started = rendered_at
         if clips is None:
             # 属于初切而非视觉合并：探测失败直接上报，不降级、不重编码。
-            report(0.85, "正在从删减后视频提取编码关键帧")
+            report(0.85, "正在查找用于分段的关键帧")
             _, pts = extract_iframes(cleaned_path, None, extract_jpg=False)
             _check_cancel(cancel_event)
             edges = [0.0, *seams, end]
@@ -779,7 +797,7 @@ def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimu
             report(0.9, f"初切完成（{len(clips)} 段）")
 
             started = time.perf_counter()
-            sample = _needs_visual_merge(clips, seams, maximum, target_clips)
+            sample = _needs_visual_merge(clips, seams, maximum, target_clips, minimum=minimum)
         if not sample:
             fallback = ""  # 不需要视觉合并，旁路失败也不算降级。
         elif raw_path:
@@ -789,8 +807,10 @@ def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimu
                     raise ValueError("旁路无完整样帧")
                 if size // _RAW_FRAME_BYTES >= _RAW_LIMIT // _RAW_FRAME_BYTES:
                     raise ValueError("旁路抽帧达到上限")
-                notify(.90, "正在提取视觉特征 · MobileNet")
+                stage = 'mobile'
                 from .shot_features import extract
+                _prepare_model(cancel_event, 'mobile')
+                notify(.90, "正在用 MobileNet 分析相邻切片的画面")
                 features = extract(raw_path, [dict(c) for c in clips])
                 if len(features) != len(clips) or sum(f is not None for f in features) < 2:
                     raise ValueError("可供比较的片段特征不足")
@@ -801,18 +821,24 @@ def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimu
             except Exception as exc:
                 if reporting or isinstance(exc, (InterruptedError, accel.DeviceError)):
                     raise
-                if sys.platform in ("win32", "darwin") and isinstance(exc, FileNotFoundError):
-                    fallback = "缺少 MobileNet 权重，请在「设置 → 通用 → 本地模型」校验并下载。"
+                if stage == 'sidecar':
+                    fallback = "旁路抽帧失败，未取得足够的画面来比较切片。"
+                elif isinstance(exc, ModelPreparationError):
+                    fallback = str(exc) if str(exc).startswith('MobileNet') else f"MobileNet 准备失败：{exc}"
+                elif isinstance(exc, FileNotFoundError):
+                    fallback = "未找到 MobileNet 模型文件。可到「设置 → 通用 → 本地模型」重试，或按提示打开官方网页手动下载。"
                 else:
-                    fallback = f"{type(exc).__name__}: {exc}"
+                    fallback = "MobileNet 无法比较这些画面。请检查模型文件和切片长度。"
                 features = None
     _check_cancel(cancel_event)
 
     def load_centers(indices):
-        nonlocal encoder
+        nonlocal encoder, stage
         _check_cancel(cancel_event)
+        stage = 'viclip'
         from .viclip_runtime import extract_centers
-        notify(.93, "正在视觉合并 ViCLIP")
+        _prepare_model(cancel_event, 'viclip')
+        notify(.93, "正在用 ViCLIP 仔细比较相似的切片")
         # 仍交给解码器全部原始窗口，不能因某段不参与视觉比较而漏检空段。
         subset = {} if len(indices) == len(clips) else {"indices": indices}
         centers = extract_centers(cleaned_path, [dict(c) for c in clips],
@@ -821,13 +847,15 @@ def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimu
         if centers is None:
             raise ValueError("ViCLIP 未返回中心特征")
         encoder = "viclip"
+        stage = 'merge'
         return centers
 
     final = clips
     if features is not None:
+        stage = 'merge'
         try:
             if merge_encoder == "mobilenet":
-                notify(.92, "正在视觉合并 MobileNet")
+                notify(.92, "正在用 MobileNet 合并相似的切片")
                 encoder = "mobilenet"
             if target_clips:
                 from .target_merge import merge_to_target
@@ -842,13 +870,14 @@ def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimu
         except Exception as exc:
             if reporting or isinstance(exc, (InterruptedError, accel.DeviceError)):
                 raise
-            issue = native_ai_issue("viclip") if merge_encoder == "viclip" else None
-            fallback = issue or f"{type(exc).__name__}: {exc}"
+            if stage == 'viclip':
+                issue = str(exc) if isinstance(exc, ModelPreparationError) else native_ai_issue('viclip')
+                fallback = issue if issue and issue.startswith('ViCLIP') else f"ViCLIP 比较画面失败：{issue or type(exc).__name__}"
+            else:
+                fallback = "未能按画面相似度合并切片。"
     _check_cancel(cancel_event)
     if fallback:
         encoder = None
-        if merge_encoder == "viclip":
-            fallback = f"ViCLIP 视觉合并失败：{fallback}"
     if target_clips and (fallback or features is None):
         final = _repair_target_lengths(clips, minimum, maximum, seams)
     elif fallback:
@@ -862,32 +891,33 @@ def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimu
     notes = []
     if fallback:
         merge["fallback"] = fallback
-        notes.append(f"视觉合并降级为仅校正片长：{fallback}")
+        merge["fallback_stage"] = stage
+        notes.append(f"未按画面合并，仅校正片长：{fallback}")
     if target_clips and (fallback or len(final) != target_clips):
         if fallback:
-            if raw_path is None:
+            if stage == 'sidecar':
                 reason = "旁路抽帧失败，仅校正片长"
-            elif features is None:
-                reason = "MobileNet 视觉特征不可用，仅校正片长"
-            elif merge_encoder == "viclip":
-                reason = "ViCLIP 视觉合并失败，仅校正片长"
+            elif stage == 'mobile':
+                reason = "MobileNet 未能比较画面，仅校正片长"
+            elif stage == 'viclip':
+                reason = "ViCLIP 未能比较画面，仅校正片长"
             else:
-                reason = "视觉聚类失败，仅校正片长"
+                reason = "未按画面合并，仅校正片长"
         elif len(clips) < target_clips:
             reason = "初切片数不足，不为凑数拆分切片"
         elif len(final) < target_clips:
             reason = "最短片长校正后切片数不足"
         elif len(seams) + 1 > target_clips:
-            reason = "不能跨越剔除接缝合并"
+            reason = "中间有画面被去掉，接缝两侧不能合并"
         elif maximum > 0 and (features is None or all(f is not None for f in features)):
             reason = "受最长片长限制，无法继续合并"
         else:
-            reason = "没有具备视觉证据且符合片长限制的相邻切片可继续合并"
+            reason = "没有既能比较画面、又符合时长要求的相邻切片可继续合并"
         merge["target_note"] = f"目标 {target_clips} 段，实际 {len(final)} 段：{reason}"
         notes.append(merge["target_note"])
     lengths = [round(c["end"] - c["start"], 9) for c in final]
     if min(lengths) < minimum:
-        notes.append(f"最短片段 {min(lengths):g} 秒不足 {minimum:g} 秒，保留全部净片")
+        notes.append(f"最短片段只有 {min(lengths):g} 秒，不足 {minimum:g} 秒，已保留这段画面")
     if maximum > 0 and max(lengths) > maximum:
         notes.append(f"最长片段 {max(lengths):g} 秒超过 {maximum:g} 秒，优先满足最短片长")
     return clips, final, merge, "；".join(notes)
@@ -967,7 +997,7 @@ def preprocess_video(video, run_dir=None, strategy="scene_cut",
         motion_kwargs = {"repeat_strength": repeat_strength} if repeat_strength > 0 else {}
         if cancel_event is not None:
             motion_kwargs["cancel"] = cancel_event
-        repeat_step = f"正在光流去重 · 强度 {repeat_strength:g}" if repeat_strength > 0 else ""
+        repeat_step = f"正在查找重复画面 · 强度 {repeat_strength:g}" if repeat_strength > 0 else ""
         report(.55, repeat_step or "正在分析运动")
 
         def motion_progress(f, d):
@@ -988,11 +1018,10 @@ def preprocess_video(video, run_dir=None, strategy="scene_cut",
     good = _complement(bad, duration)
     if not good:
         reasons = "黑屏/静止/模糊/乱移" + ("/近重复" if repeat_strength > 0 else "")
-        raise RuntimeError(f"整片都被判为废片（{reasons}），"
-                           "请调低剔除严格度后重试")
+        raise RuntimeError(f"筛选后没有可用画面（{reasons}）。请到「预处理 → 质量筛选」关闭部分筛选后重试。")
     if repeat_strength > 0:
         repeat_sec = round(sum(e - s for s, e in repeat_iv), 2)
-        report(.65, f"光流去重检测完成 · 强度 {repeat_strength:g} · 预计剔除 {repeat_sec:.2f}s")
+        report(.65, f"重复画面检测完成 · 强度 {repeat_strength:g} · 预计去掉 {repeat_sec:.2f} 秒")
 
     # ---- 阶段二：原片切点先映射；编码关键帧留到净片生成后再取 ----
     # 原片时间 → cleaned 时间：累计好区间时长偏移。
@@ -1010,7 +1039,7 @@ def preprocess_video(video, run_dir=None, strategy="scene_cut",
 
     initial = None
     if strategy != "keyframe_cut":
-        report(0.65, f"正在按「{STRATEGY_LABELS[strategy]}」提取切点")
+        report(0.65, f"正在用「{STRATEGY_LABELS[strategy]}」分段")
         if strategy == "scene_cut":
             _, cut_pts = extract_scene_frames(
                 video, os.path.join(out_dir, "frames_scene"),

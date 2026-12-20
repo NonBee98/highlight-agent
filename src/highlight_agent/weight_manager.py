@@ -6,16 +6,22 @@ install 和底层 download 在调用方的后台线程同步执行；progress �
 from __future__ import annotations
 
 from contextlib import contextmanager, ExitStack
+from contextvars import ContextVar
 import errno
 import hashlib
 import http.client
+import io
 import os
 from pathlib import Path
+from queue import Empty, Full, Queue
 import re
 import secrets
 import shutil
+import socket
+import ssl
 import stat
 import sys
+import threading
 import time
 from typing import NamedTuple
 from urllib.parse import urljoin, urlsplit
@@ -96,6 +102,8 @@ class _File(NamedTuple):
 _MOBILE = _File('mobilenet_v3_small-047dcff4.pth',
                 'https://download.pytorch.org/models/mobilenet_v3_small-047dcff4.pth',
                 '047dcff4addef86ea5bc2eff13c9614dc11f47ab1160d0a71a25e7db994f4e1f', 10_306_551)
+_LOCAL_ONLY = ContextVar('local_model_import', default=False)
+_LOCAL_CHANGED = '本地模型文件已变化，请重新检查文件后再导入。'
 
 
 if hashlib.sha256(_SUMS).hexdigest() != _SUMS_SHA:
@@ -197,6 +205,41 @@ def _lock(fd, write):
         raise WeightError('正在下载或校验中，请稍后再试') from None
 
 
+@contextmanager
+def _locked_directory(path, *, write=False, create=False):
+    with _directory(path, create=create) as fd, ExitStack() as release:
+        try:
+            _lock(fd, write)
+        except OSError as exc:
+            # Some macOS volumes only support flock on regular files. Readers
+            # never create a lock. Writers never truncate or remove a prior one.
+            if sys.platform != 'darwin' or exc.errno not in (
+                    errno.EISDIR, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
+                raise
+            name = '.weights.lock'
+            flags = os.O_NOFOLLOW | os.O_NONBLOCK
+            try:
+                info = _stat(fd, name)
+            except FileNotFoundError:
+                if not write:
+                    yield fd
+                    return
+                info = None
+                flags |= os.O_CREAT | os.O_EXCL
+            lock = os.open(name, flags | (os.O_RDWR if write else os.O_RDONLY), 0o600, dir_fd=fd)
+            release.callback(os.close, lock)
+            entry = os.fstat(lock)
+            if (not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1 or entry.st_size
+                    or (info is not None and not os.path.samestat(info, entry))):
+                raise WeightError('模型安装锁异常，请检查目录')
+            _lock(lock, write)
+            if not os.path.samestat(entry, _stat(fd, name)):
+                raise WeightError('模型安装锁已变更')
+            if info is None:
+                release.callback(_remove_owned, release, fd, name, entry)
+        yield fd
+
+
 def _fingerprint(s):
     return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
 
@@ -273,13 +316,32 @@ def _inspect(fd, files, quick=False):
         except FileNotFoundError:
             missing.append(f)
             continue
-        if sys.platform == 'darwin' and info.st_nlink != 1:
+        if info.st_nlink != 1:
             raise WeightError('路径不安全：拒绝多重链接的模型文件')
         if info.st_size != f.size or (quick and f.size <= _BLOCK and
                                     _digest(fd, f.name, info).hex() != f.sha):
             raise WeightError(f'已有文件校验不符，未覆盖：{f.name}')
         have[f] = info
     return have, missing
+
+
+def _missing(key):
+    """Read-only inventory. An invalid/locked snapshot is NOT a missing snapshot."""
+    files = _files(key)
+    vendor = _VISION in files
+    try:
+        path = _path(key)
+        if sys.platform == 'win32':
+            from . import weight_win
+            return weight_win.missing_files(path, files)
+        with _locked_directory(path) as fd:
+            if vendor:
+                _vendor(path)
+            return _inspect(fd, files, quick=True)[1]
+    except FileNotFoundError:
+        if vendor:
+            raise WeightError(_VENDOR_ERROR) from None
+        return files
 
 
 def status(key) -> str:
@@ -289,23 +351,8 @@ def status(key) -> str:
         return weight_win.status()
     if type(key) is not str or key not in _NAMES:
         return '不支持的本地模型'
-    files = _files(key)
-    vendor = _VISION in files
     try:
-        path = _path(key)
-        if sys.platform == 'win32':
-            from . import weight_win
-            missing = weight_win.missing_files(path, files)
-        else:
-            with _directory(path) as fd:
-                _lock(fd, False)
-                if vendor:
-                    _vendor(path)
-                _, missing = _inspect(fd, files, quick=True)
-    except FileNotFoundError:
-        if vendor:
-            return _VENDOR_ERROR
-        missing = files
+        missing = _missing(key)
     except WeightError as e:
         return str(e)
     except (OSError, ImportError, ValueError):
@@ -321,19 +368,32 @@ def status(key) -> str:
 
 _HF_HOSTS = {'huggingface.co', 'cas-bridge.xethub.hf.co', 'cdn-lfs.huggingface.co',
              'cdn-lfs.hf.co', 'cdn-lfs-us-1.hf.co', 'cdn-lfs-eu-1.hf.co'}
+_IDLE_TIMEOUT = 90
+_WAIT_NOTICE = 5
+_POLL = .1
+_RETRIES = 2
+_BACKOFF = 1.
+
+
+class _Retry(WeightError):
+    """Only transient errors from the network reader, never from the writer."""
 
 
 @contextmanager
 def _response(url, cancel):
     # 不读取 netrc、HF 登录、浏览器 Cookie 或代理配置，不自动转发任何头或重定向。
     pytorch = url.startswith('https://download.pytorch.org/')
+    pinned_mobile = url == _MOBILE.url
     options = {}
+    offset = cancel.offset if isinstance(cancel, _Reader) else 0
+    headers = {'Accept-Encoding': 'identity'}
+    if offset:
+        headers['Range'] = f'bytes={offset}-'
     native = sys.platform in ('win32', 'darwin')
     if native:
         if url != _MOBILE.url and not any(url == f.url for key in _NAMES for f in _files(key) if f != _MANIFEST):
             raise WeightError('拒绝非白名单下载')
         # Use the packaged CA set, not an environment override or SSL key log.
-        import ssl
         try:
             import certifi
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -347,17 +407,21 @@ def _response(url, cancel):
         allowed = (u.netloc in {'download.pytorch.org', 'download-r2.pytorch.org'} if pytorch else
                    u.netloc in _HF_HOSTS or re.fullmatch(r'[a-z0-9-]+\.aws\.cdn\.hf\.co', u.netloc))
         if (u.scheme != 'https' or not allowed or u.fragment or '\\' in url
-                or (native and pytorch and u.path != '/models/' + _MOBILE.name)):
+                or (pinned_mobile and u.path != '/models/' + _MOBILE.name)):
             raise WeightError('拒绝非官方或不安全的下载地址')
-        conn = http.client.HTTPSConnection(u.netloc, timeout=15, **options)
+        conn = http.client.HTTPSConnection(u.netloc, timeout=_IDLE_TIMEOUT, **options)
         try:
-            conn.request('GET', u.path + ('?' + u.query if u.query else ''),
-                         headers={'Accept-Encoding': 'identity'})
+            conn.request('GET', u.path + ('?' + u.query if u.query else ''), headers=headers)
+            if isinstance(cancel, _Reader):
+                cancel.sock = getattr(conn, 'sock', None)
+            _check(cancel)
             with conn.getresponse() as r:
                 if r.status in (301, 302, 303, 307, 308) and r.getheader('Location'):
                     url = urljoin(url, r.getheader('Location'))
                     continue
-                if r.status != 200:
+                if r.status in (408, 429) or 500 <= r.status < 600:
+                    raise _Retry(f'服务器暂时不可用（HTTP {r.status}）')
+                if r.status != 200 and not (offset and r.status == 206):
                     raise WeightError(f'官方下载失败（HTTP {r.status}），请稍后重试')
                 yield r
                 return
@@ -366,25 +430,140 @@ def _response(url, cancel):
     raise WeightError('官方下载重定向次数过多')
 
 
+class _Reader(threading.Event):
+    """One GET. The I/O thread owns no file, hash, UI callback or user event."""
+    sock = None
+
+    def __init__(self, offset):
+        super().__init__()
+        self.offset = offset
+        self.queue = Queue(maxsize=2)
+
+    def send(self, item):
+        while not self.is_set():
+            try:
+                self.queue.put(item, timeout=_POLL)
+                return
+            except Full:
+                pass
+
+    def run(self, f):
+        try:
+            with _response(f.url, self) as r:
+                pos = self.offset
+                span = r.getheader('Content-Range')
+                if getattr(r, 'status', 200) == 206:
+                    if not pos or span != f'bytes {pos}-{f.size - 1}/{f.size}':
+                        raise WeightError('续传范围与原文件不符，已停止，请重新下载')
+                elif span is not None:
+                    raise WeightError('下载范围响应异常，已停止，请重新下载')
+                else:
+                    pos = 0
+                if (r.getheader('Content-Length') not in (None, str(f.size - pos)) or
+                        r.getheader('Content-Encoding') not in (None, 'identity')):
+                    raise WeightError('下载文件大小或编码不符，请重新下载')
+                if pos != self.offset:
+                    self.send('restart')  # HTTP 200 ignored Range: never append it.
+                while not self.is_set():
+                    block = r.read1(min(_BLOCK, f.size + 1 - pos))
+                    if not block:
+                        if pos != f.size:
+                            raise _Retry('连接提前断开，文件接收不完整')
+                        break
+                    pos += len(block)
+                    if pos > f.size:
+                        raise WeightError('下载超出预期大小，请重新下载')
+                    self.send(block)
+            self.send(None)
+        except WeightError as exc:
+            self.send(exc.with_traceback(None))
+        except TimeoutError:
+            self.send(_Retry('网络连接超时'))
+        except (ConnectionError, socket.gaierror, http.client.IncompleteRead, ssl.SSLEOFError):
+            self.send(_Retry('网络连接中断或无法连接服务器'))
+        except ssl.SSLError:
+            self.send(WeightError('TLS 安全连接或证书校验失败，请检查系统时间和网络后重试'))
+        except OSError as exc:
+            if exc.errno in (errno.ENETDOWN, errno.ENETUNREACH, errno.ENETRESET, errno.EHOSTUNREACH):
+                self.send(_Retry('网络不可达'))
+            else:
+                self.send(WeightError('无法建立下载连接，请检查网络和系统权限后重试'))
+        except Exception:
+            self.send(WeightError('下载响应异常，请检查网络后重试'))
+
+    def stop(self):
+        self.set()
+        if self.sock is not None:
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)  # unblock headers or a body read
+            except OSError:
+                pass
+
+
 def _transfer(f, dst, tick, cancel):
+    # Only the owner may write or reset the stage. A blocked DNS resolver or
+    # late socket response cannot touch it after cancellation or a new attempt.
     sha = hashlib.sha256()
     count = 0
-    with _response(f.url, cancel) as r:
-        if r.getheader('Content-Length') not in (None, str(f.size)):
-            raise WeightError('下载文件大小不符')
-        while True:
+    for attempt in range(_RETRIES + 1):
+        _check(cancel)
+        reader = _Reader(count)
+        worker = threading.Thread(target=reader.run, args=(f,), daemon=True, name='weight-reader')
+        worker.start()
+        resume = '断点续传' if count else ''
+        recovering = bool(attempt)
+        since, notice = time.monotonic(), _WAIT_NOTICE
+        try:
+            while True:
+                _check(cancel)
+                try:
+                    block = reader.queue.get(timeout=_POLL)
+                except Empty:
+                    idle = time.monotonic() - since
+                    if idle >= _IDLE_TIMEOUT:
+                        raise _Retry('等待网络超时')
+                    if idle >= notice:
+                        tick(count, stage=f'等待网络 {int(idle)} 秒')
+                        recovering = True
+                        notice = idle + _WAIT_NOTICE
+                    continue
+                _check(cancel)
+                if isinstance(block, WeightError):
+                    raise block
+                if block is None:
+                    break
+                if block == 'restart':
+                    dst.seek(0)
+                    dst.truncate()
+                    sha, count = hashlib.sha256(), 0
+                    resume = '源站不支持续传，已从头下载'
+                    tick(count, stage='正在重试 ' + resume)
+                else:
+                    dst.write(block)
+                    sha.update(block)
+                    count += len(block)
+                    if recovering:
+                        tick(count, stage=('已恢复下载 ' + resume).rstrip())
+                        recovering, resume = False, ''
+                    else:
+                        tick(count)
+                since, notice = time.monotonic(), _WAIT_NOTICE
+            break
+        except _Retry as exc:
             _check(cancel)
-            block = r.read1(min(_BLOCK, f.size + 1 - count))
-            if not block:
-                break
-            count += len(block)
-            if count > f.size:
-                raise WeightError('下载超出预期大小')
-            dst.write(block)
-            sha.update(block)
-            tick(count)
+            if attempt == _RETRIES or count == f.size:
+                raise WeightError(f'{f.name} 下载失败：{exc}。请检查网络后重试') from None
+            reason = str(exc)
+        finally:
+            reader.stop()
+            worker.join(timeout=_POLL)
+        delay = _BACKOFF * 2 ** attempt
+        action = '尝试断点续传' if count else '重新连接'
+        tick(count, stage=f'正在重试 {attempt + 1}/{_RETRIES}：{reason}，{delay:g} 秒后{action}')
+        cancel.wait(delay)
+    _check(cancel)
     if count != f.size or sha.hexdigest() != f.sha:
-        raise WeightError(f'下载不完整或 SHA-256 校验失败：{f.name}')
+        raise WeightError(f'下载不完整或 SHA-256 校验失败：{f.name}，请重新下载')
 
 
 def _remove_owned(deferred, fd, name, info):
@@ -413,8 +592,95 @@ def _remove_owned(deferred, fd, name, info):
                     unlink_if_same(fresh)
 
 
+def _emit(progress, fraction, stage, name, n, size):
+    # Bytes describe the current file. The percentage is for the whole operation,
+    # including verification and publication, never a rounded-up file fraction.
+    if progress is None:
+        return
+    amount = (f'{n / 1e6:.1f}/{size / 1e6:.1f} MB' if size >= 1_000_000
+              else f'{n}/{size} 字节')
+    progress(fraction, f'{stage} {name} · {amount} · {int(fraction * 100)}%')
+
+
+def _mobile_input(folder, progress=None, cancel=None):
+    """Read only the fixed archive inside the already pinned assets directory."""
+    f = _MOBILE
+    with ExitStack() as pins:
+        if sys.platform == 'win32':
+            from .weight_win import reader
+            try:
+                src = pins.enter_context(reader(folder / f.name))
+            except FileNotFoundError:
+                return None
+            info = os.fstat(src.fileno())
+        else:
+            try:
+                info = _stat(folder, f.name)
+            except FileNotFoundError:
+                return None
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            src = pins.enter_context(os.fdopen(os.open(f.name, flags, dir_fd=folder), 'rb'))
+            if _fingerprint(info) != _fingerprint(os.fstat(src.fileno())):
+                raise WeightError(_LOCAL_CHANGED)
+        if info.st_nlink != 1:
+            raise WeightError('路径不安全：请放入原始文件，不要使用链接')
+        if info.st_size != f.size:
+            raise WeightError(f'{f.name} 大小不符，请移走后重新下载')
+        _emit(progress, .05, '校验本地文件', f.name, 0, f.size)
+        if cancel is not None:
+            _check(cancel)
+        data = src.read(f.size)
+        current = os.fstat(src.fileno()) if sys.platform == 'win32' else _stat(folder, f.name)
+        if current.st_nlink != 1 or _fingerprint(info) != _fingerprint(current):
+            raise WeightError(_LOCAL_CHANGED)
+        if len(data) != f.size or hashlib.sha256(data).hexdigest() != f.sha:
+            raise WeightError(f'{f.name} 校验失败，请移走后重新下载')
+        return data
+
+
+def _mobile_status(state):
+    if state == 'ready':
+        return 'MobileNet 已就位，校验通过'
+    if state == 'local':
+        return 'MobileNet 已找到本地文件，校验后即可离线导入。'
+    return 'MobileNet 缺少权重，需下载约 10.3 MB'
+
+
+def _mobile_source(folder, progress, cancel):
+    data = _mobile_input(folder, progress, cancel)
+    if data is not None:
+        _emit(progress, .9, '校验并转换本地文件', _MOBILE.name, len(data), _MOBILE.size)
+        _check(cancel)
+        return data, '导入'
+    if _LOCAL_ONLY.get():
+        raise WeightError(_LOCAL_CHANGED)
+    return _mobile_archive(progress, cancel), '下载'
+
+
+def _mobile_archive(progress, cancel):
+    """Bounded, pinned input to mobile_restore. No pickle or persistent raw file."""
+    last = 0.
+
+    def tick(n, *, stage=None):
+        nonlocal last
+        now = time.monotonic()
+        if stage or not n or now - last >= .15:
+            _emit(progress, .85 * n / _MOBILE.size, stage or '下载', _MOBILE.name, n, _MOBILE.size)
+            last = now
+        _check(cancel)
+
+    tick(0)
+    with io.BytesIO() as raw:
+        _transfer(_MOBILE, raw, tick, cancel)
+        _emit(progress, .9, '校验并转换', _MOBILE.name, _MOBILE.size, _MOBILE.size)
+        _check(cancel)
+        return raw.getvalue()
+
+
 def _steps(disk, have, missing, progress, cancel, embedded):
     # Verify every existing file before opening any network connection.
+    if _LOCAL_ONLY.get() and any(not embedded or f != _MANIFEST for f in missing):
+        raise WeightError(_LOCAL_CHANGED)
     need = sum(f.size for f in missing)
     if need and shutil.disk_usage(disk).free < need + (32 << 20):
         raise WeightError(f'磁盘空间不足，请预留至少 {need / 1e6 + 34:.0f} MB')
@@ -422,14 +688,17 @@ def _steps(disk, have, missing, progress, cancel, embedded):
     done = 0
     for f in [*have, *missing]:
         _check(cancel)
-        label = ('校验 ' if f in have else '准备 ' if embedded and f == _MANIFEST else '下载 ') + f.name
+        label = '校验' if f in have else '准备' if embedded and f == _MANIFEST else '下载'
         last = 0.
 
-        def tick(n):
+        def tick(n, verify=False, *, stage=None):
             nonlocal last
             now = time.monotonic()
-            if n == 0 or now - last >= .15:
-                progress(.99 * ((done + n) / total), f'{label} · {n / f.size:.1%}')
+            if stage or n == 0 or now - last >= .15:
+                # Reserve part of each new file for the on-disk SHA-256 pass.
+                count = n if f in have else (.9 * f.size + .1 * n if verify else .9 * n)
+                _emit(progress, .99 * ((done + count) / total),
+                      stage or ('校验写入' if verify else label), f.name, n, f.size)
                 last = now
             _check(cancel)
 
@@ -443,15 +712,19 @@ def _write(f, dst, tick, cancel, embedded):
         dst.write(_SUMS)
     else:
         _transfer(f, dst, tick, cancel)
+    tick(0, True)
+    return _verify_write(f, dst, cancel, lambda n: tick(n, True))
+
+
+def _verify_write(f, dst, cancel, tick=None):
     dst.flush()
     os.fsync(dst.fileno())
     info = os.fstat(dst.fileno())
-    if sys.platform in ('win32', 'darwin'):
-        dst.seek(0)
-        if (info.st_nlink != 1 or info.st_size != f.size or
-                _read_digest(dst, f.size, cancel).hex() != f.sha or
-                _fingerprint(info) != _fingerprint(os.fstat(dst.fileno()))):
-            raise WeightError(f'安装文件写入校验失败，未安装：{f.name}')
+    dst.seek(0)
+    if (info.st_nlink != 1 or info.st_size != f.size or
+            _read_digest(dst, f.size, cancel, tick).hex() != f.sha or
+            _fingerprint(info) != _fingerprint(os.fstat(dst.fileno()))):
+        raise WeightError(f'安装文件写入校验失败，未安装：{f.name}')
     return info
 
 
@@ -462,16 +735,46 @@ def _run(path, files, progress, cancel, *, viclip=False, embedded=False):
         missing = weight_win.run(path, files, progress, cancel, embedded)
     else:
         missing = _run_posix(path, files, progress, cancel, viclip, embedded)
-    progress(1., '文件校验及安装完成')
+    last = missing[-1] if missing else files[-1]
+    _emit(progress, 1., '文件校验及安装完成', last.name, last.size, last.size)
     if embedded and missing == [_MANIFEST]:
         return '本地校验完成，已离线补齐清单'
     return '下载并校验完成' if missing else '本地文件校验通过，无需下载'
 
 
+@contextmanager
+def _stage_posix(fd, temps, deferred):
+    tmp = '.weights-' + secrets.token_hex(16) + '.part'
+    flags = os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_RDWR
+    with os.fdopen(os.open(tmp, flags, 0o600, dir_fd=fd), 'w+b') as dst:
+        temps.callback(_remove_owned, deferred, fd, tmp, os.fstat(dst.fileno()))
+        yield tmp, dst
+
+
+def _publish_posix(path, fd, have, staged, cancel, deferred):
+    # 全部校验通过后才提交；同目录硬链接是原子且不覆盖的，清单最后发布。
+    _check(cancel)
+    with _directory(path) as current, ExitStack() as rollback:
+        if not os.path.samestat(os.fstat(current), os.fstat(fd)):
+            raise WeightError('安装目录已变更')
+        for f, info in have.items():
+            if _fingerprint(info) != _fingerprint(_stat(fd, f.name)):
+                raise WeightError('已有文件已变更，停止安装')
+        for f, (tmp, info) in staged.items():
+            _check(cancel)
+            if info.st_size != f.size or _fingerprint(info) != _fingerprint(_stat(fd, tmp)):
+                raise WeightError('临时文件已变更，停止安装')
+            os.link(tmp, f.name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+            rollback.callback(_remove_owned, deferred, fd, f.name, info)
+            if not os.path.samestat(info, _stat(fd, f.name)):
+                raise WeightError('安装文件已变更')
+        _check(cancel)
+        rollback.pop_all()
+
+
 def _run_posix(path, files, progress, cancel, viclip, embedded):
-    with ExitStack() as deferred, _directory(path, create=not viclip) as fd, ExitStack() as temps:
-        _lock(fd, True)
-        progress(0., '检查本地运行文件和磁盘空间')
+    with ExitStack() as deferred, _locked_directory(path, write=True, create=not viclip) as fd, ExitStack() as temps:
+        _emit(progress, 0., '检查本地文件和磁盘空间', files[0].name, 0, files[0].size)
         if viclip:
             _vendor(path, cancel)
         have, missing = _inspect(fd, files)
@@ -481,31 +784,10 @@ def _run_posix(path, files, progress, cancel, viclip, embedded):
                 if _digest(fd, f.name, have[f], cancel, tick).hex() != f.sha:
                     raise WeightError(f'已有文件校验不符，未覆盖：{f.name}')
             else:
-                tmp = '.weights-' + secrets.token_hex(16) + '.part'
-                readback = sys.platform == 'darwin'
-                flags = os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | (os.O_RDWR if readback else os.O_WRONLY)
-                with os.fdopen(os.open(tmp, flags, 0o600, dir_fd=fd), 'w+b' if readback else 'wb') as dst:
-                    temps.callback(_remove_owned, deferred, fd, tmp, os.fstat(dst.fileno()))
+                with _stage_posix(fd, temps, deferred) as (tmp, dst):
                     staged[f] = tmp, _write(f, dst, tick, cancel, embedded)
-
-        # 全部校验通过后才提交；同目录硬链接是原子且不覆盖的，清单最后发布。
-        progress(.99, '校验完成，准备安装')
-        _check(cancel)
-        with _directory(path) as current, ExitStack() as rollback:
-            if not os.path.samestat(os.fstat(current), os.fstat(fd)):
-                raise WeightError('安装目录已变更')
-            for f, info in have.items():
-                if _fingerprint(info) != _fingerprint(_stat(fd, f.name)):
-                    raise WeightError('已有文件已变更，停止安装')
-            for f, (tmp, info) in staged.items():
-                _check(cancel)
-                if info.st_size != f.size or _fingerprint(info) != _fingerprint(_stat(fd, tmp)):
-                    raise WeightError('临时文件已变更，停止安装')
-                os.link(tmp, f.name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
-                rollback.callback(_remove_owned, deferred, fd, f.name, info)
-                if not os.path.samestat(info, _stat(fd, f.name)):
-                    raise WeightError('安装文件已变更')
-            rollback.pop_all()
+        _emit(progress, .99, '校验通过，准备安装', f.name, f.size, f.size)
+        _publish_posix(path, fd, have, staged, cancel, deferred)
     return missing
 
 
