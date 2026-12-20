@@ -25,12 +25,14 @@ class MacStartup(unittest.TestCase):
 
     def test_dependencies(self):
         requirements = Path(__file__).resolve().parents[1] / 'requirements.txt'
-        pins = [Requirement(s) for s in requirements.read_text().splitlines() if s and not s.startswith('#')]
-        for system, cv, np in [('darwin', '4.12.0.88', '2.2.6'), ('linux', '5.1.0.95', '2.5.5')]:
+        pins = [Requirement(s) for s in requirements.read_text('utf-8').splitlines() if s and not s.startswith('#')]
+        for system, cv, np in [('darwin', '>=4.12.0.88,<4.13', '>=2.2.6,<2.3'),
+                               ('linux', '>=5.0.0.93,<5.2', '>=2.4.6,<3')]:
             env = {'sys_platform': system, 'platform_machine': 'x86_64'}
             selected = [r for r in pins if not r.marker or r.marker.evaluate(env)]
-            for name, version in [('opencv-python-headless', cv), ('numpy', np), ('portable-ffmpeg-full', '0.5.0')]:
-                self.assertEqual([str(r.specifier) for r in selected if r.name == name], ['==' + version])
+            for name, spec in [('opencv-python-headless', cv), ('numpy', np), ('portable-ffmpeg-full', '==0.5.0')]:
+                self.assertEqual([r.specifier for r in selected if r.name == name],
+                                 [Requirement(name + spec).specifier])
 
     def test_platform_and_home(self):
         with patch.object(sys, 'platform', 'darwin'), patch.object(platform, 'machine', return_value='x86_64'), \

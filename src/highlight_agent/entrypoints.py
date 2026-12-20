@@ -15,9 +15,9 @@ def _prepare_data() -> Path:
         root = data_root()
         if sys.platform in ('win32', 'darwin'):
             from .native_bundle import _safe
-            from .paths import wemm_python
+            from .paths import _configured_python
             _safe(Path(os.environ.get('HIGHLIGHT_RUNTIME_ROOT', root)))
-            python = wemm_python()  # never resolve a user-selected venv symlink
+            python = _configured_python()  # Check the actual path even when the worker is disabled.
             if 'HIGHLIGHT_WEMM_PYTHON' not in os.environ:
                 _safe(python.parent)
                 if sys.platform == 'win32':

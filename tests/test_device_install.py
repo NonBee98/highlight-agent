@@ -37,7 +37,8 @@ class DeviceInstall(unittest.TestCase):
 
     def worker(self, home, tag='cpu'):
         windows = sys.platform == 'win32'
-        groups = {'.venv-wemm': ('torch', 'torchvision', 'transformers', 'safetensors', 'av')}
+        groups = {'.venv-wemm': ('torch', 'torchvision', 'transformers', 'safetensors', 'av',
+                                 'scipy', 'psutil', 'accelerate', 'numpy', 'PIL', 'tokenizers')}
         if sys.platform == 'linux':
             groups['.venv-transnet'] = ('torch', 'transnetv2_pytorch', 'ffmpeg', 'numpy', 'tqdm')
         for folder, names in groups.items():
@@ -52,6 +53,8 @@ class DeviceInstall(unittest.TestCase):
             for pkg in names:
                 (site / pkg).mkdir(parents=True)
                 (site / pkg / '__init__.py').write_text('raise AssertionError("imported worker")')
+            if folder == '.venv-wemm':
+                (site / 'soundfile.py').write_text('raise AssertionError("imported worker")')
             if sys.platform == 'darwin':
                 (site / 'torch-2.10.0.dist-info').mkdir()
                 (site / 'torchvision-0.25.0.dist-info').mkdir()

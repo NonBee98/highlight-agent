@@ -25,8 +25,6 @@ def _runtime_note():
 def _runtime_text(text):
     if text.startswith('独立 PyTorch') and text.endswith('运行库已就绪。'):
         return 'AI 组件已就绪'
-    if text.startswith('独立 PyTorch 环境未完成安装'):
-        return 'AI 组件没有安装完整。原来的文件已保留，请先修复安装。'
     return (text.replace('独立 PyTorch 运行库和推理依赖', 'PyTorch 和相关组件')
             .replace('独立 PyTorch', 'PyTorch').replace('PyTorch 运行库', 'AI 组件（PyTorch）')
             .replace('推理依赖', '相关组件').replace('依赖包', '安装包')
@@ -43,6 +41,15 @@ def _status(key):
 
 
 def _problem(text, fallback='下载失败，请检查网络后重试'):
+    if '证书' in text or 'TLS' in text:
+        return '证书校验失败，请检查系统时间和网络'
+    if '代理' in text:
+        return '无法使用本机代理，请检查代理端口或关闭下载代理'
+    if '下载源' in text:
+        return '下载源设置有误，请检查 HIGHLIGHT_MODEL_SOURCE'
+    status = re.search(r'HTTP ([45][0-9]{2})\b', text)
+    if status:
+        return f'下载服务器返回 HTTP {status[1]}，请稍后重试'
     if '超时' in text:
         return '网络超时'
     if '中断' in text or '断开' in text:
@@ -356,7 +363,7 @@ def panel(local_editor):
         if phase == 'failed':
             return gr.update(visible=available, value='重试安装 AI 组件'), escape(text.split('。请在')[0]), clock
         if not available:
-            return gr.update(visible=False), '请重启编辑器后再检查。', clock
+            return gr.update(visible=False), escape(text or '请重启编辑器后再检查。'), clock
         if bootstrap.offline_requested():
             return gr.update(visible=True, value='离线安装 AI 组件'), '离线模式，只用本地安装包。', clock
         return gr.update(visible=True), 'ViCLIP 和 WeMM 需要 AI 组件。', clock
@@ -371,7 +378,7 @@ def panel(local_editor):
             if phase in ('running', 'ready'):
                 return runtime_view(phase, text)
             if not bootstrap.can_install_ai():
-                return gr.update(visible=False), '这台电脑不需要或不支持安装 AI 组件，未做更改。', gr.skip()
+                return runtime_view(phase, text)
             # None denotes a non-cancellable dependency install, not a weight transfer.
             _active[request.session_hash] = None
         try:
@@ -440,11 +447,11 @@ def panel(local_editor):
         update(watch_auto, [transfer, picker], [summary, meter, note, auto_clock, download], **quick)
     if not portable:
         phase, _ = runtime_setup.snapshot()
-        if phase in ('running', 'ready', 'failed') or bootstrap.can_install_ai():
+        available = phase not in ('running', 'ready') and bootstrap.can_install_ai()
+        if phase in ('running', 'ready', 'failed', 'skipped') or available:
             runtime_note = gr.HTML('正在检查 AI 组件…', elem_id='ai_runtime_note', elem_classes=['modal-desc'],
                                    visible=phase != 'ready')
-            runtime = gr.Button('安装 AI 组件', elem_id='ai_runtime_install',
-                                visible=phase not in ('running', 'ready'))
+            runtime = gr.Button('安装 AI 组件', elem_id='ai_runtime_install', visible=available)
             runtime_clock = gr.Timer(1, active=False)
             outputs = [runtime, runtime_note, runtime_clock]
             runtime.click(install_runtime, None, outputs, api_visibility='private',

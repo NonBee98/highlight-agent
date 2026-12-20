@@ -51,7 +51,8 @@ def _roots():
 def available():
     try:
         home, worker = _roots()
-        return (not os.path.lexists(worker) and not os.path.lexists(home / '.wemm-installing')
+        return (not os.path.lexists(worker) and not os.path.lexists(home / '.ai-repair-ready')
+                and not os.path.lexists(home / '.wemm-installing')
                 and not boot.ai_busy())
     except (ValueError, RuntimeError, OSError, StartupError):
         return False

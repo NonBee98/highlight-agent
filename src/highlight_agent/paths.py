@@ -28,10 +28,28 @@ def _wemm_at(home: Path) -> Path:
     return home / '.venv-wemm' / ('Scripts/python.exe' if sys.platform == 'win32' else 'bin/python')
 
 
-def wemm_python() -> Path:
+def _configured_python() -> Path:
     # venv 的 bin/python 往往是符号链接，resolve 会丢失独立环境。
     python = os.environ.get('HIGHLIGHT_WEMM_PYTHON')
     if python is not None:
         return _absolute(Path(python), 'HIGHLIGHT_WEMM_PYTHON')
     from .bootstrap import _active_home
     return _wemm_at(_active_home(data_root()))
+
+
+def wemm_python() -> Path:
+    python = _configured_python()
+    if (sys.platform in ('win32', 'darwin') and 'HIGHLIGHT_WEMM_PYTHON' not in os.environ
+            and os.getenv('HIGHLIGHT_PORTABLE') != '1'):
+        root = python.parents[1]
+        if root.is_dir() and root.parent == data_root():
+            # Both clients cache the path at import, including for prefetch
+            # before a job checks setup. A directory fails their is_file()
+            # gate and cannot launch an unverified interpreter. Leave a
+            # missing environment selectable for a first install in the UI.
+            from .bootstrap import InstallError, _verified_mode
+            try:
+                _verified_mode(root.parent)
+            except InstallError:
+                return root
+    return python

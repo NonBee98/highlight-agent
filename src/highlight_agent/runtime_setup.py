@@ -9,7 +9,7 @@ from . import bootstrap
 
 _guard = threading.Condition()
 _console = None  # Only the GUI opts in. Never write into the CLI's JSON streams.
-_INCOMPLETE = '独立 PyTorch 环境未完成安装，未覆盖已有目录。请在「设置 → 通用 → 本地模型」检查。'
+_INCOMPLETE = bootstrap._ERRORS['incomplete'] + '。'
 
 
 def use_console(stream):
@@ -72,12 +72,14 @@ class _Attempt:
             self.publish('ready', f'独立 PyTorch{label} 运行库已就绪。')
         elif state == 'incomplete' or mode is not None:
             self.publish('failed', _INCOMPLETE)
+        elif state in ('existing', 'legacy'):
+            self.publish('skipped', bootstrap._ERRORS[state] + '。')
         elif state == 'missing':
             text = ('离线模式，仅可使用本地安装包。' if bootstrap.offline_requested() else
                     '尚未安装 PyTorch，可在「设置 → 通用 → 本地模型」安装。')
             self.publish('skipped', text)
         else:
-            self.publish('skipped', '已有独立环境或本机不适用，未自动安装 PyTorch。')
+            self.publish('skipped', '未启用内置 PyTorch 安装器。')
 
 
 _current = _Attempt('idle', '')
@@ -142,8 +144,9 @@ def wait(cancel, report):
     if phase == 'skipped':
         # Auto-start may be disabled while another process writes the worker.
         try:
-            if bootstrap.ai_state() in ('busy', 'incomplete'):
-                return _INCOMPLETE
+            state = bootstrap.ai_state()
+            if state in ('busy', 'incomplete', 'existing', 'legacy'):
+                return bootstrap._ERRORS[state] + '。'
         except Exception as exc:
             return bootstrap.safe_error(exc)
     return None

@@ -1713,7 +1713,13 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
   // 注意：gr.Group(elem_id=...) 会渲染出内外两层同 id 的 div，
   // 所有按 id 的操作必须同时作用于全部同 id 元素，否则内层永远隐藏。
   var settingsOrigin = null;
-  var settingsPanels = ['general_pop_wrap', 'prep_pop_wrap', 'route_pop_wrap', 'assess_pop_wrap'];
+  // 切换服务商、切页或关闭设置时丢弃未确认的输入；不读值，也不触发 submit。
+  window.NLE.clearKey = function (id) {
+    var field = q('#' + id + ' input[type="password"]');
+    if (!field) return;
+    field.value = '';
+    field.dispatchEvent(new Event('input', {bubbles:true}));
+  };
   // 只记住此浏览器手动选择的模型标识。读设置不写回，也不触发安装。
   window.NLE.modelChoice = function (choice) {
     var key = 'highlight-agent.weight-model.v1', choices = ['mobile', 'viclip', 'wemm'];
@@ -1731,16 +1737,18 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
   function showPopup(id, show) {
     // Safari 点击按钮未必先转移焦点。先让当前数字框自然失焦，再隐藏面板。
     var field = document.activeElement;
-    if (!show && settingsPanels.includes(id) && field?.closest?.('.pop-wrap')?.id === id &&
+    if (!show && settingsOrigin && field?.closest?.('.pop-wrap')?.id === id &&
         field.matches('input[type="number"], input[inputmode="decimal"], input[inputmode="numeric"], #undo_limit input'))
       field.blur();
+    if (!show && id === 'general_pop_wrap') window.NLE.clearKey('assess_api_key');
+    if (!show && id === 'route_pop_wrap') window.NLE.clearKey('advanced_api_key');
     document.querySelectorAll('#' + CSS.escape(id)).forEach(function (el) {
       el.classList.toggle('pop-hidden', !show);
     });
   }
   function popSet(id, show, keyboard) {
     showPopup(id, show);
-    if (!settingsPanels.includes(id)) return;
+    if (!settingsOrigin) return;
     if (!show) {
       if (keyboard) settingsOrigin?.focus({preventScroll:true});
       settingsOrigin = null;
@@ -1772,16 +1780,16 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
     if (gear) {
       if (!gear.disabled) {
         settingsOrigin = gear;
-        // 设置总入口默认打开通用；旧页面尚未挂载通用面板时仍可使用原入口。
-        popToggle(gear.id === 'assess_cfg_btn' && qa('#general_pop_wrap').length
+        // 保留总入口的历史 ID，右键切片评估使用通用面板中的同一份设置。
+        popToggle(gear.id === 'assess_cfg_btn'
                   ? 'general_pop_wrap' : gear.id.replace('_cfg_btn', '_pop_wrap'), e.detail === 0);
       }
       return;
     }
     var tab = e.target.closest && e.target.closest('button[data-settings]');
-    if (tab && tab.closest('.settings-nav')) {
+    if (settingsOrigin && tab && tab.closest('.settings-nav')) {
       var from = tab.closest('.pop-wrap'), to = tab.dataset.settings + '_pop_wrap';
-      if (!from || from.id === to || !settingsPanels.includes(to) || !qa('#' + to).length) return;
+      if (!from || from.id === to || !qa('#' + CSS.escape(to)).length) return;
       showPopup(from.id, false);
       popSet(to, true, e.detail === 0);
       return;
@@ -2359,7 +2367,7 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
     if (inp.dataset.cancel) { delete inp.dataset.cancel; return; }
     commitTc(inp);
   });
-  // Gradio 给同一组的 radio 分配了不同的 name。只为两组设置补方向键；
+  // Gradio 给同一组的 radio 分配了不同的 name。为设置单选组补方向键；
   // 交给原生 click 触发既有 input 保存和显隐逻辑，不直接写 checked。
   function stepSettingRadio(e, popup) {
     var t = e.target;
@@ -2369,7 +2377,7 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
     var step = key === 'ArrowRight' || key === 'ArrowDown' ? 1 :
                key === 'ArrowLeft' || key === 'ArrowUp' ? -1 : 0;
     if (!step) return;
-    var group = t.closest('#assess_mode, #merge_encoder');
+    var group = t.closest('#assess_mode, #merge_encoder, #advanced_mode');
     if (!group || !popup.contains(group)) return;
     var options = qa('input[type="radio"]', group).filter(function (input) {
       return !input.disabled && !input.closest('[aria-disabled="true"], [hidden], [inert]') &&
@@ -2418,7 +2426,7 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
       if (e.key === 'Escape' && !e.isComposing) {
         // 展开的下拉先自行关闭；质量筛选的折叠栏也有 aria-expanded，但不应拦截 Esc。
         if (!q('[role="combobox"][aria-expanded="true"], [aria-haspopup="listbox"][aria-expanded="true"]', popup)) {
-          if (settingsPanels.includes(popup.id)) { e.preventDefault(); e.stopImmediatePropagation(); }
+          if (settingsOrigin) { e.preventDefault(); e.stopImmediatePropagation(); }
           popSet(popup.id, false, true);
         }
       } else stepSettingRadio(e, popup);
@@ -3056,8 +3064,7 @@ body { overflow-x: auto !important; }
 /* 不用 transform 居中：Gradio 的下拉列表以视口为定位参照。 */
 #general_pop_wrap .modal-card:not(:has(.modal-card)),
 #prep_pop_wrap .modal-card:not(:has(.modal-card)),
-#route_pop_wrap .modal-card:not(:has(.modal-card)),
-#assess_pop_wrap .modal-card:not(:has(.modal-card)) {
+#route_pop_wrap .modal-card:not(:has(.modal-card)) {
   transform: none !important; inset: 0 !important; margin: auto !important;
   position: fixed !important;
   height: min(564px, 100dvh - 36px) !important; max-height: calc(100dvh - 36px) !important;
@@ -3877,16 +3884,29 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
 #main_row :is(#prep_row, #route_row) > .form, #route_pop_wrap .model-row > .form {
   flex: 1 1 0 !important; min-width: 0 !important;
 }
-#main_row :is(#prep_cfg_btn, #route_cfg_btn), #route_pop_wrap #model_refresh {
+#main_row :is(#prep_cfg_btn, #route_cfg_btn) {
   box-sizing: border-box; display: flex !important; align-items: center; justify-content: center;
   flex: 0 0 38px !important; width: 38px !important; min-width: 38px !important;
-  height: var(--field-height) !important; min-height: var(--field-height) !important;
   margin: 0 !important; padding: 0 !important; font-size: 0 !important; gap: 0 !important;
-  border-radius: 6px !important; border: 1px solid var(--panel-line) !important;
-  background: #292e35 !important; color: var(--panel-text) !important; box-shadow: none !important;
+}
+/* Button 的 elem_id 在按钮本身；不要覆盖折叠标题、滑杆复位或隐藏组件的 display。 */
+#nle-tab .settings-panel .modal-body :is(#model_refresh, #accel_refresh, #weight_install, #weight_refresh, #weight_cancel, #ai_runtime_install) {
+  box-sizing: border-box; padding: 0 10px !important; gap: 6px !important;
+  font-size: 14px !important; font-weight: 500; line-height: 22px !important;
+  white-space: nowrap;
+}
+#main_row :is(#prep_cfg_btn, #route_cfg_btn),
+#nle-tab .settings-panel .modal-body :is(#model_refresh, #accel_refresh, #weight_install, #weight_refresh, #weight_cancel, #ai_runtime_install) {
+  height: var(--field-height) !important; min-height: var(--field-height) !important;
+  border-radius: var(--input-radius) !important; box-shadow: none !important;
+}
+#main_row :is(#prep_cfg_btn, #route_cfg_btn),
+#nle-tab .settings-panel .modal-body :is(#model_refresh, #accel_refresh, #weight_refresh, #weight_cancel, #ai_runtime_install) {
+  border: 1px solid var(--panel-line) !important;
+  background: #292e35 !important; color: var(--panel-text) !important;
 }
 #main_row :is(#prep_cfg_btn, #route_cfg_btn):not(:disabled):hover,
-#route_pop_wrap #model_refresh:not(:disabled):hover {
+#nle-tab .settings-panel .modal-body :is(#model_refresh, #accel_refresh, #weight_refresh, #weight_cancel, #ai_runtime_install):not(:disabled):hover {
   border-color: var(--panel-accent) !important; background: #353638 !important;
 }
 #main_row :is(#prep_cfg_btn, #route_cfg_btn) img,
@@ -3895,8 +3915,7 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
   filter: brightness(0) invert(.91) !important; flex: none;
 }
 #route_pop_wrap #model_refresh {
-  flex-basis: 78px !important; min-width: 78px !important; gap: 6px !important;
-  font-size: 14px !important; font-weight: 500; align-self: flex-end !important;
+  flex: 0 0 78px !important; min-width: 78px !important; align-self: flex-end !important;
 }
 /* Gradio 将 combobox 嵌在多层 wrap 内。只让最外层承担边线和焦点。 */
 #nle-tab :is(.settings-panel, #prep_row, #route_row) .wrap:has([role="combobox"]) {
@@ -3904,7 +3923,7 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
   width: 100%; min-width: 0 !important; min-height: var(--field-height) !important;
   height: var(--field-height) !important; padding: 0 10px !important;
   background: var(--panel-field) !important; color: var(--panel-text) !important;
-  border: 1px solid var(--panel-line) !important; border-radius: 6px !important;
+  border: 1px solid var(--panel-line) !important; border-radius: var(--input-radius) !important;
   box-shadow: none !important;
 }
 #nle-tab :is(.settings-panel, #prep_row, #route_row) .wrap:has([role="combobox"]):hover {
@@ -3927,16 +3946,9 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
   border-radius: 7px !important; padding: 4px !important;
   box-shadow: 0 8px 24px #0007 !important;
 }
-#nle-tab :is(.settings-panel, #prep_row, #route_row) [role="option"] {
-  font-size: 14px !important; color: #e0e4ea !important; border-radius: 4px !important;
+#nle-tab :is(.settings-panel, #prep_row, #route_row) [role="option"] + [role="option"] {
+  margin-top: 6px !important;
 }
-#nle-tab :is(.settings-panel, #prep_row, #route_row) [role="option"]:is(:hover, .active, .highlighted) {
-  background: #343b44 !important;
-}
-#nle-tab :is(.settings-panel, #prep_row, #route_row) [role="option"]:is(.selected, [aria-selected="true"]) {
-  background: #403323 !important; color: #ffc769 !important; font-weight: 600;
-}
-#nle-tab :is(.settings-panel, #prep_row, #route_row) [role="option"] span { color: inherit !important; }
 #nle-tab :is(.settings-panel, #prep_row, #route_row) button:focus-visible,
 #nle-tab .settings-panel input:is([type="checkbox"], [type="range"]):focus-visible {
   outline: 2px solid #ffbc51 !important; outline-offset: 2px;
@@ -3945,10 +3957,12 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
 /* 仅处理设置面板。Group 的内外两层可能有同一个 id 和 class，
    遮罩只铺一次；标题在滚动区外，内容超高时只滚动正文。 */
 #nle-tab .settings-panel.pop-wrap {
-  --panel-padding: 20px; --panel-gap: 12px; --layout-gap: var(--panel-gap);
+  --panel-padding: 18px; --settings-gap: 8px; --panel-gap: var(--settings-gap); --layout-gap: var(--panel-gap);
   border-radius: 0 !important; overflow: visible !important;
 }
 #nle-tab .settings-panel .settings-panel { background: transparent !important; }
+/* device_ui.CSS 在编辑器样式之后加载，通用页也使用可缩放的面板间距。 */
+#nle-tab .settings-panel .modal-body { --panel-gap: var(--settings-gap) !important; }
 #nle-tab .settings-panel :is(.modal-head:has(.modal-head), .modal-body:has(.modal-body)) {
   display: contents !important;
 }
@@ -3982,12 +3996,17 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
   box-sizing: border-box; width: 100% !important; min-width: 0 !important; min-height: 0 !important;
   display: flex !important; flex: 1 1 0 !important; flex-flow: column nowrap !important;
   align-items: stretch !important; justify-content: flex-start !important; gap: var(--panel-gap) !important;
-  margin: 0 !important; padding: 16px var(--panel-padding) 20px !important;
+  margin: 0 !important; padding: 10px var(--panel-padding) 14px !important;
   overflow: hidden auto !important; overflow-anchor: none; scroll-padding-block: 16px; scroll-behavior: auto;
   overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: #4c5360 transparent;
 }
 #nle-tab .settings-panel .modal-body:not(:has(.modal-body)) > * {
   margin: 0 !important; flex: none !important; min-width: 0 !important;
+}
+/* 日志信箱保留在 DOM 中；不让绝对定位的输入框撑宽设置页。 */
+#nle-tab .settings-panel .modal-body #weight_notice.tl-hidden {
+  inset-inline-start: 0 !important; width: 1px !important; max-width: 1px !important;
+  overflow: hidden !important;
 }
 /* Gradio 用表单间隙露出的底色做分隔条；这里留真实空白，不叠底或边线。 */
 #nle-tab .settings-panel .modal-body :is(.form, .gr-form, .gr-group, .block, .gr-accordion) {
@@ -4000,7 +4019,28 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
 #nle-tab .settings-panel .modal-body :is(.settings-stack, .form, .gr-form) > * {
   flex: none !important; min-width: 0 !important; max-width: 100% !important;
 }
-#nle-tab .settings-panel .settings-pair { gap: 16px 24px !important; flex-wrap: wrap !important; }
+#nle-tab .settings-panel .settings-pair { gap: 8px 20px !important; flex-wrap: wrap !important; }
+/* Row 的直接子项是两列而非滑杆。按行底对齐，说明换行时不截字。 */
+#nle-tab .settings-panel .settings-pair:has(#min_clip_d):has(#max_clip_d) {
+  align-items: flex-end !important;
+}
+/* 相邻输入有时共用 Gradio 的 form；宽屏并排，窄屏按内容宽度换行。 */
+#nle-tab .settings-panel .modal-body .cloud-pair,
+#nle-tab .settings-panel .modal-body .cloud-pair :is(.form, .gr-form) {
+  flex-flow: row wrap !important; align-items: flex-end !important; gap: 8px 14px !important;
+}
+#nle-tab .settings-panel .cloud-pair :is(#advanced_provider, #assess_provider) {
+  flex: 1 1 190px !important;
+}
+#nle-tab .settings-panel .cloud-pair :is(#advanced_api_key, #assess_api_key) {
+  flex: 1.2 1 254px !important;
+}
+#nle-tab .settings-panel .cloud-pair input[type="password"]::placeholder { color: #c4cbd6; opacity: 1; }
+#nle-tab .settings-panel .cloud-pair:not(:has(input)) { display: none !important; }
+#nle-tab .settings-panel .modal-body .modal-desc :is(code, code *) {
+  color: #ffe1a7 !important; background: #303640 !important; overflow-wrap: anywhere;
+  padding: 1px 4px; border-radius: 4px; font-size: .95em;
+}
 #nle-tab .settings-panel .modal-desc p {
   font-size: 14px !important; line-height: 22px !important; margin: 0 !important;
   color: var(--panel-muted) !important; text-wrap: pretty;
@@ -4008,7 +4048,7 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
 #nle-tab .settings-panel .modal-desc strong {
   color: #ffbf57 !important; font-size: 15px; font-weight: 600; margin-right: 8px;
 }
-#nle-tab .settings-panel .modal-body :is(.merge-heading:not(:has(.merge-heading)), .route-models) {
+#nle-tab .settings-panel .modal-body .merge-heading:not(:has(.merge-heading)) {
   border-top: 1px solid #373c44 !important; padding-top: 16px !important;
 }
 #nle-tab .settings-panel .modal-body :is(label, legend, .label, .block span) {
@@ -4045,25 +4085,43 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
 #nle-tab .settings-panel .modal-body input:is([type="radio"], [type="checkbox"]):checked {
   background: var(--panel-accent) !important; border-color: var(--panel-accent) !important;
 }
-#nle-tab .settings-panel .settings-choice .wrap {
-  display: grid !important; grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px !important; width: 100%; padding: 0 !important;
+#nle-tab .settings-panel .modal-body label:has(input[type="checkbox"]) {
+  width: 100%; box-sizing: border-box; min-height: 28px; gap: 7px !important;
+  cursor: pointer; font-weight: 500;
 }
-#nle-tab .settings-panel .settings-choice .wrap label {
+#nle-tab .settings-panel .modal-body label:hover input[type="checkbox"]:enabled {
+  border-color: var(--panel-accent) !important;
+}
+#nle-tab .settings-panel .settings-choice .wrap {
+  display: grid !important; grid-auto-rows: 1fr;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 164px), 1fr));
+  gap: 6px !important; width: 100%; padding: 0 !important;
+}
+#nle-tab .settings-panel .settings-choice .wrap label,
+#nle-tab :is(.settings-panel, #prep_row, #route_row) [role="option"] {
   display: flex !important; align-items: center; justify-content: flex-start;
-  min-width: 0; min-height: 42px; padding: 8px 14px !important; gap: 10px !important;
+  width: 100%; min-width: 0; min-height: 36px !important; padding: 6px 10px !important; gap: 7px !important;
+  font-size: 14px !important; line-height: 22px !important; color: var(--panel-text) !important;
+  white-space: normal; overflow-wrap: anywhere;
   cursor: pointer; box-sizing: border-box; margin: 0 !important;
   border: 1px solid var(--panel-line) !important; border-radius: 7px !important;
   background: var(--panel-field) !important; box-shadow: none !important;
 }
-#nle-tab .settings-panel .settings-choice .wrap label:hover { border-color: #697483 !important; }
-#nle-tab .settings-panel .settings-choice .wrap label:has(input:checked) {
+#nle-tab .settings-panel .settings-choice .wrap label span,
+#nle-tab :is(.settings-panel, #prep_row, #route_row) [role="option"] span {
+  color: inherit !important; font: inherit !important;
+}
+#nle-tab .settings-panel .settings-choice .wrap label:hover,
+#nle-tab :is(.settings-panel, #prep_row, #route_row) [role="option"]:is(:hover, .active, .highlighted) {
+  border-color: #697483 !important; background: #343b44 !important;
+}
+#nle-tab .settings-panel .settings-choice .wrap label:has(input:checked),
+#nle-tab :is(.settings-panel, #prep_row, #route_row) [role="option"]:is(.selected, [aria-selected="true"]) {
   background: #372e21 !important; border-color: #bc8737 !important;
+  color: #ffca72 !important; font-weight: 600 !important;
 }
-#nle-tab .settings-panel .settings-choice .wrap label:has(input:checked) span {
-  color: #ffca72 !important; font-weight: 600;
-}
-#nle-tab .settings-panel .settings-choice .wrap label:has(input:focus-visible) {
+#nle-tab .settings-panel .settings-choice .wrap label:has(input:focus-visible),
+#nle-tab :is(.settings-panel, #prep_row, #route_row) [role="option"]:focus-visible {
   outline: 2px solid #ffbc51 !important; outline-offset: 2px;
 }
 /* 密码框和独立数字框保持原生输入，只有滑杆附带的数字框采用紧凑尺寸。 */
@@ -4071,9 +4129,13 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
   box-sizing: border-box; min-width: 0 !important; padding: 6px 10px !important;
   min-height: var(--field-height) !important; line-height: 22px !important;
   font-size: 14px !important; color: var(--panel-text) !important;
+  border-radius: var(--input-radius) !important; box-shadow: none !important;
   background: var(--panel-field) !important; border: 1px solid var(--panel-line) !important;
 }
-#nle-tab .settings-panel .modal-body :is(textarea, input[type="password"], input[type="number"]):focus {
+#nle-tab .settings-panel .modal-body :is(textarea, input[type="password"], input[type="number"]):not(.settings-slider *):hover:not(:focus) {
+  border-color: #626c7a !important;
+}
+#nle-tab .settings-panel .modal-body :is(textarea, input[type="password"], input[type="number"]):not(.settings-slider *):focus {
   border-color: var(--panel-accent) !important;
 }
 /* Gradio 的 24px 外壳默认会截断数字框和复位按钮，三者使用同一边框盒高度。 */
@@ -4131,10 +4193,11 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
   width: 14px; height: 14px; border: none; border-radius: 50%; background: var(--panel-accent);
 }
 @media (max-width: 520px), (max-height: 600px) {
-  #nle-tab .settings-panel.pop-wrap { --panel-gap: 10px; --panel-padding: 16px; }
+  #nle-tab .settings-panel.pop-wrap { --settings-gap: 7px; --panel-padding: 12px; }
   #nle-tab .settings-panel .modal-head { padding-block: 7px !important; }
-  #nle-tab .settings-panel .modal-card .modal-body:not(:has(.modal-body)) { padding-block: 14px !important; }
-  #nle-tab .settings-panel .settings-choice .wrap label { padding-inline: 8px !important; gap: 6px !important; }
+  #nle-tab .settings-panel .modal-card .modal-body:not(:has(.modal-body)) { padding-block: 8px !important; }
+  #nle-tab .settings-panel .settings-choice .wrap label,
+  #nle-tab :is(.settings-panel, #prep_row, #route_row) [role="option"] { padding-inline: 8px !important; gap: 6px !important; }
 }
 
 /* 只标记真实运行的按钮，交叉禁用的按钮保持静止。 */
@@ -4373,6 +4436,7 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
 #nle-tab .settings-nav button { cursor: pointer; background: transparent; color: var(--panel-muted);
   flex: none; white-space: nowrap; line-height: 22px;
   font-size: 14px; font-weight: 500; height: 44px; padding: 0 2px; border: none; border-bottom: 2px solid transparent; }
+#nle-tab .settings-panel .settings-nav button:focus-visible { outline-offset: -3px !important; }
 #nle-tab .settings-nav button:hover { color: white; }
 #nle-tab .settings-nav [aria-pressed=true] { color: #ffc56b; border-bottom-color: var(--panel-accent); }
 #nle-tab #general_pop_wrap #undo_limit_row {
@@ -4732,7 +4796,6 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
   display: block; width: 100%; height: 10px; margin-top: 4px; accent-color: var(--panel-accent);
 }
 #general_pop_wrap #weight_actions { gap: 8px; flex-wrap: wrap !important; }
-#general_pop_wrap #weight_actions button { height: 34px; font-size: 13px; }
 """ + PROJECT_CSS + EDITOR_DIALOG_CSS + GALLERY_CSS
 
 NLE_JS, NLE_CSS = with_ui_scale(NLE_JS, NLE_CSS)

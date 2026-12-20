@@ -94,8 +94,8 @@ if _WIN_WARM:
     motion.configure_ui_threads()
 
 _LOCAL_CHOICES = (WEMM,) if SCENE_LAB or _NATIVE_DESKTOP else LOCAL_MODELS
-ROUTE_CHOICES = [(_ROUTE_TITLES[key], label) for key, label in _ROUTE_LABELS.items()
-                 if not SCENE_LAB or key in ("d", "e", "f")]
+ROUTE_CHOICES = [(_ROUTE_TITLES[key], _ROUTE_LABELS[key])
+                 for key in (("f", "d", "e") if SCENE_LAB else _ROUTE_LABELS)]
 ROUTE_KEY = {alias: key for key, label in _ROUTE_LABELS.items()
              for alias in (label, _ROUTE_TITLES[key], key.upper(), key)}  # 兼容旧显示名/内部键
 ROUTE_KEY.update({'云端 · ' + label: key for key, label in _ROUTE_LABELS.items() if key != 'f'})
@@ -2649,7 +2649,7 @@ def _repeat_value(value):
 
 
 _MERGE_DEFAULT = PREP_DEFAULTS["merge_threshold"]
-_MERGE_ENCODERS = [("极速 · MobileNet", "mobilenet"), ("精细 · ViCLIP", "viclip")]
+_MERGE_ENCODERS = [("极速 · MobileNet", "mobilenet"), ("精细 · ViCLIP", "viclip"), ("不合并", "none")]
 # 完整版四种切法共用精细合并；不改便携版和底层 Python API 的轻量默认值。
 _MERGE_ENCODER_DEFAULT = PREP_DEFAULTS["merge_encoder"] if _PORTABLE else "viclip"
 _MERGE_LABELS = {key: label for label, key in _MERGE_ENCODERS}
@@ -2663,7 +2663,7 @@ def _saved_merge_encoder(settings):
 
 def _validate_merge_encoder(value):
     if not isinstance(value, str) or value not in _MERGE_LABELS:
-        raise ValueError("合并模型无效，请在「预处理」中选择 MobileNet 或 ViCLIP")
+        raise ValueError("合并模型无效，请在「预处理」中选择 MobileNet、ViCLIP 或不合并")
     return value
 
 
@@ -2682,6 +2682,19 @@ def _saved_prep_target(settings):
     # 旧配置的 target_clips 是高级处理的片数，不能拿来控制预处理。
     value = _prep_target_value(settings.get("prep_target_clips"))
     return 0 if value is None else value
+
+
+def _merge_controls(encoder):
+    enabled = encoder != "none"
+    return {"interactive": enabled, "info": "过短的片段尽量合并。" if enabled else "不合并时保留短片段。"}
+
+
+def _select_merge_encoder(encoder):
+    if not _valid_prep("merge_encoder", encoder):
+        return gr.skip()
+    _save_prep("merge_encoder", encoder)
+    # 仅切显隐和可用性，不改用户已设的片长、数量或相似度。
+    return gr.update(visible=encoder != "none"), gr.update(**_merge_controls(encoder))
 
 
 def _select_prep_target(value):
@@ -3177,7 +3190,8 @@ def _assess_worker(messages, video, clip, options, cancel):
             messages.put(('error', '已取消，未修改切片。'))
             return
         except (AssessmentError, accel.DeviceError) as exc:
-            messages.put(("error", device_ui.NOT_READY if device_ui.device_error(exc) else str(exc)))
+            detail = device_ui.NOT_READY if device_ui.device_error(exc) else str(exc)
+            messages.put(("error", detail))
             return
         messages.put(("done", _assessed_clip(clip, result)))
     except Exception:
@@ -3233,6 +3247,9 @@ def _commit_assessment(state, request, replacement, cursor):
 
 def on_clip_assess(text, state, mode, local_model, provider, model, model_owner, cursor,
                    request: gr.Request = None):
+    if mode == 'cloud' and request is not None and not _local_editor(request):
+        yield {'log': '⚠️ 请在本机编辑器中运行云端评估。'}
+        return
     session = _model_session(request) if mode == 'local' and local_model == WEMM else None
     try:
         target = _assessment_request(text, state, cursor)
@@ -3255,6 +3272,9 @@ def on_clip_assess(text, state, mode, local_model, provider, model, model_owner,
         stamp = _local_stamp(video) if session else None
         options = dict(mode=mode, local_model=local_model, provider=provider,
                        model=model.strip() if isinstance(model, str) else "")
+        if mode == 'cloud':
+            # options 仅交给评估线程；空值也要冻结，不能在首帧后重新读取。
+            options['api_key'] = _page_api_key(provider, request)
         yield {assess_cfg_btn: gr.update(value="⏳ 评估中…", interactive=False),
                "log": stages[0], "agent_prog": ""}
         if _assessment_task(state, target) is None:
@@ -3264,7 +3284,7 @@ def on_clip_assess(text, state, mode, local_model, provider, model, model_owner,
         elif ((mode == "local" and local_model not in _LOCAL_CHOICES)
               or (mode == "cloud" and (provider != model_owner or provider not in PROVIDER_LABELS
                                        or not options["model"])) or mode not in ("local", "cloud")):
-            out = {"log": "⚠️ 请在「设置」中重新选择评估模型"}
+            out = {"log": "⚠️ 请在「设置 → 通用 → 右键切片评估」中重新选择模型"}
         else:
             if session:
                 _bind_models(ev, session, lambda: _assessment_task(state, target) is not None
@@ -3339,7 +3359,7 @@ def _run_preprocess_impl(video, strategy, scene_sens, smart_th, min_clip_d,
         merge_encoder = _validate_merge_encoder(merge_encoder)
         if _NATIVE_DESKTOP and strategy == "smart_cut" and not _SMART_CUT_AVAILABLE:
             raise ValueError("智能镜头切暂不可用，缺少可选依赖。建议先选「按场景变换切」。")
-        target_clips = _prep_target_value(target_clips)
+        target_clips = 0 if merge_encoder == "none" else _prep_target_value(target_clips)
         if target_clips is None:
             raise ValueError("目标切片数须为 0 到 9999 的整数。")
     except ValueError as exc:
@@ -3372,6 +3392,8 @@ def _preprocess_events(video, strategy, scene_sens, smart_th, min_clip_d,
     if progress is None:
         progress = gr.Progress()
     model_label = _MERGE_LABELS[merge_encoder]
+    if merge_encoder == "none":
+        target_clips = 0
     start = f"准备切片 · 合并方式：{model_label}"
     if target_clips:
         start += f" · 目标 {target_clips} 段"
@@ -3506,7 +3528,10 @@ def _preprocess_events(video, strategy, scene_sens, smart_th, min_clip_d,
     note = stats.get("note")
     summary, timings = [], []
     if merge:
-        if merge["visual"]:
+        disabled = merge.get("disabled") or merge_encoder == "none"
+        if disabled:
+            mode, stage = "不合并，保留短片段", "片长校验"
+        elif merge["visual"]:
             # 旧统计只有 visual；新统计记录实际参与合并的编码器。
             actual = _MERGE_LABELS.get(merge.get("encoder"), model_label)
             mode = f"{actual} 按画面相似度合并"
@@ -3521,8 +3546,8 @@ def _preprocess_events(video, strategy, scene_sens, smart_th, min_clip_d,
             action = "无需合并" if merge["before"] <= 1 else "仅校正片长"
             mode = f"{action}，未调用 {model_label}"
             stage = "片长校验"
-        target = merge.get("target_clips", target_clips)
-        target_note = merge.get("target_note") or ""
+        target = 0 if disabled else merge.get("target_clips", target_clips)
+        target_note = "" if disabled else (merge.get("target_note") or "")
         goal = f"目标 {target} 段，" if target and f"目标 {target} 段" not in target_note else ""
         summary.append(f"初切 {merge['before']} 段 → {goal}最终 {merge['after']} 段（{mode}）")
         if target_note and target_note not in (note or ""):
@@ -3655,6 +3680,45 @@ def _save_wemm_batch(value):
 
 
 _UI_SETTINGS = _load_settings()          # 模块级一次读盘，建组件时用
+
+
+def _model_proxy_panel(app):
+    if not _NATIVE_DESKTOP or config.PORTABLE:
+        return
+    from . import model_fetch, runtime_setup, weight_manager
+
+    key = 'model_system_proxy'
+    enabled = _load_settings().get(key) is True
+    weight_manager.set_system_proxy(enabled)
+
+    def view():
+        locked = weight_manager.has_proxy_override()
+        return dict(value=enabled, interactive=not locked,
+                    info='已指定本机代理，无法在此修改。' if locked else '')
+
+    def restore_model_proxy():
+        # 新标签页使用本进程最后一次保存成功的值，不再应用启动时的快照。
+        with model_fetch.guard:
+            return gr.update(**view())
+
+    def save_model_proxy(value, request: gr.Request):
+        nonlocal enabled
+        with model_fetch.guard:
+            if not _local_editor(request) or type(value) is not bool:
+                gr.Warning('请在本机编辑器中切换模型下载代理。')
+            elif weight_manager.has_proxy_override():
+                gr.Warning('已指定本机代理，无法在此修改。')
+            elif model_fetch.active or runtime_setup.snapshot()[0] == 'running':
+                gr.Warning('正在下载或安装，请完成后再切换代理。')
+            elif value != enabled and _save_settings({key: value}):
+                weight_manager.set_system_proxy(value)
+                enabled = value
+            return gr.update(**view())
+
+    box = gr.Checkbox(label='模型下载使用系统代理', elem_id=key, **view())
+    box.input(save_model_proxy, box, box, preprocess=False, queue=False,
+              show_progress='hidden', api_visibility='private')
+    app.load(restore_model_proxy, None, box, queue=False, show_progress='hidden', api_visibility='private')
 
 
 def _load_device():
@@ -3961,11 +4025,18 @@ def clear_prep_outputs(p_state, prep_state, cur_video=None):
 
 def run_agent(video, route, interval, target_clips, target_duration,
               auto, prep_state, tl_state=None, local_model=WEMM, progress=gr.Progress(),
-              auto_clips=False, auto_duration=False, overwrite_track=False, wemm_batch=True,
+              auto_clips=False, auto_duration=False, provider_label=None, cloud_model=None,
+              overwrite_track=False, wemm_batch=True,
               request: gr.Request = None):
     """开始运行入口：按下先置按钮为「处理中…」禁连点，结束（含失败）恢复。
     build67：高级处理期间「开始预处理」同步禁用，结束恢复。
     build68：渲染/导出同步禁用；恢复时按轨道实际状态（_btns_upd）。"""
+    # 旧调用在两个自动开关后直接传覆盖、批量和可选的 request。
+    if type(provider_label) is bool:
+        if isinstance(overwrite_track, gr.Request):
+            request = overwrite_track
+        overwrite_track, wemm_batch = provider_label, cloud_model is not False
+        provider_label = cloud_model = None
     # 只读本次点击的快照。局部自动不改变等待确认的工作流，也不影响 B/C。
     if ROUTE_KEY.get(route) in ("d", "e", "f"):
         if auto_clips:
@@ -3975,15 +4046,29 @@ def run_agent(video, route, interval, target_clips, target_duration,
     yield from _run_agent_impl(video, route, interval, target_clips, target_duration,
                                auto, prep_state, tl_state, progress=progress,
                                local_model=local_model, public=True, overwrite_track=overwrite_track is True,
-                               wemm_batch=wemm_batch is not False, request=request)
+                               wemm_batch=wemm_batch is not False, request=request,
+                               provider_label=provider_label, cloud_model=cloud_model)
 
 
 def _run_agent_impl(video, route, interval, target_clips, target_duration,
                     auto, prep_state, tl_state=None, progress=gr.Progress(), *,
-                    local_model=WEMM, public=False, overwrite_track=False, wemm_batch=True, request=None):
+                    local_model=WEMM, public=False, overwrite_track=False, wemm_batch=True, request=None,
+                    provider_label=None, cloud_model=None):
     local = ROUTE_KEY.get(route) == "f" and local_model in LOCAL_MODELS
-    worker = (functools.partial(_agent_events, overwrite_track=overwrite_track, wemm_batch=wemm_batch)
-              if SCENE_LAB else _agent_events)
+    worker = _agent_events
+    if SCENE_LAB:
+        cloud = None
+        if ROUTE_KEY.get(route) in ('d', 'e'):
+            from .agent.scene_backend import BoundSceneCloud
+
+            if request is not None and not _local_editor(request):
+                yield {'log': '⚠️ 请在本机编辑器中运行云端处理。'}
+                return
+            # 首帧前锁定本页选择和对应账号。快照只随服务端 worker 传递，不进入 State。
+            owner = PROVIDER_KEYS.get(provider_label) if isinstance(provider_label, str) else None
+            cloud = BoundSceneCloud(owner, cloud_model, api_key=_page_api_key(owner, request))
+        worker = functools.partial(_agent_events, overwrite_track=overwrite_track, wemm_batch=wemm_batch,
+                                   cloud=cloud)
     yield from _job_stream(tl_state, public, "start_btn", worker,
                            video, route, interval, target_clips, target_duration,
                            auto, prep_state, local_model, progress=progress,
@@ -4065,8 +4150,10 @@ def _check_scene_anchors(result, edl, prepared):
 
 
 def _scene_events(key, local_model, auto, prepared, state, tid, track_id, cancel, progress, *,
-                  overwrite_track=False, wemm_batch=True):
+                  overwrite_track=False, wemm_batch=True, cloud=None):
     """沿用项目锁、后台队列和自动渲染，按点击时的设置落轨。不经过旧 Agent.run。"""
+    from .agent.scene_backend import BoundSceneCloud, CloudBindingError
+
     manual = bool(prepared and prepared.get('manual'))
     matches = scene_ui.manual_current if manual else scene_ui.matches
 
@@ -4147,6 +4234,9 @@ def _scene_events(key, local_model, auto, prepared, state, tid, track_id, cancel
             if mode == "wemm":
                 # 冷、热启动共用点击快照；后端按实际设备和运行时能力决定是否成批。
                 options["wemm_batch"] = wemm_batch
+            else:
+                # 未带选择的旧调用也不能退回 HighlightAgent 的全局账号。
+                options['cloud'] = cloud if cloud is not None else BoundSceneCloud(None, None)
             session = None
             # 只经运行时的公共入口；Windows 使用原生池，不直接导入 Linux 快照池。
             if mode == "wemm" and _warm_enabled():
@@ -4207,6 +4297,8 @@ def _scene_events(key, local_model, auto, prepared, state, tid, track_id, cancel
             events.put(("result", (result, edl, folder, compilation, measured)))
         except InterruptedError:
             events.put(("error", "已取消或原轨道已变化，未写入结果。"))
+        except CloudBindingError as exc:
+            events.put(('error', str(exc)))
         except Exception as exc:
             # 供应商异常可能含认证信息，不把原文传给浏览器。
             events.put(("error", device_ui.NOT_READY if device_ui.device_error(exc) else error))
@@ -4291,13 +4383,14 @@ def _scene_events(key, local_model, auto, prepared, state, tid, track_id, cancel
 
 def _agent_events(video, route, interval, target_clips, target_duration, auto,
                   prep_state, local_model=WEMM, *, tl_state, progress, start_task_id, start_track_id,
-                  cancel_ev, segments, task_video=None, scene_prep=None, overwrite_track=False, wemm_batch=True):
+                  cancel_ev, segments, task_video=None, scene_prep=None, overwrite_track=False, wemm_batch=True,
+                  cloud=None):
     """点击「开始运行」：按所选路线（B/C/D/E/F）流式更新 UI。"""
     key = ROUTE_KEY.get(route)
     if SCENE_LAB:
         yield from _scene_events(key, local_model, auto is True, scene_prep, tl_state,
                                  start_task_id, start_track_id, cancel_ev, progress,
-                                 overwrite_track=overwrite_track, wemm_batch=wemm_batch)
+                                 overwrite_track=overwrite_track, wemm_batch=wemm_batch, cloud=cloud)
         return
     if not key:
         yield {"log": "❌ 请重新选择高级处理方式"}
@@ -4617,8 +4710,7 @@ def _confirm_render_impl(agent_state, tl_state):
 
 
 def _write_env(env_name, value):
-    """写项目 .env：替换已有行否则追加（不读不回显其它行内容）。
-    update_api_key / switch_provider / select_model 共用。"""
+    """只保存服务商和模型偏好；密钥提交不经过此路径。"""
     env_path = os.path.join(config.ROOT_DIR, ".env")
     lines, done = [], False
     if os.path.exists(env_path):
@@ -4640,54 +4732,138 @@ def _cloud_route(route, shown=True):
     return shown and ROUTE_KEY.get(route) in ("b", "c", "d", "e")
 
 
-def _provider_key_value(label):
-    # Never serialize a provider secret into Gradio's page configuration or updates.
-    return ""
+def _key_box(elem_id, visible):
+    return gr.Textbox(label="API Key · 回车确认，仅本页有效", elem_id=elem_id,
+                      value="", type="password", lines=1, visible=visible, interactive=True,
+                      html_attributes=gr.InputHTMLAttributes(autocomplete="off", spellcheck=False,
+                                                             autocapitalize="off", autocorrect="off"))
 
 
-def update_api_key(key_text, provider_label, route="d", shown=True):
-    """仅在当前进程使用，不写到项目目录。"""
-    if not _cloud_route(route, shown):
-        return {"log": gr.skip()}
-    key_text = (key_text or "").strip()
-    if not key_text:
-        return {"log": "⚠️ 请输入服务商提供的密钥（API Key）。"}
-    pkey = PROVIDER_KEYS.get(provider_label) or config.current_provider()
-    env_name = config.PROVIDERS[pkey]["key_env"]
-    os.environ[env_name] = key_text
-    return {"log": f"{config.PROVIDERS[pkey]['label']} 的密钥仅在本次运行生效"}
+# 两个面板只共享同页同厂商的提交值。按提交顺序过期；不依赖下一次访问来清理。
+_PAGE_KEYS = {}
+_PAGE_KEY_LIMIT = 128
+_PAGE_KEY_TTL = 30 * 60
+_page_key_lock = threading.Lock()
+_page_key_timer = None
+
+
+def _expire_page_keys(now):
+    while _PAGE_KEYS:
+        slot = next(iter(_PAGE_KEYS))
+        if _PAGE_KEYS[slot][0] > now:
+            break
+        del _PAGE_KEYS[slot]
+
+
+def _schedule_key_cleanup(now):
+    global _page_key_timer
+    if _PAGE_KEYS and _page_key_timer is None:
+        delay = next(iter(_PAGE_KEYS.values()))[0] - now
+        _page_key_timer = threading.Timer(delay, _sweep_page_keys)
+        _page_key_timer.daemon = True
+        _page_key_timer.start()
+
+
+def _sweep_page_keys():
+    global _page_key_timer
+    with _page_key_lock:
+        _page_key_timer = None
+        now = time.monotonic()
+        _expire_page_keys(now)
+        _schedule_key_cleanup(now)
+
+
+def _discard_page_keys(request: gr.Request):
+    session = _model_session(request)
+    if session:
+        with _page_key_lock:
+            for slot in tuple(_PAGE_KEYS):
+                if slot[0] == session:
+                    del _PAGE_KEYS[slot]
+
+
+def _page_api_key(provider, request):
+    from .agent.clip_assessment import _provider_key
+
+    if not isinstance(provider, str) or provider not in PROVIDER_LABELS:
+        return ''
+    session = _model_session(request)
+    if session:
+        with _page_key_lock:
+            _expire_page_keys(time.monotonic())
+            entry = _PAGE_KEYS.get((session, provider))
+            if entry:
+                return entry[1]
+    elif request is not None and not _local_editor(request):
+        return ''
+    return _provider_key(provider)
+
+
+def _submit_provider_key(text, key, request):
+    # 无论成功或拒绝，都清空输入。只给本机同源页面回送固定提示，绝不回送口令或异常。
+    session = _model_session(request)
+    if not session or len(session) > 256:
+        return gr.update(value="", placeholder="请在本机编辑器中输入")
+    if not isinstance(key, str) or key not in PROVIDER_LABELS:
+        return gr.update(value="", placeholder="请先选好云端服务商，再输入密钥")
+    value = text.strip() if isinstance(text, str) else ""
+    if not value or len(value) > 4096 or not value.isascii() or not value.isprintable() or ' ' in value:
+        return gr.update(value="", placeholder="请输入有效的 API Key")
+    with _page_key_lock:
+        now = time.monotonic()
+        _expire_page_keys(now)
+        slot = (session, key)
+        _PAGE_KEYS.pop(slot, None)
+        if len(_PAGE_KEYS) >= _PAGE_KEY_LIMIT:
+            del _PAGE_KEYS[next(iter(_PAGE_KEYS))]
+        _PAGE_KEYS[slot] = (now + _PAGE_KEY_TTL, value)
+        _schedule_key_cleanup(now)
+    return gr.update(value="", placeholder=f"{PROVIDER_LABELS[key]} 密钥已设置，仅本页有效（30 分钟），未联网验证")
+
+
+def update_api_key(text, label, route, shown, request: gr.Request):
+    key = PROVIDER_KEYS.get(label) if _cloud_route(route, shown) else None
+    return _submit_provider_key(text, key, request)
+
+
+def _submit_assess_key(text, key, mode, owner, request: gr.Request):
+    return _submit_provider_key(text, key if mode == "cloud" and key == owner else None, request)
 
 
 # 各服务商模型列表缓存（fetch_models 填充；🔄 强制刷新）
 _MODEL_CACHE = {}
 
 
-def fetch_models(label, force=False):
-    """模型下拉：OpenAI 兼容 GET {base_url}/models 自动拉取该服务商模型
-    列表（Hermes 同款交互：切服务商自动刷新，🔄 手动强刷）。
-    10s 超时；失败/空列表回退 [默认模型]，已保存的 <NAME>_MODEL 始终可选。"""
-    pkey = PROVIDER_KEYS.get(label) or config.current_provider()
+def _provider_model(owner):
+    if not SCENE_LAB and owner == config.current_provider():
+        return config.get_model()
+    return os.environ.get(f"{owner.upper()}_MODEL") or config.PROVIDERS[owner]['model']
+
+
+def fetch_models(label, route, shown, request: gr.Request):
+    """仅本机用户主动点击「刷新」时查询所选服务商。"""
+    pkey = PROVIDER_KEYS.get(label)
+    if not pkey or not _cloud_route(route, shown) or not _local_editor(request):
+        return gr.skip()
     p = config.PROVIDERS[pkey]
-    models = _MODEL_CACHE.get(pkey) if not force else None
+    models = []
+    try:
+        import httpx
+        from .agent.clip_assessment import _cloud_settings, _valid_cloud_model
+
+        url, key = _cloud_settings(pkey, p['model'], api_key=_page_api_key(pkey, request))
+        with httpx.Client(trust_env=False, follow_redirects=False, timeout=10.) as client:
+            resp = client.get(url.rstrip('/') + '/models', headers={'Authorization': 'Bearer ' + key})
+            resp.raise_for_status()
+            data = resp.json()
+        models = sorted(m["id"] for m in data.get("data", [])
+                        if isinstance(m, dict) and _valid_cloud_model(m.get('id')) and key not in m['id'])
+    except Exception:
+        pass
     if not models:
-        models = []
-        try:
-            import urllib.request
-            req = urllib.request.Request(
-                p["base_url"].rstrip("/") + "/models",
-                headers={"Authorization":
-                         "Bearer " + os.environ.get(p["key_env"], "")})
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                data = json.load(resp)
-            models = sorted(m["id"] for m in data.get("data", [])
-                            if isinstance(m, dict) and m.get("id"))
-        except Exception:
-            models = []
-        if not models:
-            models = [p["model"]]
-        _MODEL_CACHE[pkey] = models
-    cur = config.get_model() if pkey == config.current_provider() \
-        else os.environ.get(f"{pkey.upper()}_MODEL") or p["model"]
+        models = [p["model"]]
+    _MODEL_CACHE[pkey] = models
+    cur = _provider_model(pkey)
     if cur not in models:
         models = [cur] + list(models)
     return gr.Dropdown(choices=models, value=cur)
@@ -4698,28 +4874,31 @@ def select_model(model_name, provider_label, route="d", shown=True):
     每家服务商独立记忆，切回去自动恢复上次选的模型。"""
     if not _cloud_route(route, shown):
         return {"log": gr.skip()}
-    if not model_name:
-        return {"log": "⚠️ 未选择模型"}
-    pkey = PROVIDER_KEYS.get(provider_label) or config.current_provider()
+    from .agent.clip_assessment import _valid_cloud_model
+
+    pkey = PROVIDER_KEYS.get(provider_label)
+    if not pkey or not _valid_cloud_model(model_name):
+        return {"log": "⚠️ 请选择有效的服务商和模型"}
     env_name = f"{pkey.upper()}_MODEL"
     os.environ[env_name] = model_name
     _write_env(env_name, model_name)
     return {"log": f"模型已切换并保存：{model_name}"}
 
 
-def switch_provider(label, route="d", shown=True):
-    """左栏下拉框切换 MaaS 服务商：set_provider + 持久化 VLM_PROVIDER
-    到 .env（build81 用户：运营商选择也要自动保存，重启不丢）。"""
-    if not _cloud_route(route, shown):
-        yield {"log": gr.skip()}
-        return
+def switch_provider(label, route, shown, request: gr.Request):
+    """高级处理切换服务商只用已有配置与缓存，不请求模型列表。"""
     key = PROVIDER_KEYS.get(label)
-    if not key:
-        yield {"log": f"❌ 未知服务商：{label}"}
-        return
+    blank = gr.update(value="", placeholder="")
+    if not key or not _cloud_route(route, shown) or not _local_editor(request):
+        return blank, gr.skip(), gr.skip()
     config.set_provider(key)
     _write_env("VLM_PROVIDER", key)
-    yield {"log": f"已切换并保存云端服务商：{config.PROVIDERS[key]['label']}\n当前模型：{config.get_model()}"}
+    return blank, _model_choices(key), f"已切换并保存云端服务商：{PROVIDER_LABELS[key]}"
+
+
+def _model_choices(owner):
+    model = _provider_model(owner)
+    return gr.update(value=model, choices=list(dict.fromkeys([model, *_MODEL_CACHE.get(owner, [])])))
 
 
 def _smart_cut_available():
@@ -4861,7 +5040,7 @@ def _route_visibility(view):
     local_options = {wemm_batch: gr.update(visible=view["local"]),
                      route_summary: gr.update(value=view["summary"])} if SCENE_LAB else {}
     # 切路线不读取或提交云端设置，进入本地时清空页面上的口令。
-    key_update = gr.update(visible=True) if cloud else gr.update(visible=False, value="")
+    key_update = gr.update(visible=cloud, value="", placeholder="")
     return {route_mode: (view["label"], view["automatic"]),
             b_box: gr.update(visible=view["asr"]),
             cd_box: gr.update(visible=view["interval"],
@@ -4875,7 +5054,7 @@ def _route_visibility(view):
 
 
 def _select_route(label, automatic, previous):
-    # 两种输入共用一个 always_last 事件。快切时中间事件可能被合并，按本会话
+    # 路线和自动开关共用一个 always_last 事件。快切时中间事件可能被合并，按本会话
     # 上次快照保存实际改变的字段，不能用磁盘上其他页面的模式覆盖本页。
     view = _route_state(label, automatic)
     old_label, old_auto = previous
@@ -4886,7 +5065,11 @@ def _select_route(label, automatic, previous):
         changes["auto"] = automatic
     if changes:
         _save_settings(changes)
-    return _route_visibility(view)
+    updates = _route_visibility(view)
+    if view["cloud"] and view["label"] == old_label:
+        # 只切全自动开关时，不打断用户输入。
+        updates[api_key_in] = gr.update(visible=True)
+    return updates
 
 
 def _select_local_model(model):
@@ -4905,6 +5088,7 @@ def _restore_route():
     updates[route_cfg_btn] = gr.update(interactive=True)
     updates[auto]["value"] = view["automatic"]
     if SCENE_LAB:
+        updates[advanced_mode] = gr.update(value=view["label"], interactive=True)
         updates[wemm_batch].update(value=settings.get("wemm_batch") is not False, interactive=True)
     for control in overwrite_controls:
         updates[control] = gr.update(value=settings.get("overwrite_track") is True, interactive=True)
@@ -4915,9 +5099,9 @@ def _restore_route():
         updates[comp] = gr.update(value=manual[key])
     updates[local_model].update(_saved_local_model(settings))
     # 仅显示本进程已选择的服务商和模型；不读取密钥，不请求模型列表。
-    owner, model = config.current_provider(), config.get_model()
+    owner = config.current_provider()
     updates[provider]['value'] = PROVIDER_LABELS[owner]
-    updates[model_sel] = gr.update(value=model, choices=list(dict.fromkeys([model, *_MODEL_CACHE.get(owner, [])])))
+    updates[model_sel] = _model_choices(owner)
     strategy = _prep_initial_state(settings.get('p_strategy'))['strategy']
     updates[p_strategy] = gr.update(value=strategy, interactive=True)
     updates[prep_cfg_btn] = gr.update(interactive=True)
@@ -4928,7 +5112,10 @@ def _restore_route():
         if not _valid_prep(key, value):
             value = _PREP_CHECKS[key] if key in _PREP_CHECKS else _PREP_SLIDERS[key][-1]
         updates[comp] = gr.update(value=value)
-    updates[merge_encoder] = gr.update(value=_saved_merge_encoder(settings))
+    encoder = _saved_merge_encoder(settings)
+    updates[merge_encoder] = gr.update(value=encoder)
+    updates[merge_options] = gr.update(visible=encoder != "none")
+    updates[min_clip_d].update(_merge_controls(encoder))
     count = _saved_prep_target(settings)
     updates[prep_target_clips] = gr.update(value=count)
     updates[merge_threshold]['interactive'] = count == 0
@@ -4971,6 +5158,7 @@ _INITIAL_ASSESS = _saved_assessment(_UI_SETTINGS)
 def _assess_visibility(mode):
     return {assess_local: gr.update(visible=mode == "local"),
             assess_provider: gr.update(visible=mode == "cloud"),
+            assess_api_key: gr.update(visible=mode == "cloud", value="", placeholder=""),
             assess_model: gr.update(visible=mode == "cloud")}
 
 
@@ -4994,10 +5182,11 @@ def _select_assess_mode(mode):
 
 
 def _select_assess_provider(key):
+    blank = gr.update(value="", placeholder="")
     if not isinstance(key, str) or key not in PROVIDER_LABELS:
-        return gr.skip(), gr.skip()
+        return gr.skip(), None, blank
     _save_setting("assess_provider", key)
-    return gr.update(**_assess_models(key, _load_settings())), key
+    return gr.update(**_assess_models(key, _load_settings())), key, blank
 
 
 def _select_assess_model(model, key, owner):
@@ -5033,7 +5222,7 @@ def _settings_panel(elem_id, title):
                 gr.Button("关闭", icon=_icon("x"), elem_classes=["pop-close"],
                           scale=0, min_width=34)
             # 每一类只挂一份 Gradio 表单，左栏齿轮和设置分类访问完全相同的控件。
-            tabs = [("general", "通用"), ("prep", "预处理"), ("route", "高级处理"), ("assess", "切片评估")]
+            tabs = [("general", "通用"), ("prep", "预处理"), ("route", "高级处理")]
             links = "".join(
                 f'<button type="button" data-settings="{key}" '
                 f'aria-pressed="{str(elem_id == key + "_pop_wrap").lower()}">{label}</button>'
@@ -5179,6 +5368,29 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
 
         # ---------- 设置面板：标题固定，内容独立滚动 ----------
         with _settings_panel("general_pop_wrap", "通用设置"):
+            gr.Markdown("**右键切片评估** 右键剪辑轨上的切片，选「AI 评估」只分析这一段，不影响高级处理。",
+                        elem_classes=["modal-desc"], elem_id="assess_heading")
+            assess_mode = gr.Radio(
+                _ASSESS_MODES, label="评估方式", elem_id="assess_mode",
+                info="本地不上传，缺模型时联网下载。云端会分次发送采样画面，可能收费。",
+                elem_classes=["settings-choice"], interactive=True, value=_INITIAL_ASSESS["mode"])
+            assess_local = gr.Dropdown(
+                _LOCAL_CHOICES, label="本地模型", elem_id="assess_local",
+                value=_INITIAL_ASSESS["local"], visible=_INITIAL_ASSESS["mode"] == "local",
+                interactive=True, allow_custom_value=False, filterable=False)
+            with gr.Row(elem_classes=["cloud-pair"]):
+                assess_provider = gr.Dropdown(
+                    [(label, key) for key, label in PROVIDER_LABELS.items()],
+                    label="云端服务商", elem_id="assess_provider", interactive=True,
+                    value=_INITIAL_ASSESS["provider"], visible=_INITIAL_ASSESS["mode"] == "cloud",
+                    filterable=False, min_width=190)
+                assess_api_key = _key_box("assess_api_key", _INITIAL_ASSESS["mode"] == "cloud")
+            assess_model = gr.Dropdown(
+                label="视觉模型 · 可手动输入后回车", elem_id="assess_model",
+                visible=_INITIAL_ASSESS["mode"] == "cloud", interactive=True,
+                allow_custom_value=True, **_INITIAL_ASSESS["model"])
+            # 与模型列表同一回包，防止切换中的旧模型被保存或发往另一家。
+            assess_model_owner = gr.Textbox(value=_INITIAL_ASSESS["provider"], visible=False)
             if SCENE_LAB:
                 general_overwrite_track = _overwrite_checkbox("general_overwrite_track")
             with gr.Row(elem_id="undo_limit_row", elem_classes=["settings-pair"]):
@@ -5195,6 +5407,7 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
                                 else "WeMM 和 ViCLIP 可用 NVIDIA 显卡或 CPU。其他显卡只加速生成视频。智能镜头切使用 CPU。",
                                 elem_classes=["modal-desc"])
             weight_ui.panel(_local_editor)
+            _model_proxy_panel(app)
 
         with _settings_panel("prep_pop_wrap", "预处理"):
             prep_desc = gr.Markdown(_INITIAL_PREP["description"], elem_classes=["modal-desc"])
@@ -5205,15 +5418,16 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
             with gr.Column(min_width=0, elem_classes=["settings-stack"]) as prep_len_group:
                 with gr.Row(elem_classes=["settings-pair"]):
                     with gr.Column(min_width=220):
-                        min_clip_d = _prep_slider('min_clip_d', '每段最短（秒）', '过短的片段尽量合并。')
+                        min_clip_d = _prep_slider('min_clip_d', '每段最短（秒）', **_merge_controls(_saved_merge_encoder(_UI_SETTINGS)))
                     with gr.Column(min_width=220):
                         max_clip_d = _prep_slider('max_clip_d', '每段最长（秒）', '超长则均分，0 不限。')
                 merge_encoder = gr.Radio(
                     _MERGE_ENCODERS, label="合并相邻切片", elem_id="merge_encoder",
-                    info="缺少模型时联网自动下载，不会上传视频。",
+                    info="启用合并时，缺少模型会联网自动下载，不会上传视频。",
                     elem_classes=["settings-choice"], interactive=True,
                     value=_saved_merge_encoder(_UI_SETTINGS))
-            with gr.Accordion("合并数量与相似度", open=False, elem_classes=["quality-filters"]) as merge_options:
+            with gr.Accordion("合并数量与相似度", open=False, elem_classes=["quality-filters"],
+                              visible=_saved_merge_encoder(_UI_SETTINGS) != "none") as merge_options:
                 with gr.Row(elem_classes=["settings-pair"]):
                     with gr.Column(min_width=220):
                         prep_target_clips = gr.Number(
@@ -5224,7 +5438,7 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
                     with gr.Column(min_width=220):
                         merge_threshold = _prep_slider('merge_threshold', '合并所需的相似度', '0 最宽松，调高后合并更少。',
                                                        interactive=_saved_prep_target(_UI_SETTINGS) == 0)
-                merge_help = gr.Markdown("两种方式都用 MobileNet，精细模式还会按需使用 ViCLIP。可在「通用 → 本地模型」提前下载。",
+                merge_help = gr.Markdown("极速和精细都用 MobileNet，精细还会按需使用 ViCLIP。可在「通用 → 本地模型」提前下载。",
                                          elem_classes=["modal-desc"])
             with gr.Accordion("质量筛选", open=False, elem_classes=["quality-filters"]):
                 use_black = gr.Checkbox(value=_PREP_CHECKS['use_black'], elem_id='use_black', label='去掉黑屏')
@@ -5239,11 +5453,33 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
 
         with _settings_panel("route_pop_wrap", "高级处理"):
             if SCENE_LAB:
+                advanced_mode = gr.Radio(
+                    ROUTE_CHOICES, label="处理方式", elem_id="advanced_mode",
+                    elem_classes=["settings-choice"], interactive=False, value=_INITIAL_ROUTE["label"])
                 route_summary = gr.Markdown(_INITIAL_ROUTE["summary"], elem_classes=["modal-desc"])
             else:
                 route_desc = gr.Markdown(_INITIAL_ROUTE["description"], elem_classes=["modal-desc"])
             with gr.Group(visible=_INITIAL_ROUTE["asr"]) as b_box:
                 asr_model = gr.Textbox(value=config.get_asr_model(), interactive=False, label="语音识别模型")
+            with gr.Column(min_width=0, elem_classes=["settings-stack"]):
+                local_model = gr.Dropdown(
+                    label="本地模型", elem_id="local_model", choices=_LOCAL_CHOICES,
+                    interactive=True, allow_custom_value=False, filterable=False,
+                    visible=_INITIAL_ROUTE["local"], **_saved_local_model(_UI_SETTINGS))
+                with gr.Row(elem_classes=["cloud-pair"]):
+                    initial_owner = config.current_provider()
+                    initial_model = _provider_model(initial_owner)
+                    provider = gr.Dropdown(
+                        label="云端服务商", visible=_INITIAL_ROUTE["cloud"], elem_id="advanced_provider",
+                        interactive=True, filterable=False, min_width=190,
+                        choices=list(PROVIDER_LABELS.values()), value=PROVIDER_LABELS[initial_owner])
+                    api_key_in = _key_box("advanced_api_key", _INITIAL_ROUTE["cloud"])
+                with gr.Row(visible=_INITIAL_ROUTE["cloud"], elem_classes=["model-row"]) as model_row:
+                    model_sel = gr.Dropdown(
+                        label="模型 · 可手动输入", choices=[initial_model], value=initial_model,
+                        min_width=0, interactive=True, allow_custom_value=True)
+                    model_refresh = gr.Button("刷新", icon=_icon("reset"), scale=0, min_width=78,
+                                              elem_id="model_refresh")
             auto = gr.Checkbox(
                 label="全自动剪辑", info=("选好后自动生成成片。关闭可先检查切片。" if SCENE_LAB
                                     else "自动决定片数和时长并生成成片。关闭可自行设置。"),
@@ -5270,25 +5506,6 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
                         *_MANUAL_FIELDS["target_duration"][:2], step=5, elem_id="clip_duration",
                         elem_classes=["settings-slider"], interactive=True,
                         value=_MANUAL_FIELDS["target_duration"][2], label="目标总时长（秒）")
-            with gr.Column(min_width=0, elem_classes=["settings-stack", "route-models"]):
-                local_model = gr.Dropdown(
-                    label="本地模型", elem_id="local_model", choices=_LOCAL_CHOICES,
-                    interactive=True, allow_custom_value=False, filterable=False,
-                    visible=_INITIAL_ROUTE["local"], **_saved_local_model(_UI_SETTINGS))
-                provider = gr.Dropdown(
-                    label="云端服务商", visible=_INITIAL_ROUTE["cloud"],
-                    choices=list(PROVIDER_LABELS.values()),
-                    value=PROVIDER_LABELS[config.current_provider()])
-                api_key_in = gr.Textbox(
-                    label="服务商密钥（API Key）", info="回车确认，仅本次有效。",
-                    type="password", lines=1, visible=_INITIAL_ROUTE["cloud"],
-                    value=_provider_key_value(provider.value) if _INITIAL_ROUTE["cloud"] else "")
-                with gr.Row(visible=_INITIAL_ROUTE["cloud"], elem_classes=["model-row"]) as model_row:
-                    model_sel = gr.Dropdown(
-                        label="模型 · 可手动输入", choices=[config.get_model()], value=config.get_model(),
-                        min_width=0, interactive=True, allow_custom_value=True)
-                    model_refresh = gr.Button("刷新", icon=_icon("reset"), scale=0, min_width=78,
-                                              elem_id="model_refresh")
             if SCENE_LAB:
                 with gr.Accordion("选片说明与性能", open=False, elem_classes=["quality-filters"]) as route_details:
                     route_desc = gr.Markdown(_INITIAL_ROUTE["description"], elem_classes=["modal-desc"])
@@ -5296,29 +5513,6 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
                                              info="WeMM 在支持 BF16 的 NVIDIA 显卡上每次处理两片，显存预检未通过时逐片处理。",
                                              visible=_INITIAL_ROUTE["local"], interactive=False,
                                              value=_UI_SETTINGS.get("wemm_batch") is not False)
-
-        with _settings_panel("assess_pop_wrap", _ASSESS_LABEL):
-            gr.Markdown("右键切片 → AI 评估。只分析这一段。" + ("保留已有五档评分。" if SCENE_LAB else ""),
-                        elem_classes=["modal-desc"])
-            assess_mode = gr.Radio(
-                _ASSESS_MODES, label="评估方式", elem_id="assess_mode",
-                info="本地不上传，缺模型时联网下载。云端发送部分画面，可能收费。",
-                elem_classes=["settings-choice"], interactive=True, value=_INITIAL_ASSESS["mode"])
-            assess_local = gr.Dropdown(
-                _LOCAL_CHOICES, label="本地模型", elem_id="assess_local",
-                value=_INITIAL_ASSESS["local"], visible=_INITIAL_ASSESS["mode"] == "local",
-                interactive=True, allow_custom_value=False, filterable=False)
-            assess_provider = gr.Dropdown(
-                [(label, key) for key, label in PROVIDER_LABELS.items()],
-                label="云端服务商", elem_id="assess_provider", interactive=True,
-                value=_INITIAL_ASSESS["provider"], visible=_INITIAL_ASSESS["mode"] == "cloud",
-                info="使用已有密钥，可能多次发送画面。")
-            assess_model = gr.Dropdown(
-                label="视觉模型 · 可手动输入后回车", elem_id="assess_model",
-                visible=_INITIAL_ASSESS["mode"] == "cloud", interactive=True,
-                allow_custom_value=True, **_INITIAL_ASSESS["model"])
-            # 与模型列表同一回包，防止切换中的旧模型被保存或发往另一家。
-            assess_model_owner = gr.Textbox(value=_INITIAL_ASSESS["provider"], visible=False)
 
         # 项目删除确认（标签 ✕ → 确认框；复用 pop-wrap/modal-card 机制）
         with gr.Group(elem_id="task_del_pop_wrap",
@@ -5532,6 +5726,11 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
                 [log_all, p_state, p_run, start_btn, prep_state, agent_prog,
                  monitor, tl_html, tl_state, track_sel, task_tabs,
                  render_btn, export_btn, clip_info, undo_push],
+                js="""(...args) => {
+                    // Gradio 会在 Python 回调前校验隐藏的 Number。只改此次请求，不写回表单。
+                    if (args[17] === 'none') args[18] = 0;
+                    return args;
+                }""",
                 show_progress="hidden")   # 进度浮层不覆盖监视器/时间轴
     # 换视频即清空预处理旧结果（含已送入剪辑的 State）；无旧结果不动日志
     video.change(wrap(clear_prep_outputs, p_outs), [p_state, prep_state, video],
@@ -5574,26 +5773,43 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
     prep_inputs = (scene_th, smart_th, min_clip_d, max_clip_d, use_black, black_th, use_freeze,
                    freeze_d, use_blur, blur_th, use_motion, motion_sensitivity, repeat_strength, merge_threshold)
     prep_groups = [prep_desc, prep_scene_group, prep_smart_group, prep_len_group]
+    # 评估请求只取模型标识。密钥只允许自己的 submit 读取。
     assess_fields = [assess_local, assess_provider, assess_model]
-    app.load(_restore_route, None, [route, route_cfg_btn, *route_outputs, model_sel,
+    app.load(_restore_route, None, [route, route_cfg_btn, *([advanced_mode] if SCENE_LAB else []),
+                                   *route_outputs, model_sel,
                                    *(comp for comp, _ in manual_inputs), auto_clips, auto_duration,
                                    *overwrite_controls, undo_limit, undo_limit_value, undo_preference,
-                                   p_strategy, prep_cfg_btn, *prep_groups, *prep_inputs, merge_encoder, prep_target_clips,
-                                   assess_cfg_btn, assess_mode, *assess_fields, assess_model_owner],
+                                   p_strategy, prep_cfg_btn, *prep_groups, *prep_inputs, merge_encoder, merge_options, prep_target_clips,
+                                   assess_cfg_btn, assess_mode, *assess_fields, assess_model_owner, assess_api_key],
              queue=False, show_progress="hidden", api_visibility="private")
-    assess_save = dict(trigger_mode="always_last", show_progress="hidden",
+    assess_save = dict(trigger_mode="always_last", show_progress="hidden", api_visibility="private",
                        concurrency_id="assessment_settings", concurrency_limit=1)
-    assess_mode.input(_select_assess_mode, [assess_mode], assess_fields, **assess_save)
+    clear_assess = "value => { globalThis.NLE?.clearKey?.('assess_api_key'); return [value]; }"
+    assess_mode.input(_select_assess_mode, [assess_mode], [*assess_fields, assess_api_key], js=clear_assess, **assess_save)
     assess_local.input(lambda m: _save_setting("assess_local", m) if m in _LOCAL_CHOICES else None,
                        [assess_local], None, **assess_save)
     assess_provider.input(_select_assess_provider, [assess_provider],
-                          [assess_model, assess_model_owner], **assess_save)
+                          [assess_model, assess_model_owner, assess_api_key], js=clear_assess, **assess_save)
     assess_model.input(_select_assess_model, [assess_model, assess_provider, assess_model_owner],
                        None, **assess_save)
+    route_triggers = [route.input, auto.input]
+    if SCENE_LAB:
+        # 只镜像用户输入，不让迟到的显隐回包写回两个选择器。即便中间的本地
+        # 选择被合并，也要在本页清空口令；不把口令作为事件输入。
+        route_triggers.append(advanced_mode.input)
+        for control, peer in ((route, advanced_mode), (advanced_mode, route)):
+            control.input(fn=None, inputs=[control], outputs=[peer, api_key_in],
+                          js="""label => {
+                              globalThis.NLE?.clearKey?.('advanced_api_key');
+                              const q = globalThis.__nleRouteMode ??= {};
+                              q.picked = label;
+                              return [label, label === '本地小模型' ? '' : {__type__: 'update'}];
+                          }""", queue=False, trigger_mode="multiple", show_progress="hidden",
+                          api_visibility="private")
     # 同一轮点击可能在 always_last 登记请求前一起触发；服务端只能按到达顺序排队。
     # 本页上次回包后才发送下一条，等待期间合并为最新的路线和开关，previous 仍由 State 提供。
     route_change = gr.on(
-        [route.input, auto.input], _select_route, [route, auto, route_mode], route_outputs,
+        route_triggers, _select_route, [route, auto, route_mode], route_outputs,
         queue=True, concurrency_id="route_mode", concurrency_limit=1,
         trigger_mode="always_last", show_progress="hidden",
         js="""async (label, automatic, previous) => {
@@ -5604,39 +5820,44 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
             q.tail = new Promise(resolve => { release = resolve; });
             await pending;
             q.release = release;
-            return [...q.latest, previous];
+            return ['picked' in q ? q.picked : q.latest[0], q.latest[1], previous];
         }""")
     # then 在成功和失败后都执行；仅在前端放行，不占用长任务队列。
     route_change.then(fn=None, js="() => { globalThis.__nleRouteMode?.release?.(); }", queue=False)
     for _c, _k in manual_inputs:
         _persist(_c, _k, _save_manual)
-    for _c in (*prep_inputs, merge_encoder):
+    for _c in prep_inputs:
         _persist(_c, _c.elem_id, _save_prep)
     preference_event = dict(queue=True, trigger_mode='always_last', concurrency_limit=1,
                             show_progress='hidden', api_visibility='private')
     local_model.input(_select_local_model, [local_model], [local_model], **preference_event)
+    merge_encoder.input(_select_merge_encoder, [merge_encoder], [merge_options, min_clip_d], **preference_event)
     prep_target_clips.input(_select_prep_target, [prep_target_clips], [merge_threshold],
                             preprocess=False, **preference_event)
     p_strategy.input(_select_prep_strategy, [p_strategy], prep_groups, **preference_event)
-    # 仅用户实际切换服务商时保存和拉取列表；切路线只更新可见性，不能级联触发。
+    # 口令提交不走通用日志/生成器，不排入长任务队列。切换服务商只清空和更新本地选项。
     cloud_inputs = [provider, route, cloud_shown]
-    provider.input(wrap(switch_provider), cloud_inputs, [log_all])
-    provider.input(
-        lambda label, r, shown: gr.update(value=_provider_key_value(label))
-        if _cloud_route(r, shown) else gr.skip(), cloud_inputs, [api_key_in])
-    api_key_in.submit(wrap(update_api_key), [api_key_in, *cloud_inputs],
-                      [log_all])
-    # build81：切服务商自动拉模型列表；🔄 强刷；选模型即持久化
-    provider.input(lambda label, r, shown: fetch_models(label) if _cloud_route(r, shown) else gr.skip(),
-                   cloud_inputs, [model_sel])
-    model_refresh.click(lambda label, r, shown: fetch_models(label, force=True)
-                        if _cloud_route(r, shown) else gr.skip(), cloud_inputs, [model_sel])
+    key_submit = dict(queue=False, show_progress="hidden", api_visibility="private")
+    app.unload(_discard_page_keys)
+    api_key_in.submit(update_api_key, [api_key_in, *cloud_inputs], [api_key_in], **key_submit)
+    assess_api_key.submit(_submit_assess_key, [assess_api_key, assess_provider, assess_mode, assess_model_owner],
+                          [assess_api_key], **key_submit)
+    provider.input(switch_provider, cloud_inputs, [api_key_in, model_sel, log_all],
+                   js="(p, r, shown) => { globalThis.NLE?.clearKey?.('advanced_api_key'); return [p, r, shown]; }",
+                   **preference_event)
+    model_refresh.click(fetch_models, cloud_inputs, [model_sel], api_visibility="private")
     model_sel.input(wrap(select_model), [model_sel, *cloud_inputs], [log_all])
+    # 开始运行取点击当下的选择，不等偏好保存，也不依赖下拉框已完成镜像。
     start_btn.click(wrap(run_agent),
                     [video, route, interval, target_clips, target_duration,
                      auto, prep_state, tl_state, local_model, auto_clips, auto_duration,
-                     *([advanced_overwrite_track, wemm_batch] if SCENE_LAB else [])],
+                     *([provider, model_sel, advanced_overwrite_track, wemm_batch] if SCENE_LAB else [])],
                     list(dict.fromkeys(outs.values())),
+                    js="""(...args) => {
+                        const q = globalThis.__nleRouteMode;
+                        if (q && 'picked' in q) args[1] = q.picked;
+                        return args;
+                    }""" if SCENE_LAB else None,
                     show_progress="hidden")   # build68：黄进度框不盖时间轴
     render_btn.click(wrap(render_edited), [tl_state],
                      [clip_info, monitor, tl_state, tl_html,
@@ -5650,6 +5871,9 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
         gr.on([route.input, local_model.input], _warm_route, [route, local_model, tl_state],
               None, trigger_mode="always_last", show_progress="hidden", api_visibility="private",
               **timeline_queue)
+        advanced_mode.input(lambda label, model, state: _warm_route(label, model, state),
+                            [advanced_mode, local_model, tl_state], None, trigger_mode="always_last",
+                            show_progress="hidden", api_visibility="private", **timeline_queue)
         app.unload(_discard_wemm)
         manual_probe.change(_probe_manual, [manual_probe, tl_state], [manual_stage, manual_ready],
                             trigger_mode='always_last', concurrency_limit=2, show_progress='hidden',
@@ -5738,8 +5962,11 @@ import fastapi
 import uvicorn
 
 _fast = fastapi.FastAPI()
+# Gradio 6.34 在挂载后也校验 /config 里的按钮图标。只放行实际使用的 SVG 文件，
+# 不开放 icons 目录、其他资源或包源码；内联工具栏不需要文件访问权限。
+_BUTTON_ICONS = [_icon(name) for name in ("settings", "clapperboard", "play", "download", "plus", "x", "reset")]
 _fast = gr.mount_gradio_app(_fast, app, path="/", css=NLE_CSS + device_ui.CSS,
-                            head=NLE_HEAD, allowed_paths=[RUNS_DIR])
+                            head=NLE_HEAD, allowed_paths=[RUNS_DIR, *_BUTTON_ICONS])
 
 if __name__ == "__main__":
     # 启动或升级不自动清理已有工程的运行记录。

@@ -118,6 +118,15 @@ _FILES = {
                               'af9cfba8b30a4d62fec6bf7a033f748514ae86d04bd53b3a47f17dd4c7af2741',
                               598_452_684)),
 }
+# 两个快照共用 _FILES 的长度和摘要。远端文件名不一定等于本地文件名。
+_MS_REPOS = {
+    'wemm': ('WeChat-Vision/WeMM-Video-2B', 'dc77fb7b261aed76e0dca00f61fccbd2e352e159'),
+    'viclip': ('Shanghai_AI_Laboratory/ViCLIP-B-16-hf', 'ceefa29d3793a0d2dae7fcf628eefcc7d7042c50'),
+}
+_MODELSCOPE = {
+    f.url: f'https://modelscope.cn/api/v1/models/{repo}/repo?Revision={rev}&FilePath={f.url.rsplit("/", 1)[-1]}'
+    for key, (repo, rev) in _MS_REPOS.items() for f in _FILES[key] if f != _MANIFEST
+}
 _VENDOR_ERROR = 'ViCLIP 运行库缺失或校验失败，请先恢复原版 vendor（einops 和 timm），不能只下载权重'
 _BLOCK = 1 << 20
 
@@ -373,6 +382,74 @@ _WAIT_NOTICE = 5
 _POLL = .1
 _RETRIES = 2
 _BACKOFF = 1.
+_PROXY_PORT = 'HIGHLIGHT_MODEL_PROXY_PORT'
+_LOCAL_PROXY = re.compile(r'(?:http://)?(localhost|127\.0\.0\.1|\[::1\]):([0-9]{1,5})', re.ASCII | re.I)
+_proxy_lock = threading.Lock()
+_system_proxy = False
+
+
+def set_system_proxy(enabled: bool) -> None:
+    """仅设置本进程的模型下载偏好，不读取或修改系统设置。"""
+    global _system_proxy
+    with _proxy_lock:
+        _system_proxy = enabled is True
+
+
+def has_proxy_override() -> bool:
+    """即使指定的端口无效，也不能回退到其他连接方式。"""
+    return _PROXY_PORT in os.environ
+
+
+def _model_proxy() -> tuple[str, int] | None:
+    port = os.environ.get(_PROXY_PORT)
+    if port is not None:
+        if not re.fullmatch(r'[0-9]{1,5}', port) or not 1 <= int(port) <= 65535:
+            raise WeightError('模型代理端口无效，请填写 1 到 65535 的数字')
+        return '127.0.0.1', int(port)
+    with _proxy_lock:
+        if not _system_proxy:
+            return None
+
+    # “https” 指目标协议。只接受明文 HTTP CONNECT 端点，不合并环境代理。
+    try:
+        from urllib import request
+        if sys.platform == 'darwin':
+            settings = request.getproxies_macosx_sysconf()
+        elif sys.platform == 'win32':
+            settings = request.getproxies_registry()
+        else:
+            settings = {}
+        endpoint = settings.get('https')
+    except (AttributeError, ImportError, OSError, RuntimeError, ValueError, TypeError):
+        raise WeightError('无法读取系统代理，请检查本机代理设置') from None
+    match = _LOCAL_PROXY.fullmatch(endpoint) if isinstance(endpoint, str) else None
+    if not match or not 1 <= int(match[2]) <= 65535:
+        raise WeightError('未找到可用的本机 HTTP 代理，请检查系统的 HTTPS 代理设置和端口')
+    return ('::1' if match[1] == '[::1]' else '127.0.0.1'), int(match[2])
+
+
+class _InstallRoute:
+    """Only the writer selects a route. Local verification must never look up a proxy."""
+    source = None
+    proxy = None
+
+    def select(self, url):
+        if url != _MOBILE.url and url not in _MODELSCOPE:
+            raise WeightError('拒绝非白名单下载')
+        if self.source is None:
+            source = os.environ.get('HIGHLIGHT_MODEL_SOURCE', 'auto')
+            if source not in ('auto', 'huggingface', 'modelscope'):
+                raise WeightError('模型下载源无效，HIGHLIGHT_MODEL_SOURCE 仅支持 auto、huggingface 或 modelscope')
+            self.proxy = _model_proxy()
+            self.source = source
+        if url == _MOBILE.url:
+            return url, None
+        if self.source == 'modelscope':
+            return _MODELSCOPE[url], None
+        return url, _MODELSCOPE[url] if self.source == 'auto' else None
+
+
+_INSTALL_ROUTE = ContextVar('model_install_route', default=None)
 
 
 class _Retry(WeightError):
@@ -381,18 +458,20 @@ class _Retry(WeightError):
 
 @contextmanager
 def _response(url, cancel):
-    # 不读取 netrc、HF 登录、浏览器 Cookie 或代理配置，不自动转发任何头或重定向。
-    pytorch = url.startswith('https://download.pytorch.org/')
-    pinned_mobile = url == _MOBILE.url
+    # 不读取 netrc、HF 登录或浏览器 Cookie，不自动转发任何头或重定向。
+    pytorch = url == _MOBILE.url
+    modelscope = url in _MODELSCOPE.values()
+    if not pytorch and not any(url in (f.url, _MODELSCOPE[f.url]) for key in _NAMES
+                               for f in _files(key) if f.url in _MODELSCOPE):
+        raise WeightError('拒绝非白名单下载')
     options = {}
     offset = cancel.offset if isinstance(cancel, _Reader) else 0
     headers = {'Accept-Encoding': 'identity'}
+    if modelscope:
+        headers['User-Agent'] = 'Highlight-Agent'
     if offset:
         headers['Range'] = f'bytes={offset}-'
-    native = sys.platform in ('win32', 'darwin')
-    if native:
-        if url != _MOBILE.url and not any(url == f.url for key in _NAMES for f in _files(key) if f != _MANIFEST):
-            raise WeightError('拒绝非白名单下载')
+    if sys.platform in ('win32', 'darwin'):
         # Use the packaged CA set, not an environment override or SSL key log.
         try:
             import certifi
@@ -401,22 +480,33 @@ def _response(url, cancel):
         except (ImportError, OSError):
             raise WeightError('下载证书组件不可用，请检查应用依赖') from None
         options['context'] = context
+    proxy = cancel.proxy if isinstance(cancel, _Reader) else _model_proxy()
     for _ in range(6):
         _check(cancel)
         u = urlsplit(url)
-        allowed = (u.netloc in {'download.pytorch.org', 'download-r2.pytorch.org'} if pytorch else
-                   u.netloc in _HF_HOSTS or re.fullmatch(r'[a-z0-9-]+\.aws\.cdn\.hf\.co', u.netloc))
-        if (u.scheme != 'https' or not allowed or u.fragment or '\\' in url
-                or (pinned_mobile and u.path != '/models/' + _MOBILE.name)):
+        if modelscope:
+            allowed = u.netloc == 'modelscope.cn'
+        elif pytorch:
+            allowed = (u.netloc in {'download.pytorch.org', 'download-r2.pytorch.org'}
+                       and u.path == '/models/' + _MOBILE.name)
+        else:
+            allowed = u.netloc in _HF_HOSTS or re.fullmatch(r'[a-z0-9-]+\.aws\.cdn\.hf\.co', u.netloc)
+        if u.scheme != 'https' or not allowed or u.fragment or '\\' in url:
             raise WeightError('拒绝非官方或不安全的下载地址')
-        conn = http.client.HTTPSConnection(u.netloc, timeout=_IDLE_TIMEOUT, **options)
+        target = proxy or (u.netloc,)
+        conn = http.client.HTTPSConnection(*target, timeout=_IDLE_TIMEOUT, **options)
         try:
+            if proxy:
+                # http.client uses the tunnel destination for TLS SNI and verification.
+                conn.set_tunnel(u.netloc, 443)
             conn.request('GET', u.path + ('?' + u.query if u.query else ''), headers=headers)
             if isinstance(cancel, _Reader):
                 cancel.sock = getattr(conn, 'sock', None)
             _check(cancel)
             with conn.getresponse() as r:
                 if r.status in (301, 302, 303, 307, 308) and r.getheader('Location'):
+                    if modelscope:
+                        raise WeightError('拒绝 ModelScope 下载重定向')
                     url = urljoin(url, r.getheader('Location'))
                     continue
                 if r.status in (408, 429) or 500 <= r.status < 600:
@@ -434,9 +524,10 @@ class _Reader(threading.Event):
     """One GET. The I/O thread owns no file, hash, UI callback or user event."""
     sock = None
 
-    def __init__(self, offset):
+    def __init__(self, offset, proxy):
         super().__init__()
         self.offset = offset
+        self.proxy = proxy
         self.queue = Queue(maxsize=2)
 
     def send(self, item):
@@ -447,17 +538,22 @@ class _Reader(threading.Event):
             except Full:
                 pass
 
-    def run(self, f):
+    def run(self, f, url):
+        route = '代理' if self.proxy else '网络'
         try:
-            with _response(f.url, self) as r:
+            with _response(url, self) as r:
                 pos = self.offset
                 span = r.getheader('Content-Range')
                 if getattr(r, 'status', 200) == 206:
                     if not pos or span != f'bytes {pos}-{f.size - 1}/{f.size}':
                         raise WeightError('续传范围与原文件不符，已停止，请重新下载')
-                elif span is not None:
-                    raise WeightError('下载范围响应异常，已停止，请重新下载')
                 else:
+                    # ModelScope LFS also sends Content-Range for a complete 200.
+                    # A retry returning the whole file must reset the old prefix.
+                    if span is not None and not (url in _MODELSCOPE.values()
+                                                 and span == f'bytes 0-{f.size - 1}/{f.size}'
+                                                 and r.getheader('Content-Length') == str(f.size)):
+                        raise WeightError('下载范围响应异常，已停止，请重新下载')
                     pos = 0
                 if (r.getheader('Content-Length') not in (None, str(f.size - pos)) or
                         r.getheader('Content-Encoding') not in (None, 'identity')):
@@ -478,18 +574,20 @@ class _Reader(threading.Event):
         except WeightError as exc:
             self.send(exc.with_traceback(None))
         except TimeoutError:
-            self.send(_Retry('网络连接超时'))
-        except (ConnectionError, socket.gaierror, http.client.IncompleteRead, ssl.SSLEOFError):
-            self.send(_Retry('网络连接中断或无法连接服务器'))
+            self.send(_Retry(f'{route}连接超时'))
+        except (ConnectionError, socket.gaierror, http.client.IncompleteRead):
+            self.send(_Retry(f'{route}连接中断或无法连接服务器'))
         except ssl.SSLError:
             self.send(WeightError('TLS 安全连接或证书校验失败，请检查系统时间和网络后重试'))
         except OSError as exc:
             if exc.errno in (errno.ENETDOWN, errno.ENETUNREACH, errno.ENETRESET, errno.EHOSTUNREACH):
-                self.send(_Retry('网络不可达'))
+                self.send(_Retry(f'{route}不可达'))
+            elif self.proxy:
+                self.send(WeightError('本机代理无法建立下载连接，请检查代理端口和 HTTP CONNECT 支持'))
             else:
                 self.send(WeightError('无法建立下载连接，请检查网络和系统权限后重试'))
         except Exception:
-            self.send(WeightError('下载响应异常，请检查网络后重试'))
+            self.send(WeightError(f'下载响应异常，请检查{route}后重试'))
 
     def stop(self):
         self.set()
@@ -503,12 +601,18 @@ class _Reader(threading.Event):
 def _transfer(f, dst, tick, cancel):
     # Only the owner may write or reset the stage. A blocked DNS resolver or
     # late socket response cannot touch it after cancellation or a new attempt.
+    _check(cancel)
+    if _LOCAL_ONLY.get():
+        raise WeightError(_LOCAL_CHANGED)
+    route = _INSTALL_ROUTE.get() or _InstallRoute()
+    url, backup = route.select(f.url)
+    proxy = route.proxy
     sha = hashlib.sha256()
     count = 0
     for attempt in range(_RETRIES + 1):
         _check(cancel)
-        reader = _Reader(count)
-        worker = threading.Thread(target=reader.run, args=(f,), daemon=True, name='weight-reader')
+        reader = _Reader(count, proxy)
+        worker = threading.Thread(target=reader.run, args=(f, url), daemon=True, name='weight-reader')
         worker.start()
         resume = '断点续传' if count else ''
         recovering = bool(attempt)
@@ -521,7 +625,7 @@ def _transfer(f, dst, tick, cancel):
                 except Empty:
                     idle = time.monotonic() - since
                     if idle >= _IDLE_TIMEOUT:
-                        raise _Retry('等待网络超时')
+                        raise _Retry('等待代理连接超时' if proxy else '等待网络超时')
                     if idle >= notice:
                         tick(count, stage=f'等待网络 {int(idle)} 秒')
                         recovering = True
@@ -559,11 +663,20 @@ def _transfer(f, dst, tick, cancel):
             worker.join(timeout=_POLL)
         delay = _BACKOFF * 2 ** attempt
         action = '尝试断点续传' if count else '重新连接'
+        # A partial file gets one same-origin resume within the existing retry budget.
+        if backup and (not count or attempt):
+            if attempt:
+                # model_fetch coalesces consecutive retry notices in the job log.
+                tick(count, stage='原站续传中断')
+            url, backup = backup, None
+            action = '切换到 ModelScope ' + action
         tick(count, stage=f'正在重试 {attempt + 1}/{_RETRIES}：{reason}，{delay:g} 秒后{action}')
         cancel.wait(delay)
     _check(cancel)
     if count != f.size or sha.hexdigest() != f.sha:
         raise WeightError(f'下载不完整或 SHA-256 校验失败：{f.name}，请重新下载')
+    if url != f.url:
+        route.source = 'modelscope'
 
 
 def _remove_owned(deferred, fd, name, info):
@@ -730,11 +843,15 @@ def _verify_write(f, dst, cancel, tick=None):
 
 def _run(path, files, progress, cancel, *, viclip=False, embedded=False):
     _check(cancel)
-    if sys.platform == 'win32':
-        from . import weight_win
-        missing = weight_win.run(path, files, progress, cancel, embedded)
-    else:
-        missing = _run_posix(path, files, progress, cancel, viclip, embedded)
+    token = _INSTALL_ROUTE.set(_InstallRoute())
+    try:
+        if sys.platform == 'win32':
+            from . import weight_win
+            missing = weight_win.run(path, files, progress, cancel, embedded)
+        else:
+            missing = _run_posix(path, files, progress, cancel, viclip, embedded)
+    finally:
+        _INSTALL_ROUTE.reset(token)
     last = missing[-1] if missing else files[-1]
     _emit(progress, 1., '文件校验及安装完成', last.name, last.size, last.size)
     if embedded and missing == [_MANIFEST]:
@@ -827,7 +944,7 @@ def download(url, path, sha, size, progress, cancel) -> str:
     if not (type(url) is str and type(sha) is str and re.fullmatch('[0-9a-f]{64}', sha)
             and type(size) is int and size > 0):
         raise WeightError('下载参数无效')
-    mobile = re.fullmatch(r'https://download\.pytorch\.org/models/mobilenet_[a-z0-9_]+-([a-f0-9]{8})\.pth', url)
+    mobile = (url, sha, size) == _MOBILE[1:]
     if sys.platform in ('win32', 'darwin'):
         if mobile and sys.platform == 'win32':
             raise WeightError('请在本机编辑器选择 MobileNet')
@@ -841,12 +958,11 @@ def download(url, path, sha, size, progress, cancel) -> str:
                             raise WeightError('下载目标无效')
                         return _safe_run(parent, (f,), progress, cancel, embedded=f == _MANIFEST)
             raise WeightError('拒绝非白名单下载')
-        if (url, sha, size) != _MOBILE[1:]:
-            raise WeightError('拒绝非白名单下载')
-    if not (mobile and sha.startswith(mobile[1])) and not any(
+    if not mobile and not any(
             (url, sha, size) == f[1:] for files in _FILES.values() for f in files):
         raise WeightError('拒绝非白名单下载')
     path = Path(path)
     if not path.name or path.name == '..' or ':' in path.name or '\\' in path.name:
         raise WeightError('下载目标无效')
-    return _safe_run(path.parent, (_File(path.name, url, sha, size),), progress, cancel)
+    return _safe_run(path.parent, (_File(path.name, url, sha, size),), progress, cancel,
+                     embedded=url == _MANIFEST.url)

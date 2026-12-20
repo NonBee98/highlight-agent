@@ -333,20 +333,42 @@ def _wemm(path, start, media, run_dir, cancel, notify):
         return _generate(ask, '按时间顺序看本段视频。\n', cancel, notify)
 
 
-def _cloud_settings(provider, model):
-    # 高级处理的全局 get_* 会读当前厂商、全局覆盖或其它厂商的备用密钥，这里一律不用。
+def _valid_cloud_model(model):
+    return isinstance(model, str) and re.fullmatch(r'[\w][\w.:+/@-]{0,199}', model) is not None
+
+
+def _provider_key(provider):
+    entry = config.PROVIDERS.get(provider) if isinstance(provider, str) else None
+    return os.environ.get(entry['key_env'], '').strip() if entry else ''
+
+
+def _cloud_settings(provider, model, *, api_key=None):
+    # 两种 GUI 任务共用固定厂商表，不使用当前厂商、全局覆盖或其它账号。
     if not isinstance(provider, str) or provider not in config.PROVIDERS:
-        raise AssessmentError('请在评估设置中选择有效的云服务商')
-    if not isinstance(model, str) or not re.fullmatch(r'[\w][\w.:+/@-]{0,199}', model):
-        raise AssessmentError('请在评估设置中填写有效的云端视觉模型名称')
+        raise AssessmentError('请选择有效的云服务商')
+    if not _valid_cloud_model(model):
+        raise AssessmentError('请填写有效的云端视觉模型名称')
     entry = config.PROVIDERS[provider]
     url = urlsplit(entry['base_url'])
     if url.scheme != 'https' or not url.hostname or url.username is not None or url.query or url.fragment:
         raise AssessmentError('所选服务商的接口地址不可用')
-    key = os.environ.get(entry['key_env'], '').strip()
-    if not key:
-        raise AssessmentError('所选云服务商尚未配置密钥，请先在高级处理中配置该服务商')
+    # None 只供未绑定的直接调用；空字符串表示点击时缺失，不可再查环境。
+    key = _provider_key(provider) if api_key is None else api_key
+    if not key or not key.isascii() or not key.isprintable() or ' ' in key:
+        raise AssessmentError('所选云服务商尚未配置密钥或格式无效，请在「设置 → 通用 → 右键切片评估」输入 API Key 并按回车。')
     return entry['base_url'], key
+
+
+def _check_cloud_answer(answer, key):
+    # 每轮都在解析、回填或写审计前拦截回显，包含 JSON 转义的字符。
+    if isinstance(answer, str):
+        for _ in range(3):  # 正文、JSON 字段及嵌套 JSON。
+            if key in answer:
+                raise AssessmentError('云端响应包含敏感信息，已拒绝写入')
+            if '\\' not in answer:
+                break
+            answer = re.sub(r'\\(?:u([0-9a-fA-F]{4})|([\\"/]))',
+                            lambda m: chr(int(m[1], 16)) if m[1] else m[2], answer)
 
 
 def _cloud(settings, model, png, prompt, cancel, notify):
@@ -377,11 +399,7 @@ def _cloud(settings, model, png, prompt, cancel, notify):
             response = client.chat.completions.create(
                 model=model, messages=[{'role': 'user', 'content': content}], max_tokens=4000)
             answer = response.choices[0].message.content
-            if isinstance(answer, str):
-                # 每轮都先拦截回显，包括以 JSON 转义输出的字符；不能把它当作格式错误重试。
-                decoded = re.sub(r'\\u([0-9a-fA-F]{4})', lambda m: chr(int(m[1], 16)), answer)
-                if key in answer or key in decoded:
-                    raise AssessmentError('云端响应包含敏感信息，已拒绝写入')
+            _check_cloud_answer(answer, key)
             return answer
 
         result = _generate(ask, prompt, cancel, notify)
@@ -390,7 +408,8 @@ def _cloud(settings, model, png, prompt, cancel, notify):
         return result
 
 
-def assess_clip(video, start, end, *, mode, local_model, provider, model, cancel_event, progress=None):
+def assess_clip(video, start, end, *, mode, local_model, provider, model, cancel_event, progress=None,
+                api_key=None):
     """只接收服务端冻结的工作区视频与选择；返回值由调用方校验工作区后一次性提交。"""
     cancel = cancel_event
     notify = progress if progress is not None else lambda _: None
@@ -398,7 +417,7 @@ def assess_clip(video, start, end, *, mode, local_model, provider, model, cancel
     try:
         _check(cancel)
         if mode == 'cloud':
-            settings = _cloud_settings(provider, model)
+            settings = _cloud_settings(provider, model, api_key=api_key)
         elif mode != 'local' or local_model not in local_models.LOCAL_MODELS:
             raise AssessmentError('请选择有效的评估方式和本地模型')
         if (any(type(x) not in (int, float) or not math.isfinite(x) for x in (start, end))

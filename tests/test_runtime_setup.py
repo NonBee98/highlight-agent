@@ -46,10 +46,29 @@ class RuntimeSetup(unittest.TestCase):
         exe.write_bytes(b'not an interpreter')
         exe.chmod(0o700)
         site = self.root / ('Lib/site-packages' if os.name == 'nt' else 'lib/python3.12/site-packages')
-        for key in ('torch', 'torchvision', 'transformers', 'safetensors', 'av'):
+        for key in ('torch', 'torchvision', 'transformers', 'safetensors', 'av',
+                    'scipy', 'psutil', 'accelerate', 'numpy', 'PIL', 'tokenizers'):
             folder = site / key
             folder.mkdir(parents=True)
             (folder / '__init__.py').write_text('raise AssertionError("no imports")')
+        (site / 'soundfile.py').write_text('raise AssertionError("no imports")')
+        if sys.platform == 'darwin':
+            (site / 'torch-2.10.0.dist-info').mkdir()
+            (site / 'torchvision-0.25.0.dist-info').mkdir()
+        else:
+            (self.root / 'pyvenv.cfg').touch()
+            (site / 'torch-2.10.0+cpu.dist-info').mkdir()
+        if sys.platform == 'linux':
+            other = self.home / '.venv-transnet'
+            (other / 'bin').mkdir(parents=True)
+            (other / 'bin/python').write_bytes(b'not an interpreter')
+            (other / 'bin/python').chmod(0o700)
+            (other / 'pyvenv.cfg').touch()
+            site = other / 'lib/python3.12/site-packages'
+            for key in ('torch', 'transnetv2_pytorch', 'ffmpeg', 'numpy', 'tqdm'):
+                (site / key).mkdir(parents=True)
+                (site / key / '__init__.py').write_text('raise AssertionError("no imports")')
+            (site / 'torch-2.10.0+cpu.dist-info').mkdir()
         return exe
 
     def verified(self, *, progress):

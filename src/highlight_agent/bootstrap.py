@@ -33,9 +33,16 @@ _STAGES = {
     'install': '正在安装独立 PyTorch 运行库和推理依赖…',
     'verify': '正在独立进程中验证 PyTorch 和推理依赖…',
 }
+_REPAIR = '请关闭编辑器，在安装编辑器的 Python 环境中运行 python -m highlight_agent.bootstrap --repair，再重启编辑器'
 _ERRORS = {
     'space': '磁盘空间不足', 'access': '目录权限不足或文件被占用',
-    'exists': '已有安装目录或其他安装任务，未覆盖', 'network': '无法下载依赖包，请检查网络',
+    'exists': '安装目录或文件已存在，未覆盖', 'network': '无法下载依赖包，请检查网络',
+    'busy': '另一进程正在安装 PyTorch，请等待完成后再试',
+    'external': '便携版或已指定外置解释器，未修改运行库',
+    'existing': '已有 PyTorch 环境缺少校验标记，未使用或覆盖。' + _REPAIR,
+    'legacy': '检测到旧版 PyTorch 环境，原目录将保留。' + _REPAIR,
+    'incomplete': '独立 PyTorch 环境未完成安装或校验未通过，已保留原目录。' + _REPAIR,
+    'conflict': '已有运行库与指定版本不符，未覆盖。请改用 --auto',
     'cache': '缺少本地依赖文件', 'verify': '依赖完整性校验未通过或目录不安全',
     'subprocess': '独立环境安装或依赖检查未通过', 'other': '请检查网络、磁盘空间和目录权限',
 }
@@ -212,9 +219,14 @@ def _require_new(path):
         raise FileExistsError(f'{path} 已存在，不覆盖或混装。请先备份并移开，或换用新的安装目录。')
 
 
+# Fixed final paths: a crash can strand a whole venv before the receipt is linked.
+_REPAIR_SLOTS = ('.ai-repair', '.ai-repair-1', '.ai-repair-2', '.ai-repair-3')
+
+
 def _outside_workers(home, *paths):
     if any(p.is_relative_to(home / d) for p in paths
-           for d in ('.venv-wemm', '.venv-transnet', '.ai-cuda', '.ai-cuda-ready')):
+           for d in ('.venv-wemm', '.venv-transnet', '.ai-cuda', '.ai-cuda-ready',
+                     *_REPAIR_SLOTS, '.ai-repair-ready')):
         raise ValueError('数据和离线包不能位于独立环境内。')
 
 
@@ -456,7 +468,8 @@ def can_install_ai():
         _platform()
         _safe(Path(os.environ['HIGHLIGHT_RUNTIME_ROOT']))
         home = _safe(data_root())
-        return not any(os.path.lexists(home / d) for d in ('.venv-wemm', '.venv-transnet')) and not ai_busy()
+        return not any(os.path.lexists(home / d) for d in (
+            '.venv-wemm', '.venv-transnet', '.ai-repair-ready')) and not ai_busy()
     except (ValueError, RuntimeError, OSError):
         return False
 
@@ -512,7 +525,7 @@ def _ai_lock(home, *, probe=False):
         try:
             fcntl.flock(fd, (fcntl.LOCK_SH if probe else fcntl.LOCK_EX) | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise InstallError('exists') from None
+            raise InstallError('busy') from None
         yield
     finally:
         os.close(fd)
@@ -551,32 +564,62 @@ def ai_state():
         return 'external'
     if ai_busy():
         return 'busy'
-    state = _worker_state(_active_home(data_root()))
-    if state == 'ready' and sys.platform == 'linux' and transnet_python() is None:
-        return 'incomplete'
-    return state
+    return _inspect_worker(_active_home(data_root()))[0]
 
 
-def _worker_state(home):
+def _inspect_worker(home):
+    """Report state and reusable mode together, without importing worker code."""
     from .native_bundle import _safe as safe_path
     root = safe_path(home / '.venv-wemm')
     if os.path.lexists(root / '.installing'):
-        return 'incomplete'
+        return 'incomplete', None
     if not os.path.lexists(root):
-        return 'missing'
-    if not safe_path(root / '.highlight-verified').is_file():
-        return 'existing'  # Older and user-built environments stay untouched.
+        if sys.platform == 'linux' and os.path.lexists(home / '.venv-transnet'):
+            return 'incomplete', None
+        return 'missing', None
+    marker = safe_path(root / '.highlight-verified')
+    verified = marker.is_file()
+    if not verified and (os.path.lexists(marker) or not _legacy_native(root)):
+        return 'existing', None
     python = _wemm_at(home)
     safe_path(python.parent)
     if sys.platform == 'win32':
         safe_path(python)
     site = root / ('Lib/site-packages' if sys.platform == 'win32' else 'lib/python3.12/site-packages')
     if (not python.is_file() or not os.access(python, os.X_OK) or not python.stat().st_size
+            or (sys.platform != 'darwin' and not safe_path(root / 'pyvenv.cfg').is_file())
             or (sys.platform == 'darwin' and not python.resolve().is_relative_to(root))
             or any(not safe_path(site / pkg / '__init__.py').is_file()
-                   for pkg in ('torch', 'torchvision', 'transformers', 'safetensors', 'av'))):
-        return 'incomplete'
-    return 'ready'
+                   for pkg in ('torch', 'torchvision', 'transformers', 'safetensors', 'av',
+                               'scipy', 'psutil', 'accelerate', 'numpy', 'PIL', 'tokenizers'))
+            or not (safe_path(site / 'soundfile.py').is_file()
+                    or safe_path(site / 'soundfile/__init__.py').is_file())):
+        return 'incomplete', None
+    if not verified:
+        return 'legacy', None
+    try:
+        return 'ready', _installed_mode(home)
+    except InstallError:
+        return 'incomplete', None
+
+
+def _legacy_native(root):
+    # This identifies candidates for a NEW install, never trusted executables.
+    # The old native installer used micromamba or direct, pinned wheel URLs.
+    from .native_bundle import _safe as safe
+    try:
+        if sys.platform == 'darwin':
+            return safe(root / 'conda-meta/history').is_file() and _torch_mode(root) == 'cpu'
+        if sys.platform == 'win32' and safe(root / 'pyvenv.cfg').is_file():
+            mode = _torch_mode(root)
+            tag = 'cu128' if mode == 'cuda' else 'cpu'
+            site = safe(root / 'Lib/site-packages')
+            vision = site / f'torchvision-0.25.0+{tag}.dist-info'
+            return (list(site.glob('torchvision-*.dist-info', case_sensitive=False)) == [vision]
+                    and safe(vision / 'direct_url.json').is_file())
+    except (OSError, RuntimeError, ValueError, StartupError):
+        pass
+    return False
 
 
 def _torch_mode(root):
@@ -608,14 +651,8 @@ def _torch_mode(root):
     raise InstallError('verify')
 
 
-def _verified_mode(home):
-    if _worker_state(home) != 'ready':
-        raise InstallError('verify')
-    from .native_bundle import _safe as safe
-    root = home / '.venv-wemm'
-    if sys.platform != 'darwin' and not safe(root / 'pyvenv.cfg').is_file():
-        raise InstallError('verify')
-    mode = _torch_mode(root)
+def _installed_mode(home):
+    mode = _torch_mode(home / '.venv-wemm')
     if sys.platform == 'linux':
         other = _transnet_at(home)
         if other is None or _torch_mode(other.parents[1]) != mode:
@@ -627,26 +664,99 @@ def _verified_mode(home):
     return mode
 
 
-def _active_home(home):
-    """Select a committed pair without probing hardware, including on CPU-only hosts."""
-    if (sys.platform not in ('win32', 'linux') or os.getenv('HIGHLIGHT_PORTABLE') == '1'
-            or 'HIGHLIGHT_WEMM_PYTHON' in os.environ):
-        return home
+def _verified_mode(home):
+    _, mode = _inspect_worker(home)
+    if mode is None:
+        raise InstallError('verify')
+    return mode
+
+
+def _slots(name):
+    return _REPAIR_SLOTS if name == '.ai-repair' else (name,)
+
+
+def _committed(home, name):
+    """A slot is inert until its own verification marker is linked into place."""
     from .native_bundle import _safe as safe
     try:
-        receipt = safe(home / '.ai-cuda-ready')
-        if receipt.is_file():
-            slot = safe(home / '.ai-cuda')
-            verified = safe(slot / '.venv-wemm/.highlight-verified')
-            if (receipt.samefile(verified) and not os.path.lexists(slot / '.wemm-installing')
-                    and _verified_mode(home) == 'cpu' and _verified_mode(slot) == 'cuda'):
+        receipt = safe(home / (name + '-ready')).lstat()
+        if not stat.S_ISREG(receipt.st_mode) or receipt.st_nlink != 2:
+            return home
+        for candidate in _slots(name):
+            slot = home / candidate
+            try:
+                marker = safe(slot / '.venv-wemm/.highlight-verified').lstat()
+            except (OSError, ValueError, StartupError):
+                continue  # An unrelated directory need not contain a worker.
+            if not os.path.samestat(receipt, marker) or os.path.lexists(slot / '.wemm-installing'):
+                continue
+            mode = _verified_mode(slot)
+            if name == '.ai-repair' or (mode == 'cuda' and _verified_mode(home) == 'cpu'):
                 return slot
     except (OSError, RuntimeError, ValueError, StartupError):
         pass  # A broken optional upgrade must never break the primary worker.
     return home
 
 
-def _reuse_or_upgrade(home, *, offline, bundle, requested='auto'):
+def _active_home(home):
+    """A repaired CPU worker can itself receive a later CUDA upgrade."""
+    if (sys.platform not in ('win32', 'linux', 'darwin') or os.getenv('HIGHLIGHT_PORTABLE') == '1'
+            or 'HIGHLIGHT_WEMM_PYTHON' in os.environ):
+        return home
+    base = _committed(home, '.ai-repair')
+    return base if sys.platform == 'darwin' else _committed(base, '.ai-cuda')
+
+
+def _publish_worker(base, name, mode, offline, cache, progress):
+    # Venv paths are embedded in scripts. The parent owns the install lock;
+    # the isolated child owns creation, probing and rollback of the new venv.
+    from . import native_bundle as native
+    safe = native._safe
+    receipt = safe(base / (name + '-ready'))
+    _require_new(receipt)
+    for candidate in _slots(name):
+        slot = safe(base / candidate)
+        if not os.path.lexists(slot):
+            slot.mkdir(mode=0o700)  # Exclusive even if another creator raced us.
+            break
+        if not slot.is_dir():
+            raise InstallError('verify')
+    else:
+        raise InstallError('exists')
+    original = slot.lstat()
+    mac_lock = None
+    try:
+        with ExitStack() as pins:
+            native._directory(pins, slot, create=False)
+            if sys.platform == 'darwin':
+                # flock leaves a file behind. Own it so a failed download
+                # doesn't permanently occupy the one-shot repair slot.
+                lock = slot / '.wemm-lock'
+                with lock.open('xb') as out:
+                    mac_lock = os.fstat(out.fileno())
+            result = _isolated(mode, offline, cache, progress, target_home=slot)
+            if (result != mode or not os.path.samestat(original, safe(slot).lstat())
+                    or os.path.lexists(slot / '.wemm-installing') or _verified_mode(slot) != mode
+                    or (name == '.ai-cuda' and _verified_mode(base) != 'cpu')):
+                raise InstallError('verify')
+            marker = safe(slot / '.venv-wemm/.highlight-verified')
+            if marker.lstat().st_nlink != 1:
+                raise InstallError('verify')
+            os.link(marker, safe(receipt))
+    except BaseException:
+        try:
+            if os.path.samestat(original, safe(slot).lstat()):
+                if mac_lock is not None and os.path.samestat(mac_lock, lock.lstat()):
+                    with _ai_lock(slot):
+                        lock.unlink()
+                slot.rmdir()  # Empty after normal child rollback; never recurse.
+        except (OSError, RuntimeError, ValueError, StartupError):
+            pass
+        raise
+    return mode
+
+
+def _reuse_or_upgrade(home, *, offline, bundle, requested='auto', progress=None):
     from . import native_bundle as native
     safe = native._safe
     runtime = safe(Path(os.environ.get('HIGHLIGHT_RUNTIME_ROOT', home)))
@@ -655,46 +765,32 @@ def _reuse_or_upgrade(home, *, offline, bundle, requested='auto'):
     with ExitStack() as stack:
         native._directory(stack, home, create=True)
         stack.enter_context(native._install_lock(home))
-        current = _verified_mode(_active_home(home))
+        active = _active_home(home)
+        state, current = _inspect_worker(active)
+        if current is None:
+            if requested != 'repair' and not (requested == 'auto' and state == 'legacy'):
+                raise InstallError(state if state in ('existing', 'legacy') else 'incomplete') from None
+            current = None
+            requested = 'auto'
+            (progress or _print_stage)('正在另建独立 PyTorch 环境，保留原目录。')
+        if requested == 'repair':
+            return current  # Already verified: repair is idempotent.
         if requested != 'auto':
             if current != requested:
-                raise InstallError('exists')
+                raise InstallError('conflict')
             return current
         if current == 'cuda':
             return 'cuda'  # The locked CUDA wheel also supports CPU inference.
-        if sys.platform == 'darwin':
+        mode = 'cpu'
+        if sys.platform != 'darwin':
+            with tempfile.TemporaryDirectory(dir=home, prefix='.bootstrap-') as tmp:
+                env = native._env(Path(tmp)) if sys.platform == 'win32' else _env(Path(tmp), offline)
+                if _cuda(env):
+                    mode = 'cuda'
+        if current == mode:
             return 'cpu'
-        with tempfile.TemporaryDirectory(dir=home, prefix='.bootstrap-') as tmp:
-            env = native._env(Path(tmp)) if sys.platform == 'win32' else _env(Path(tmp), offline)
-            if not _cuda(env):
-                return 'cpu'
-
-        # Venv paths are embedded in scripts. Install at the final location
-        # under its own lock, but only publish from this parent after success.
-        slot = safe(home / '.ai-cuda')
-        receipt = safe(home / '.ai-cuda-ready')
-        _require_new(receipt)
-        _require_new(slot)
-        slot.mkdir(mode=0o700)
-        original = slot.lstat()
-        try:
-            with ExitStack() as pins:
-                native._directory(pins, slot, create=False)
-                mode = _isolated('cuda', offline, cache, _print_stage, target_home=slot)
-                if (mode != 'cuda' or not os.path.samestat(original, safe(slot).lstat())
-                        or os.path.lexists(slot / '.wemm-installing')
-                        or _verified_mode(slot) != 'cuda' or _verified_mode(home) != 'cpu'):
-                    raise InstallError('verify')
-                # Atomic, exclusive, and bound to this worker's actual marker.
-                os.link(safe(slot / '.venv-wemm/.highlight-verified'), safe(receipt))
-        except BaseException:
-            try:
-                if os.path.samestat(original, safe(slot).lstat()):
-                    slot.rmdir()  # Empty after normal child rollback; never recurse.
-            except (OSError, ValueError, StartupError):
-                pass
-            raise
-    return 'cuda'
+        name = '.ai-repair' if current is None else '.ai-cuda'
+        return _publish_worker(active, name, mode, offline, cache, progress or _print_stage)
 
 
 def _print_stage(text):
@@ -702,25 +798,22 @@ def _print_stage(text):
 
 
 def _ensure_ai(mode, *, offline, bundle, progress=None):
-    """Install if missing; only auto may upgrade an existing verified worker."""
+    """Install if missing. Inspect and publish replacements under the home lock."""
     from . import native_bundle as native
     if os.getenv('HIGHLIGHT_PORTABLE') == '1' or 'HIGHLIGHT_WEMM_PYTHON' in os.environ:
-        raise InstallError('exists')
+        raise InstallError('external')
     if sys.platform == 'linux':
         _platform()
         home = native._safe(data_root())
     else:
         home, _ = native._roots()
     if ai_busy():
-        raise InstallError('exists')
-    state = _worker_state(home)
-    if state == 'missing':
-        if sys.platform == 'linux':
-            _require_new(home / '.venv-transnet')
-        return install_ai(mode, offline=offline, bundle=bundle, progress=progress)
-    if state != 'ready':
-        raise InstallError('exists' if state == 'existing' else 'verify')
-    return _reuse_or_upgrade(home, offline=offline, bundle=bundle, requested=mode)
+        raise InstallError('busy')
+    if (not os.path.lexists(home / '.venv-wemm') and not os.path.lexists(home / '.ai-repair-ready')
+            and not (sys.platform == 'linux' and os.path.lexists(home / '.venv-transnet'))):
+        return install_ai('auto' if mode == 'repair' else mode, offline=offline, bundle=bundle, progress=progress)
+    return _reuse_or_upgrade(home, offline=offline or offline_requested(), bundle=bundle,
+                             requested=mode, progress=progress)
 
 
 def prepare_initial_ai(mode='auto', *, offline=False, bundle=None, prepare_only=False, required=False):
@@ -738,11 +831,9 @@ def prepare_initial_ai(mode='auto', *, offline=False, bundle=None, prepare_only=
     os.environ.setdefault('HIGHLIGHT_RUNTIME_ROOT', str(data_root()))
     if not can_install_ai():
         state = ai_state()
-        if state == 'ready' and (mode == 'auto' or required):
+        if required or (mode == 'auto' and state in ('ready', 'legacy')):
             return _ensure_ai(mode, offline=offline, bundle=bundle, progress=_print_stage)
-        if required:
-            raise InstallError('verify' if state == 'incomplete' else 'exists')
-        print('已有安装目录或不适用，未修改独立环境。')
+        print(_ERRORS.get(state, '未修改独立 PyTorch 环境') + '。')
         return 'editor-only'
     return install_ai(mode, offline=offline, bundle=bundle, progress=_print_stage)
 
@@ -913,11 +1004,16 @@ def main(argv=None, *, source=None):
                           ('cuda', '指定 CUDA 运行库，Windows 12.8、Linux 12.9，也可使用 CPU'),
                           ('editor-only', '仅编辑器，跳过 AI；已装软件仅准备离线包')]:
         modes.add_argument('--' + mode, dest='mode', action='store_const', const=mode, help=message)
+    if not source:
+        modes.add_argument('--repair', dest='mode', action='store_const', const='repair',
+                           help='保留原目录，自动选择设备并另建独立运行库；已有校验通过的环境则复用')
     parser.add_argument('--offline', action='store_true', help='仅校验并使用本地依赖，不联网')
     parser.add_argument('--bundle', type=Path, help='依赖包目录，默认在用户数据目录下的 offline')
     parser.add_argument('--prepare-only', action='store_true', help='只准备离线包，不创建环境')
     args = parser.parse_args(argv)
     mode = args.mode or 'auto'
+    if mode == 'repair' and args.prepare_only:
+        parser.error('--repair 不能与 --prepare-only 同用')
     prepare_only = args.prepare_only or (not source and mode == 'editor-only')
     try:
         offline = args.offline or offline_requested()

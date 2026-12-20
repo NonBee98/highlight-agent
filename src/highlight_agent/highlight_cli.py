@@ -74,8 +74,8 @@ def _parser():
             cmd.add_argument('-o', '--output', metavar='OUT.mp4', required=True,
                              help='输出到已有目录，相对路径以当前工作目录为准')
         if name in ('preprocess', 'auto'):
-            cmd.add_argument('--merge-encoder', choices=('mobilenet', 'viclip'), default=default_encoder,
-                             help='相邻切片合并：viclip（精细）或 mobilenet（极速），默认 %(default)s')
+            cmd.add_argument('--merge-encoder', choices=('mobilenet', 'viclip', 'none'), default=default_encoder,
+                             help='相邻切片合并：viclip（精细）、mobilenet（极速）或 none（不合并，保留短片段并忽略 --target-clips），默认 %(default)s')
             cmd.add_argument('--target-clips', metavar='N', type=_target_clips, default=0,
                              help='预处理目标切片数，1–9999 按视觉相似度合并，不跨剔除接缝；0（默认）按阈值合并。不是高光片数。')
         if name == 'preprocess':
@@ -329,7 +329,7 @@ def _process(args, video, info, output, sidecar, mode, root, settings, *, sessio
         from .agent.preprocess import ModelPreparationError, preprocess_video
         if session:
             _bind_cli_models(cancel, session)
-        target = getattr(args, 'target_clips', 0)
+        target = 0 if args.merge_encoder == 'none' else getattr(args, 'target_clips', 0)
         options = {'target_clips': target} if target else {}
         try:
             stats = preprocess_video(str(video), run_dir=str(root), strategy=device_ui.DEFAULT_STRATEGY,
@@ -345,6 +345,8 @@ def _process(args, video, info, output, sidecar, mode, root, settings, *, sessio
         result.update(strategy=stats['strategy'], removed_seconds=stats['removed_total'],
                       segments=stats['n_segments'], merge_encoder=merge['encoder'],
                       merge_fallback=bool(merge.get('fallback')))
+        if merge.get('disabled'):
+            result['merge_disabled'] = True
         if merge.get('fallback'):
             stage = {'sidecar': '旁路抽帧', 'mobile': 'MobileNet 视觉特征提取',
                      'viclip': 'ViCLIP 精细合并', 'merge': '视觉聚类'}.get(merge.get('fallback_stage'), '视觉合并')
@@ -439,7 +441,8 @@ def _run(args):
             raise CLIError('仅接受本地文件路径。')
     video = Path(args.video).absolute()
     # 单独调用 _route 和输入不存在时仍做原有的离线预检。云端命令不授予下载权。
-    local = args.command == 'preprocess' or (args.command == 'auto' and not args.allow_cloud)
+    local = ((args.command == 'preprocess' and args.merge_encoder != 'none')
+             or (args.command == 'auto' and not args.allow_cloud))
     automatic = local and not any(os.getenv(k) == '1' for k in (
         'HIGHLIGHT_PORTABLE', 'HF_HUB_OFFLINE', 'HIGHLIGHT_OFFLINE'))
     route = (_route(args, defer_local=True) if automatic and args.command == 'auto' and video.is_file()

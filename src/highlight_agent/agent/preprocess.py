@@ -2,7 +2,7 @@
 
 各项过滤独立开关，黑屏、静止、模糊、乱移、近重复区间取并集后求补集。
 场景、智能镜头、运动切点在原片好区间内初切；编码关键帧只从拼接后的净片提取。
-拼接好区间时旁路抽帧，之后只在净时间轴上调整切点，不增删视频内容。
+启用合并时，拼接好区间时旁路抽帧，之后只在净时间轴上调整切点，不增删视频内容。
 
 产出（run_dir/preprocess/ 下）：
 - cleaned.mp4    好区间顺序拼接（原 fps、原分辨率、音视频同步）
@@ -24,7 +24,7 @@ import time
 from bisect import bisect_left, bisect_right
 from contextlib import ExitStack, contextmanager, redirect_stdout
 from functools import wraps
-from itertools import accumulate
+from itertools import accumulate, pairwise
 from numbers import Real
 from pathlib import Path
 
@@ -283,7 +283,7 @@ DEFAULTS = {
     "motion_sensitivity": 0.5,
     "repeat_strength": 0.0,  # 光流近重复剔除，独立于乱移剔除，0 关闭
     "merge_threshold": 0.93,  # 初切后视觉合并的最低余弦相似度，0 也参与比较
-    "merge_encoder": "mobilenet",  # 仅选分组中心；头尾证据始终来自 MobileNet
+    "merge_encoder": "mobilenet",  # none 保留初切；启用时头尾证据始终来自 MobileNet
     "target_clips": 0,       # 0 沿用阈值；正数改用相邻聚类，不为凑数拆片
     "min_clip_d": 1.0,       # 碎段并入相邻较长段的最小片段时长（秒）
     "max_clip_d": 0.0,
@@ -611,7 +611,8 @@ def _initial_pieces(cut_pts, duration, good, min_clip_d, max_clip_d):
     for gs, ge in good:
         left = bisect_right(bounds, round(gs, 3))
         right = bisect_left(bounds, round(ge, 3))
-        merged.extend(_merge_fragments([gs, *bounds[left:right], ge], min_clip_d))
+        edges = [gs, *bounds[left:right], ge]
+        merged.extend(_merge_fragments(edges, min_clip_d) if min_clip_d else pairwise(edges))
     if max_clip_d > 0:
         final_pieces = []
         for s, e in merged:
@@ -739,13 +740,16 @@ def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimu
                       merge_encoder=DEFAULTS["merge_encoder"], target_clips=0, cancel_event=None):
     """clips 为 None 时等净片编码完成后按关键帧初切。只有旁路编码失败才重试主路。"""
     _check_cancel(cancel_event)
+    disabled = merge_encoder == "none"
+    if disabled:
+        minimum, target_clips = 0.0, 0
     if clips is None:
         # 编码前还不知道有几个关键帧。除非确定只会有一段，否则同步保留旁路。
         end = round(sum(e - s for s, e in good), 3)
-        sample = bool(seams) or end >= 2 * minimum or 0 < maximum < end
+        sample = not disabled and (bool(seams) or end >= 2 * minimum or 0 < maximum < end)
     else:
         end = clips[-1]["end"]
-        sample = _needs_visual_merge(clips, seams, maximum, target_clips, minimum=minimum)
+        sample = not disabled and _needs_visual_merge(clips, seams, maximum, target_clips, minimum=minimum)
     features = None
     encoder = None
     fallback = ""
@@ -797,7 +801,7 @@ def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimu
             report(0.9, f"初切完成（{len(clips)} 段）")
 
             started = time.perf_counter()
-            sample = _needs_visual_merge(clips, seams, maximum, target_clips, minimum=minimum)
+            sample = not disabled and _needs_visual_merge(clips, seams, maximum, target_clips, minimum=minimum)
         if not sample:
             fallback = ""  # 不需要视觉合并，旁路失败也不算降级。
         elif raw_path:
@@ -887,7 +891,10 @@ def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimu
              "target_clips": target_clips, "target_note": "",
              "visual": encoder is not None, "encoder": encoder,
              "transcode_ms": round((rendered_at - render_started) * 1000, 2),
-             "elapsed_ms": round((time.perf_counter() - started) * 1000, 2)}
+             "elapsed_ms": 0.0 if disabled else round((time.perf_counter() - started) * 1000, 2)}
+    if disabled:
+        merge["disabled"] = True
+        return clips, final, merge, ""
     notes = []
     if fallback:
         merge["fallback"] = fallback
@@ -947,8 +954,11 @@ def preprocess_video(video, run_dir=None, strategy="scene_cut",
     stats.json，返回 stats dict（兼容键 proxy/proxy_duration/removed 等）。"""
     if strategy not in STRATEGIES:
         raise ValueError(f"未知策略 {strategy}，可选：{STRATEGIES}")
-    if not isinstance(merge_encoder, str) or merge_encoder not in ("mobilenet", "viclip"):
-        raise ValueError("切片合并编码器 merge_encoder 只能为 mobilenet 或 viclip")
+    if not isinstance(merge_encoder, str) or merge_encoder not in ("mobilenet", "viclip", "none"):
+        raise ValueError("切片合并编码器 merge_encoder 只能为 mobilenet、viclip 或 none")
+    if merge_encoder == "none":
+        # 在片长冲突检查和原片初切前就停用碎段合并；统计记录实际生效的值。
+        min_clip_d, target_clips = 0.0, 0
     if type(target_clips) is not int or not 0 <= target_clips <= 9999:
         raise ValueError("目标切片数 target_clips 必须是 0 到 9999 之间的整数")
     if not 0 <= repeat_strength <= 1:
@@ -1046,6 +1056,13 @@ def preprocess_video(video, run_dir=None, strategy="scene_cut",
                 scene_threshold, extract_jpg=False)
         elif strategy == "smart_cut":
             cut_pts = extract_transnet_cuts(video, threshold=smart_threshold, cancel_event=device_event)
+        elif merge_encoder == "none":
+            # 运动切自带短状态合并和首尾半秒保护；关闭合并时也保留边缘的状态切换。
+            cut_pts = M.motion_cuts(motion_result, min_len=0.0)
+            for prev, cur in pairwise(motion_result["samples"]):
+                t = round(cur.t0, 3)
+                if not 0.5 < t < motion_result["duration"] - 0.5 and M.classify(prev) != M.classify(cur):
+                    cut_pts.append(t)
         else:
             cut_pts = M.motion_cuts(motion_result)
         _check_cancel(cancel_event)
@@ -1064,10 +1081,13 @@ def preprocess_video(video, run_dir=None, strategy="scene_cut",
         report=report, merge_threshold=merge_threshold, merge_encoder=merge_encoder,
         target_clips=target_clips, cancel_event=device_event)
     _check_cancel(cancel_event)
-    mode = "视觉合并" if merge["visual"] else "片长校验"
-    if target_clips and not merge["target_note"]:
-        mode += f"（目标 {target_clips} 段）"
-    message = f"{mode}完成：{len(initial)} → {len(clips)} 段，耗时 {merge['elapsed_ms']:.1f} ms"
+    if merge.get("disabled"):
+        message = f"不合并相邻切片，保留初切 {len(clips)} 段"
+    else:
+        mode = "视觉合并" if merge["visual"] else "片长校验"
+        if target_clips and not merge["target_note"]:
+            mode += f"（目标 {target_clips} 段）"
+        message = f"{mode}完成：{len(initial)} → {len(clips)} 段，耗时 {merge['elapsed_ms']:.1f} ms"
     if note:
         message += f"；{note}"
     print(f"[preprocess] {message}", flush=True)

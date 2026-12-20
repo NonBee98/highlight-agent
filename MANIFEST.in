@@ -1,4 +1,6 @@
 include README.md THIRD_PARTY_NOTICES.txt
+include docs/install.md docs/editing.md docs/cli.md
+include requirements-windows.lock
 include requirements.txt requirements-wemm.txt
 include app.py highlight_cli.py install.py
 include scripts/install.sh scripts/install-ai.sh scripts/ai_bundle.py

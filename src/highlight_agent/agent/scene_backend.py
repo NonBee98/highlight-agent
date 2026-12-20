@@ -250,6 +250,64 @@ def _is_highlight_agent(client):
     return isinstance(agent_type, type) and issubclass(type(client), agent_type)
 
 
+def _vision_content(prompt, images, cancel):
+    import base64
+
+    content = [{'type': 'text', 'text': prompt}]
+    for path in images:
+        _check(cancel)
+        data = base64.b64encode(Path(path).read_bytes()).decode('ascii')
+        content.append({'type': 'image_url', 'image_url': {'url': f'data:image/jpeg;base64,{data}'}})
+    return content
+
+
+class CloudBindingError(RuntimeError):
+    """仅用于提示点击时配置不完整，不包含请求或响应。"""
+
+
+class BoundSceneCloud:
+    """GUI 每次点击独占一个快照。缺失配置也冻结，不可晚些时候借用另一页的账号。"""
+    def __init__(self, provider, model, *, api_key=None):
+        from .clip_assessment import AssessmentError, _cloud_settings
+
+        self._model = model
+        try:
+            self._settings = _cloud_settings(provider, model, api_key=api_key)
+        except AssessmentError:
+            self._settings = None
+
+    def connect(self, stack, cancel):
+        # 仅真实分析才需要凭据和连接池；在任何采样或问答前失败关闭。
+        if self._settings is None:
+            raise CloudBindingError('请在「设置 → 高级处理」检查云服务商、模型和 API Key，输入密钥后按回车。')
+        import httpx
+
+        self._cancel = cancel
+        self._http = stack.enter_context(httpx.Client(trust_env=False, follow_redirects=False, timeout=90.))
+
+    def _chat_text(self, prompt, *, tag, max_tokens):
+        return self._complete(prompt, max_tokens)
+
+    def _chat_vision(self, prompt, images, *, tag, max_tokens):
+        return self._complete(_vision_content(prompt, images, self._cancel), max_tokens)
+
+    def _complete(self, content, max_tokens):
+        from .clip_assessment import _check_cloud_answer
+
+        url, key = self._settings
+        _check(self._cancel)
+        # 固定 OpenAI 兼容协议，无 SDK 环境请求头、备用文本账号或重定向。
+        response = self._http.post(url.rstrip('/') + '/chat/completions',
+                                   headers={'Authorization': 'Bearer ' + key},
+                                   json={'model': self._model, 'max_tokens': max_tokens,
+                                         'messages': [{'role': 'user', 'content': content}]})
+        if not response.is_success:
+            raise RuntimeError('云端请求失败')
+        answer = response.json()['choices'][0]['message']['content']
+        _check_cloud_answer(answer, key)
+        return '' if answer is None else answer
+
+
 class _SceneCloud:
     """只复用客户端和选模；正文先过 _final，空答由场景引擎决定是否重问。"""
     def __init__(self, root, cancel, agent=None):
@@ -276,14 +334,9 @@ class _SceneCloud:
         return self._once(self.agent.client, get_model(), prompt, max_tokens)
 
     def _chat_vision(self, prompt, images, *, tag, max_tokens):
-        import base64
         from .core import get_model
 
-        content = [{'type': 'text', 'text': prompt}]
-        for path in images:
-            _check(self.cancel)
-            data = base64.b64encode(Path(path).read_bytes()).decode('ascii')
-            content.append({'type': 'image_url', 'image_url': {'url': f'data:image/jpeg;base64,{data}'}})
+        content = _vision_content(prompt, images, self.cancel)
         return self._once(self.agent.client, get_model(), content, max_tokens)
 
 
@@ -498,7 +551,9 @@ def analyze(video, clips, *, mode, run_dir, seams=(), cancel_event=None, progres
                 raise RuntimeError('WeMM 运行时缺少 compare_pair 片对比较能力')
         else:
             client = cloud
-            if client is None or _is_highlight_agent(client):
+            if isinstance(client, BoundSceneCloud):
+                client.connect(stack, cancel_event)
+            elif client is None or _is_highlight_agent(client):
                 client = _SceneCloud(root, cancel_event, client)
 
         count = 0

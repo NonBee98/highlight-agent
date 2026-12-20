@@ -35,7 +35,7 @@ _ICONS = '''check clapperboard download minus pause play plus redo repeat reset 
 skip-back skip-forward square-plus trash undo x zoom-in zoom-out'''
 _PKG = 'src/highlight_agent'
 _FILES = {
-    '.': ('pyproject.toml', 'requirements.txt', 'README.md', 'THIRD_PARTY_NOTICES.txt'),
+    '.': ('pyproject.toml', 'requirements.txt', 'requirements-windows.lock', 'README.md', 'THIRD_PARTY_NOTICES.txt'),
     _PKG: ('requirements-wemm.txt', *(m + '.py' for m in _PACKAGE.split())),
     _PKG + '/agent': tuple(m + '.py' for m in _AGENT.split()),
     _PKG + '/assets': ('mobile_graph.bin',),
@@ -53,6 +53,42 @@ def _local(path):
 def _copy(src, dst):
     with ExitStack() as pins, dst.open('xb') as out:
         shutil.copyfileobj(win_media._reader(pins, src), out, 1024 * 1024)
+
+
+# The source installer runs with -S. Accept only the subset used by requirements.txt.
+_VERSION = r'[0-9]+(?:\.[0-9]+)*'
+_REQUIREMENT = re.compile(
+    r'[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?'
+    rf'(?:=={_VERSION}|>={_VERSION},<{_VERSION})'
+)
+_MARKERS = {
+    'sys_platform == "darwin" and platform_machine == "x86_64"',
+    'sys_platform != "darwin" or platform_machine != "x86_64"',
+}
+
+
+def _check_requirements(text):
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        requirement, separator, marker = line.partition(';')
+        if not _REQUIREMENT.fullmatch(requirement) or (separator and marker.strip() not in _MARKERS):
+            raise ValueError
+
+
+def _check_lock(text):
+    # pip requirements can otherwise contain URLs, nested includes and index options.
+    seen = set()
+    for line in text.splitlines():
+        if not line or line.startswith('#'):
+            continue
+        match = re.fullmatch(rf'([a-z0-9]+(?:-[a-z0-9]+)*)=={_VERSION} --hash=sha256:[0-9a-f]{{64}}', line)
+        if not match or match[1] in seen:
+            raise ValueError
+        seen.add(match[1])
+    if not {'pip', 'setuptools'} <= seen:
+        raise ValueError
 
 
 def _stage(source, build):
@@ -74,11 +110,10 @@ def _stage(source, build):
                                                             'requirements-wemm.txt']}
             or len(backend['requires']) != 1 or not re.fullmatch(r'setuptools>=[0-9.]+', backend['requires'][0])):
         raise ValueError
-    for line in (build / 'requirements.txt').read_text('utf-8').splitlines():
-        pin = line.partition('#')[0].strip()
-        if pin and not re.fullmatch(r'[\w.-]+==[\w.]+(?:;[\w ."!=]+)?', pin):
-            raise ValueError
-    return backend['requires'][0]
+    _check_requirements((build / 'requirements.txt').read_text('utf-8'))
+    lock = build / 'requirements-windows.lock'
+    _check_lock(lock.read_text('ascii'))
+    return lock
 
 
 def _check_wheel(path):
@@ -164,7 +199,7 @@ def _defaults(target, pins, home, runtime):
 
 def _editor(source, target, pins, tmp, env, cache, offline):
     build = tmp / 'source'
-    backend = _stage(source, build)
+    lock = _stage(source, build)
     feed = _feed(cache, tmp, offline)
     _run(sys._base_executable, env, '-S', '-m', 'venv', '--without-pip', '--copies', target)
     python = target / 'Scripts/python.exe'
@@ -179,13 +214,13 @@ def _editor(source, target, pins, tmp, env, cache, offline):
              '--disable-pip-version-check', '--no-cache-dir', '--keyring-provider', 'disabled', *args, cwd=cwd)
 
     binary = '--only-binary=:all:'
-    pip('install', binary, *feed, '--upgrade', 'pip', backend)
+    pip('install', binary, *feed, '--require-hashes', '--no-deps', '--upgrade', '-r', lock)
     pip('wheel', binary, '--no-index', '--no-build-isolation', '--no-deps', '--wheel-dir', 'dist', '.', cwd=build)
     wheel, = (build / 'dist').glob('*.whl')
     if not re.fullmatch(r'highlight_agent-[\w.]+-py3-none-any\.whl', wheel.name):
         raise ValueError
     _check_wheel(wheel)
-    pip('install', binary, *feed, wheel)
+    pip('install', binary, *feed, '--no-deps', wheel)
     pip('check')
     _run(python, env, '-c', native._PREFIX + _IMPORT, target)
     return python
