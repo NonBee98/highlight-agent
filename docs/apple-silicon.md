@@ -1,54 +1,89 @@
-# M 系列 Mac 从零安装
+# M 系列 Mac：安装、升级与自检
 
-这是 `apple-silicon` 测试分支。视频编解码用 VideoToolbox，模型推理用 PyTorch MPS。两条路径要分开验证。暂未在 M5 真机上测量速度和内存峰值。
+M1 至 M5 使用同一份 `main` 安装包。旧版 **1.4.1** 只支持 Intel Mac；在 M5 上看到只支持 Intel 的提示，先检查安装版本和启动路径，不要改用 Rosetta。**本版尚未在 Mac 真机上实测。**
 
-## 首次安装
+需要 macOS 15 或更新版本。在「终端」的「显示简介」中取消勾选「使用 Rosetta 打开」，重新打开终端。没有原生 Python 3.12 时可安装 [Python 官方 macOS universal2 安装包](https://www.python.org/downloads/release/python-31210/)。无需 Git、Homebrew 或系统 FFmpeg，也不用卸载已有 Python。
 
-使用 macOS 15 或更新版本。关闭终端的「使用 Rosetta 打开」选项。没有 Python 3.12 时，可安装 [Python 官方 macOS universal2 安装包](https://www.python.org/downloads/release/python-31210/)，装好后重新打开终端。已有其他版本的 Python 不必卸载。
+## 初装或从 Intel 环境迁移
 
-在新终端里复制下面整段。它会检查 Python 架构、创建独立环境、下载编辑器和 FFmpeg，再启动网页服务。不需要 Git、Homebrew 或系统 FFmpeg。
-
-```sh
-python3.12 -c 'import platform,sys; sys.exit(0 if platform.machine()=="arm64" else "请切换到原生 arm64 Python")' &&
-python3.12 -m venv "$HOME/.highlight-mac" &&
-source "$HOME/.highlight-mac/bin/activate" &&
-python -m pip install --upgrade --only-binary=:all: https://github.com/NonBee98/highlight-agent/archive/refs/heads/apple-silicon.zip &&
-highlight-agent
-```
-
-浏览器打开 <http://127.0.0.1:7860/>。先拖入一段短视频，选「按场景变换切」，「合并相邻切片」选「不合并」，预处理后下载视频，检查画面和声音。这样不用下载模型就能验证剪辑和导出。
-
-## 检查硬件加速
-
-保存项目，在终端里按 `Ctrl+C` 关闭编辑器。后面的命令都在同一个环境运行。另开终端时先执行 `source "$HOME/.highlight-mac/bin/activate"`。
+使用独立的 `~/.highlight-m5`，不修改旧环境。**已有这个目录时不要重建**，直接看下一节。已有原生 `~/.highlight-mac` 也可[原地升级](#已有-highlight-mac)。
 
 ```sh
-python -m highlight_agent.mac_check
+python3.12 -I -c 'import platform, sys; sys.exit(0 if sys.implementation.name == "cpython" and sys.version_info[:2] == (3, 12) and platform.machine() == "arm64" else "请使用原生 arm64 CPython 3.12")' &&
+mkdir -m 700 "$HOME/.highlight-m5" &&
+python3.12 -I -m venv "$HOME/.highlight-m5"
 ```
 
-自检只使用临时生成的短片，不读个人视频。当前硬件解码路径只对符合条件的逐行 H.264 8-bit 4:2:0 视频启用。预处理净片仍用软件编码，避免硬编改变关键帧切点。导出时可用硬件编码。若只用手动剪辑，可以跳过下一步。
+如果第一行报错，先确认 `python3.12` 指向正确的解释器。官方安装包的路径通常是 `/Library/Frameworks/Python.framework/Versions/3.12/bin/python3.12`，可用它替换上面两处 `python3.12`。如果目录已存在但不可用，换一个新目录并同步替换后续命令的路径，不要覆盖或删除原目录。
 
-## 安装本地 AI
+## 安装或升级并启动
+
+初装在创建环境后执行；升级先保存项目，回到原终端按 `Ctrl+C` 停止编辑器，再执行同一段。pip 只安装编辑器和 FFmpeg。每一步成功才会继续。
 
 ```sh
-python -m highlight_agent.bootstrap --auto &&
-python -m highlight_agent.mac_check --ai
+~/.highlight-m5/bin/python -I -c 'import platform, sys; sys.exit(0 if sys.implementation.name == "cpython" and sys.version_info[:2] == (3, 12) and platform.machine() == "arm64" else "请使用原生 arm64 CPython 3.12")' &&
+~/.highlight-m5/bin/python -I -m pip --isolated --require-virtualenv install --upgrade --only-binary=:all: https://github.com/NonBee98/highlight-agent/archive/refs/heads/main.zip &&
+~/.highlight-m5/bin/python -I -c 'import platform; from importlib.metadata import version; from highlight_agent import mac_check; print(version("highlight-agent"), platform.machine())' &&
+~/.highlight-m5/bin/python -I -m highlight_agent
 ```
 
-上面安装独立运行库并做小张量运算，不会替你下载全部模型。MPS 自检通过也不代表 WeMM 的每个算子都能运行。
+本版启动前应显示 `1.5.0 arm64`。打开 <http://127.0.0.1:7860/>，拖入短片，选「按场景变换切」，在「设置 → 预处理」关闭「合并相邻切片」。点「开始预处理」，再点「下载视频」，检查画面和声音。这个测试不需要模型。
 
-重新运行 `highlight-agent`。在「设置 → 通用」保留「自动」，在本地模型里按需下载 ViCLIP 和 WeMM。先用「精细」合并，完成后再选中剪辑轨，在高级处理选择本地 WeMM 运行。先用同一段短片逐项测试，不要同时开多个实例。若要排除自动回退到 CPU 的情况，明确选择 Apple GPU 再试。
-
-如遇问题，反馈自检结果、出错步骤和第一条错误即可，不要贴密钥、私人路径或原视频。
-
-## 再次启动和更新
+**以后启动**（无需激活环境）：
 
 ```sh
-source "$HOME/.highlight-mac/bin/activate" && highlight-agent
+~/.highlight-m5/bin/python -I -m highlight_agent
 ```
 
-要更新，保存项目并关闭编辑器，激活上面的环境，再执行：
+始终指定这个 Python。直接输入 `highlight-agent` 可能会从 PATH 找到旧版；`-I` 还会忽略当前目录、用户级包和 `PYTHONPATH`。如果仍看到旧页面，先确认旧编辑器已经停止，或在启动命令末尾加 `--port 7861`，打开 <http://127.0.0.1:7861/>。
+
+### 已有 highlight-mac
+
+如果之前按旧指南建了 `~/.highlight-mac`，可改用下面这段升级和启动。第一行不通过就停下，保留原环境，按初装步骤另建 `~/.highlight-m5`。若继续沿用旧目录，下文所有 `.highlight-m5` 都替换为 `.highlight-mac`。
 
 ```sh
-python -m pip install --upgrade --only-binary=:all: https://github.com/NonBee98/highlight-agent/archive/refs/heads/apple-silicon.zip
+~/.highlight-mac/bin/python -I -c 'import platform, sys; sys.exit(0 if sys.implementation.name == "cpython" and sys.version_info[:2] == (3, 12) and platform.machine() == "arm64" else "请使用原生 arm64 CPython 3.12")' &&
+~/.highlight-mac/bin/python -I -m pip --isolated --require-virtualenv install --upgrade --only-binary=:all: https://github.com/NonBee98/highlight-agent/archive/refs/heads/main.zip &&
+~/.highlight-mac/bin/python -I -c 'import platform; from importlib.metadata import version; from highlight_agent import mac_check; print(version("highlight-agent"), platform.machine())' &&
+~/.highlight-mac/bin/python -I -m highlight_agent
 ```
+
+## 检查版本和硬件加速
+
+保存项目并停止编辑器。第一行只读版本和架构，旧版也能用；第二行用临时合成片段检查 VideoToolbox，不读取私人视频。
+
+```sh
+~/.highlight-m5/bin/python -I -c 'import platform; from importlib.metadata import version; print(version("highlight-agent"), platform.machine())' &&
+~/.highlight-m5/bin/python -I -m highlight_agent.mac_check
+```
+
+- `1.4.1` 或找不到 `highlight_agent.mac_check`：检查上面安装命令是否成功，确认升级和启动用了同一路径。看到 `x86_64` 时不要继续安装，回到原生终端和解释器。
+- 找不到 `av` 或 OpenCV：核对[系统版本和 pip 平台标签](install.md#mac-找不到-av-或-opencv)。
+- VideoToolbox 只检查视频编解码。当前硬件解码仅对符合条件的逐行 H.264 8-bit 4:2:0 视频启用。预处理净片仍用软件编码，避免硬编改变关键帧切点。导出时可用硬件编码。
+
+## 另装本地 AI（可选）
+
+关闭编辑器后执行：
+
+```sh
+~/.highlight-m5/bin/python -I -m highlight_agent.bootstrap --auto &&
+~/.highlight-m5/bin/python -I -m highlight_agent.mac_check --ai
+```
+
+第一行安装独立的 PyTorch 运行库，不会下载全部模型权重。第二行除了视频自检，还用小张量检查 MPS；通过不代表 WeMM 每个算子都能运行。若旧的 AI 环境校验失败，见[修复运行库](install.md#编辑器能打开但-ai-组件没装好)，仍用同一个绝对路径的 Python。
+
+重新启动后，在「设置 → 通用 → 本地模型」按需下载 ViCLIP 和 WeMM。要测 ViCLIP，打开「合并相邻切片」，选「精细」。要测 WeMM，选中剪辑轨，在「高级处理」选择「本地小模型」再运行。排查 CPU 回退时可在「设置 → 通用 → 加速设备」指定 Apple GPU。
+
+### 指定 Apple GPU 报不可用，或自动模式很慢
+
+保存项目并停止编辑器后，用已安装的受管 AI 运行库离线检查：
+
+```sh
+~/.highlight-m5/bin/python -I -m highlight_agent.mac_check --wemm
+```
+
+视频自检与 WeMM 预检分开报告。后者检查系统能否列出 Apple GPU、MPS 初始化、WeMM 的 BF16 算子、PyTorch 与系统设备名是否一致，以及统一内存预算。若独占锁或预算检查失败，先关闭其他推理任务、释放内存再试。WeMM 要求分配器上限至少 7 GB，不是机器装有 7 GB 内存就够。
+
+自检不读取个人素材、不下载或加载模型、不编译，也不更改设备设置。通过只代表当前满足这些启动条件，不能证明实际推理成功；自动模式慢也不能单凭耗时认定已回退 CPU。
+
+反馈问题时只需提供版本、架构、出错步骤和第一条错误，请隐去私人路径和密钥。

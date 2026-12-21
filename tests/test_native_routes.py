@@ -218,6 +218,16 @@ class NativeUI(unittest.TestCase):
     def test_mac_legacy_and_local_only_install(self):
         ui = self.editor('darwin', False)
         self.assertNotIn('Qwen', ui._route_state('f')['description'])
+        # 旧版仍有独立 MotionAgent；不能把历史 E 设置永久重写为 D。
+        self.assertEqual(ui._saved_route({'route': 'E'})['label'], '运动增强 Agent')
+        self.assertEqual(ui.ROUTE_KEY['运动增强 Agent'], 'e')
+        self.assertIn(('云端 · 运动增强', '运动增强 Agent'), ui.route.choices)
+        with patch('highlight_agent.agent.pipeline_motion.MotionAgent') as motion:
+            motion.return_value.run.return_value = iter(())
+            list(ui._agent_events('input', 'E', 2, 4, 30, False, None, tl_state={}, progress=None,
+                                  start_task_id='task', start_track_id='track', cancel_ev=job('cpu'), segments=[]))
+            motion.assert_called_once()
+            self.assertEqual(motion.return_value.run.call_args.kwargs['target_clips'], 4)
         callbacks = {f.name: f.fn for f in ui.app.fns.values()}
         request = SimpleNamespace(session_hash='session', client=SimpleNamespace(host='127.0.0.1'),
                                   headers={'origin': 'http://localhost', 'host': 'localhost'})

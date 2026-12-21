@@ -10,7 +10,9 @@ import sys
 import tempfile
 
 
-_USAGE = '用法：python -m highlight_agent.mac_check [--ai]\n用合成片段检查 VideoToolbox；--ai 另测已安装的受管 PyTorch MPS。'
+_USAGE = ('用法：python -m highlight_agent.mac_check [--ai | --wemm]\n'
+          '用合成片段检查 VideoToolbox；--ai 另测受管 PyTorch MPS，--wemm 另测 WeMM 的 MPS 启动条件（不加载模型）。')
+_AGENT = Path(__file__).with_name('agent')
 
 
 def _media(root, tmp):
@@ -65,6 +67,58 @@ def _offline(event, args):
         raise PermissionError
 
 
+def _wemm_preflight(native, expected):
+    """Run only the installed worker's device gates, never its model entry point."""
+    from importlib import util
+
+    stage = 14
+    try:
+        spec = util.spec_from_file_location('_wemm_check', _AGENT / 'wemm_worker.py')
+        worker = util.module_from_spec(spec)
+        spec.loader.exec_module(worker)
+        worker._native['_seatbelt']()
+        sys.addaudithook(worker._native['_audit'])
+        stage = 12
+        import torch
+        if not torch.backends.mps.is_available():
+            return stage
+
+        # The constructor groups BF16 and get_name errors. Mark their boundary
+        # without parsing exceptions or repeating the probe or budget check.
+        probe = worker._probe_mps
+        stats = {}
+
+        def marked_probe(t):
+            nonlocal stage
+            stage = 16
+            tensor = probe(t)
+            stage = 17
+            return tensor
+
+        def measure(t):
+            nonlocal stats
+            stats = native['check_mps'](t)
+            return stats
+
+        worker._probe_mps = marked_probe
+        worker._shared = dict(native, check_mps=measure)
+        stage = 15
+        budget = worker._MpsBudget(torch)
+        if budget.gpu != expected:
+            return 18
+        stage = 19
+        try:
+            budget.begin()
+        except native['MpsUnavailable']:
+            if stats and stats['mps_limit_bytes'] < 7_000_000_000:
+                print('WEMM_LOW', stats['mps_limit_bytes'])
+            return stage
+        print('WEMM1', stats['mps_allocated_bytes'], stats['mps_driver_bytes'], stats['mps_limit_bytes'])
+        return 0
+    except Exception:
+        return stage
+
+
 def _worker(parent):
     """Only called by the verified isolated interpreter. Keep the lease until exit."""
     global _lease
@@ -72,7 +126,7 @@ def _worker(parent):
             or not sys.flags.isolated or not sys.flags.dont_write_bytecode
             or os.environ.get('PYTORCH_ENABLE_MPS_FALLBACK', '0') != '0'):
         return 10
-    native = runpy.run_path(str(Path(__file__).with_name('agent') / 'native_runtime.py'))
+    native = runpy.run_path(str(_AGENT / 'native_runtime.py'))
     native['watch_parent'](parent)
     sys.addaudithook(_offline)
     stage = 11
@@ -80,6 +134,8 @@ def _worker(parent):
         _lease = native['acquire_mps'](Path(os.environ['HIGHLIGHT_RUNTIME_ROOT']), parent, timeout=10)
         if type(_lease) is not int or _lease < 0:
             return stage
+        if 'HIGHLIGHT_CHECK_MPS_NAME' in os.environ:
+            return _wemm_preflight(native, os.environ['HIGHLIGHT_CHECK_MPS_NAME'])
         stage = 12
         import torch
         if not torch.backends.mps.is_available():
@@ -98,7 +154,7 @@ def _worker(parent):
         return stage
 
 
-def _ai(root, tmp):
+def _ai(root, tmp, *, wemm=False):
     from . import bootstrap, paths
 
     if 'HIGHLIGHT_WEMM_PYTHON' in os.environ or os.getenv('HIGHLIGHT_PORTABLE') == '1':
@@ -107,6 +163,20 @@ def _ai(root, tmp):
     env = dict(HOME=str(tmp), TMPDIR=str(tmp), PATH='/usr/bin:/bin', HIGHLIGHT_RUNTIME_ROOT=str(root),
                TORCH_HOME=str(tmp), TORCH_DEVICE_BACKEND_AUTOLOAD='0', TORCH_COMPILE_DISABLE='1',
                PYTORCH_JIT='0', PYTORCH_ENABLE_MPS_FALLBACK='0', OMP_NUM_THREADS='1')
+    if wemm:
+        # Enumerate as the editor does, outside the no-subprocess sandbox. Don't
+        # import the editor, read saved preferences or print hardware identities.
+        try:
+            accel = runpy.run_path(str(_AGENT / 'acceleration.py'))
+            device, = (d for d in accel['candidates'](model=True) if d.kind == 'mps')
+            if device.index != 0 or device.uuid or not device.name.strip():
+                raise ValueError
+        except Exception:
+            print('WeMM：系统未能确认可用的 Apple GPU 候选，自动模式可能使用 CPU。')
+            return False
+        print('WeMM：系统已识别 Apple GPU 候选。')
+        env.update(HIGHLIGHT_CHECK_MPS_NAME=device.name, CUDA_VISIBLE_DEVICES='', TORCHDYNAMO_DISABLE='1',
+                   HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
     launch = "import runpy,sys;sys.exit(runpy.run_path(sys.argv[1])['_worker'](int(sys.argv[2])))"
     try:
         with bootstrap._ai_lock(root, probe=True):
@@ -123,22 +193,39 @@ def _ai(root, tmp):
     except Exception:
         print('MPS：受管运行库忙、缺失或未通过校验。请关闭编辑器，运行 python -m highlight_agent.bootstrap --auto。')
         return False
-    receipt = re.fullmatch(rb'MPS1 ([0-9]{1,11}) ([0-9]{1,11}) ([0-9]{1,11})\n', result.stdout)
+    prefix = b'WEMM1' if wemm else b'MPS1'
+    receipt = re.fullmatch(prefix + rb' ([0-9]{1,11}) ([0-9]{1,11}) ([0-9]{1,11})\n', result.stdout)
     if result.returncode == 0 and receipt:
         allocated, driver, limit = map(int, receipt.groups())
-        # Mirror native_runtime's bounds. Both test tensors are still live at measurement.
+        # Mirror native_runtime's bounds. Probe tensors are live at measurement.
         if 0 < allocated < limit and (1 << 30) <= limit <= 8_000_000_000 and 0 < driver < 9_000_000_000:
+            if wemm:
+                if allocated > driver or limit < 7_000_000_000:
+                    print('WeMM：MPS 统一内存数据或预算无效。')
+                    return False
+                print('WeMM：MPS 初始化通过。\nWeMM：BF16 算子通过（Conv3D、Conv1D、Unfold、SDPA）。\n'
+                      'WeMM：PyTorch 与系统设备名一致。\nWeMM：统一内存预算通过（未加载模型或执行推理）。')
             print(f'MPS：张量实算通过。统一内存（字节）：已分配 {allocated}，驱动 {driver}，分配器上限 {limit}。')
             return True
     errors = {10: '需要原生 arm64 隔离解释器。', 11: '未取得独占锁，请关闭其他任务后重试。',
               12: '受管 PyTorch 无法使用 MPS。', 13: '张量运算或内存预算检查失败，请释放内存后重试。'}
+    if wemm:
+        errors.update({14: 'WeMM 预检脚本或 macOS 离线沙箱初始化失败。',
+                       15: 'MPS 初始化或基础内存检查失败，请释放统一内存后重试。',
+                       16: 'WeMM BF16 算子预检失败（Conv3D、Conv1D、Unfold、SDPA）。',
+                       17: 'WeMM 无法从 PyTorch 取得有效的 MPS 设备名。',
+                       18: 'WeMM 的 MPS 设备名与系统识别的 Apple GPU 不匹配。',
+                       19: 'WeMM 统一内存或同步复核失败，请释放内存后重试。'})
+        low = re.fullmatch(rb'WEMM_LOW ([0-9]{10})\n', result.stdout)
+        if low and (1 << 30) <= (limit := int(low[1])) < 7_000_000_000:
+            errors[19] = f'WeMM 统一内存预算不足：分配器上限 {limit} 字节，至少需要 7 GB。请释放内存后重试。'
     print('MPS：' + errors.get(result.returncode, '子进程异常或未返回有效的实算与内存数据。'))
     return False
 
 
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
-    if args not in ([], ['--ai']):
+    if args not in ([], ['--ai'], ['--wemm']):
         print(_USAGE)
         return 0 if args in (['-h'], ['--help']) else 2
     if sys.platform != 'darwin':
@@ -170,7 +257,7 @@ def main(argv=None):
         media_tools.private_dir(root)
         with tempfile.TemporaryDirectory(prefix='.mac-check-', dir=root) as folder:
             media = _media(root, Path(folder))
-            ai = not args or _ai(root, Path(folder))
+            ai = not args or _ai(root, Path(folder), wemm=args == ['--wemm'])
             return 0 if media and ai else 1
     except KeyboardInterrupt:
         print('自检已取消。')

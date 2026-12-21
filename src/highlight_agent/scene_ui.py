@@ -4,6 +4,7 @@ import json
 import math
 import os
 from bisect import bisect_right
+from fractions import Fraction
 from html import escape
 from typing import NamedTuple
 
@@ -354,6 +355,49 @@ def checked_edl(result, prepared):
                         grades=check_grades(row['grades'], complete=True), physical=fixed))
         last = ids[-1]
     return out
+
+
+def limit_selection(edl, *, target_clips=None, target_duration=None):
+    """只从已完整校验（含适用的主片审核）的 EDL 取原序子列；None 不限制该项。
+
+    全自动保留模型决定。手动上限不作配额，综合和完整性均须至少良好。
+    先比综合（回看价值），再比完整性，按此档序逐档最大化可保留的整段数，
+    不用多段低档换一段高档。同档在限时时先取短片，为后续留最多余量；
+    其余平局沿用原序。一次排序 O(n log n)，不枚举组合，也不量化剪点。
+    """
+    if target_clips is None and target_duration is None:
+        return list(edl)
+    if target_clips is not None and (type(target_clips) not in (int, float)
+                                     or not 1 <= target_clips <= 8 or int(target_clips) != target_clips):
+        raise ValueError('片段数量须为 1 到 8 的整数')
+    if target_duration is not None and (type(target_duration) not in (int, float)
+                                        or not 10 <= target_duration <= 60):
+        raise ValueError('总时长须为 10 到 60 秒')
+
+    # 按 EDL 中十进制秒数精确记账，不按显示精度舍入或放宽上限。
+    remaining = None if target_duration is None else Fraction(str(target_duration))
+    ranked = []
+    for i, clip in enumerate(edl):
+        grades = clip['grades']
+        overall, complete = LEVELS.index(grades['综合']), LEVELS.index(grades['完整性'])
+        if min(overall, complete) < LEVELS.index('良好'):
+            continue
+        duration = 0
+        if remaining is not None:
+            start, end = _bounds(clip)
+            duration = Fraction(str(end)) - Fraction(str(start))
+        ranked.append((-overall, -complete, duration, i))
+
+    selected = set()
+    for _, _, duration, i in sorted(ranked):
+        if remaining is not None:
+            if duration > remaining:
+                continue
+            remaining -= duration
+        selected.add(i)
+        if len(selected) == target_clips or remaining == 0:
+            break
+    return [clip for i, clip in enumerate(edl) if i in selected]
 
 
 def _time(t):

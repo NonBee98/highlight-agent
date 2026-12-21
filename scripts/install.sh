@@ -20,6 +20,12 @@ prepare() {
     fi
     "$python" -IB -c 'import sys, venv; sys.exit(sys.version_info[:2] < (3, 12))' ||
         fail '需要带 venv 的 Python 3.12 或更高版本，可用 PYTHON 指定解释器路径。'
+    # 即使终端本身运行在 Rosetta 下，也按硬件检查所选解释器。
+    if [[ $OSTYPE == darwin* ]] && /usr/bin/arch -arm64 /usr/bin/true 2>/dev/null; then
+        "$python" -IB -c 'import platform, sys
+if platform.machine().lower() != "arm64":
+    sys.exit("Apple Silicon 需要原生 arm64 Python，请关闭 Rosetta，用 PYTHON 指定解释器路径。")'
+    fi
     # macOS 的 realpath 不支持 GNU -e；从脚本实际位置定位源码（也支持软链接）。
     repo=$("$python" -IB -c 'from pathlib import Path
 import sys
@@ -83,6 +89,7 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     cd -- "$repo"
     pip_install .
     "$env_python" -IB -m pip check
+    "$env_python" -IB -m highlight_agent --help >/dev/null
     "$env_dir/bin/highlight-agent" --help >/dev/null
     "$env_dir/bin/highlight" --help >/dev/null
     trap - EXIT
@@ -96,6 +103,6 @@ except Exception as exc:
     raise SystemExit(safe_error(exc) + "基础剪辑器已保留。")
 if mode != "editor-only":
     print("独立 PyTorch " + runtime_label(mode) + " 运行库已就绪。")'
-    printf '基础安装完成，已包含 FFmpeg。直接运行：\n  %q\n  %q --help\n' \
-        "$env_dir/bin/highlight-agent" "$env_dir/bin/highlight"
+    printf '基础安装完成，已包含 FFmpeg。直接运行：\n  %q -I -m highlight_agent\n  %q --help\n' \
+        "$env_python" "$env_dir/bin/highlight"
 fi

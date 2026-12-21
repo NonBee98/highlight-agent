@@ -119,7 +119,8 @@ class Model:
                          audio_config=NS(max_source_positions=64, d_model=16),
                          text_config=NS(max_position_embeddings=16384, layer_types=['full_attention', 'linear_attention'],
                                         linear_num_value_heads=1, linear_key_head_dim=8, linear_value_head_dim=8,
-                                        num_key_value_heads=1, head_dim=8, intermediate_size=128, hidden_size=32))
+                                        num_attention_heads=4, num_key_value_heads=1, head_dim=8,
+                                        intermediate_size=128, hidden_size=32))
         self.calls = []
         self.fault = None
 
@@ -297,6 +298,67 @@ class BatchKernelTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.pair()
         self.assertEqual(len(self.model.calls), 2)
+
+    def _sdpa_fixture(self):
+        self.budget.reserved, self.budget.allocated = 6_599_737_344, 6_576_864_256
+        cfg = self.model.config
+        cfg.vision_config.hidden_size = 1024
+        cfg.audio_config = NS(max_source_positions=1500, d_model=1280)
+        cfg.text_config = NS(max_position_embeddings=16384,
+                             layer_types=(['linear_attention'] * 3 + ['full_attention']) * 6,
+                             linear_num_value_heads=16, linear_key_head_dim=128, linear_value_head_dim=128,
+                             num_attention_heads=8, num_key_value_heads=2, head_dim=256,
+                             intermediate_size=6144, hidden_size=2048)
+        return cfg
+
+    def test_windows_sdpa_preflight_after_overview(self):
+        cfg = self._sdpa_fixture()
+        # Shape-only views: reproduce the AV transfer cost without allocating the pixel buffer.
+        def view(shape, dtype):
+            return tensor(np.broadcast_to(np.zeros((), dtype=dtype), shape))
+
+        batch = dict(input_ids=view((2, 2474), np.int64), attention_mask=view((2, 2474), np.int64),
+                     pixel_values_videos=view((16128, 1536), np.float32), video_grid_thw=view((2, 3), np.int64),
+                     audio_feature=view((2, 128, 3000), np.float32))
+        workspace = kernel['_workspace_bytes']
+        # Replace only the kernel's platform binding, not process-wide sys.platform.
+        with patch.dict(workspace.__globals__, sys=NS(platform='linux')):
+            self.assertEqual(workspace(cfg, batch, 192), 841_381_232)
+        with patch.dict(workspace.__globals__, sys=NS(platform='win32')):
+            need = workspace(cfg, batch, 192)
+            self.assertFalse(kernel['_fits'](self.budget, need), need)
+            # Scores, softmax, one broadcast mask and expanded Q/K/V must all fit at once.
+            shared = 841_381_232 - 490_733_568  # old estimate minus the linear-attention peak
+            self.assertGreaterEqual(need, shared + 4 * 2 * ((2 * 8 + 1) * 2474**2 + 3 * 8 * 2474 * 256))
+            # Score-sized tensors scale with query heads, not the two KV heads.
+            with patch.object(cfg.text_config, 'num_attention_heads', 6):
+                self.assertGreaterEqual(need - workspace(cfg, batch, 192), 2 * 2 * 2474**2 * 2 * 4)
+
+    def test_windows_sdpa_uses_padded_width_before_transfer(self):
+        self._sdpa_fixture()
+
+        def extend(f, i):
+            # Both clips carry audio, but only one prompt sets the padded width.
+            tokens = f['input_ids'][0].tolist()
+            tokens = [64] * (300 - i) + tokens
+            if i == 2:
+                tokens = [8] * (width - len(tokens)) + tokens
+            f['input_ids'] = tensor([tokens])
+            f['attention_mask'] = tensor([[1] * len(tokens)])
+            f.media_metadata[0]['audio_tokens'] = 300
+
+        self.processor.mutate = extend
+        with patch.dict(kernel['generate_two'].__globals__, sys=NS(platform='win32')):
+            width = 2500
+            with patch.object(Feature, 'to', autospec=True, side_effect=lambda f, **kw: f) as transfer:
+                self.assertIsNone(self.pair())
+                transfer.assert_not_called()
+            self.assertFalse(self.model.calls)
+            self.assertEqual(self.budget.calls, ['begin', 'stats'])
+            width = 1536
+            self.assertEqual([r['text'] for r in self.pair()], ['1', '2'])
+            self.assertEqual(len(self.model.calls), 1)
+            self.assertEqual(self.model.calls[0][1]['input_ids'].shape, (2, width))
 
     def test_failures_are_fatal_and_sanitized(self):
         for obj, method in [(self, 'media'), (self.processor, 'apply_chat_template'), (self.budget, 'begin'),

@@ -94,12 +94,16 @@ if _WIN_WARM:
     motion.configure_ui_threads()
 
 _LOCAL_CHOICES = (WEMM,) if SCENE_LAB or _NATIVE_DESKTOP else LOCAL_MODELS
-ROUTE_CHOICES = [(_ROUTE_TITLES[key], _ROUTE_LABELS[key])
-                 for key in (("f", "d", "e") if SCENE_LAB else _ROUTE_LABELS)]
+# 场景 D/E 共用云端选片及切片运动测量。沿用 D 的表单值；非场景 E 仍走 MotionAgent。
+_SCENE_CLOUD = "云端"
+ROUTE_CHOICES = ([("本地小模型", _ROUTE_LABELS["f"]), (_SCENE_CLOUD, _ROUTE_LABELS["d"])]
+                 if SCENE_LAB else [(_ROUTE_TITLES[key], label) for key, label in _ROUTE_LABELS.items()])
 ROUTE_KEY = {alias: key for key, label in _ROUTE_LABELS.items()
              for alias in (label, _ROUTE_TITLES[key], key.upper(), key)}  # 兼容旧显示名/内部键
 ROUTE_KEY.update({'云端 · ' + label: key for key, label in _ROUTE_LABELS.items() if key != 'f'})
 ROUTE_KEY["本地小模型 WeMM 2B"] = "f"
+if SCENE_LAB:
+    ROUTE_KEY[_SCENE_CLOUD] = "d"
 _INVALID_LOCAL_MODEL = "本地模型无效，请在高级处理设置中重新选择。"
 
 
@@ -2642,10 +2646,16 @@ def _repeat_value(value):
 
 
 _MERGE_DEFAULT = PREP_DEFAULTS["merge_threshold"]
-_MERGE_ENCODERS = [("极速 · MobileNet", "mobilenet"), ("精细 · ViCLIP", "viclip"), ("不合并", "none")]
+_MERGE_ENCODERS = [("极速 · MobileNet", "mobilenet"), ("精细 · ViCLIP", "viclip")]
 # 完整版四种切法共用精细合并；不改便携版和底层 Python API 的轻量默认值。
 _MERGE_ENCODER_DEFAULT = PREP_DEFAULTS["merge_encoder"] if _PORTABLE else "viclip"
 _MERGE_LABELS = {key: label for label, key in _MERGE_ENCODERS}
+
+
+def _saved_merge_enabled(settings):
+    # 旧配置把“不合并”存在模型字段；读取时拆开，不把 none 填进两项单选框。
+    enabled = settings.get("merge_enabled")
+    return enabled if type(enabled) is bool else settings.get("merge_encoder") != "none"
 
 
 def _saved_merge_encoder(settings):
@@ -2655,8 +2665,8 @@ def _saved_merge_encoder(settings):
 
 
 def _validate_merge_encoder(value):
-    if not isinstance(value, str) or value not in _MERGE_LABELS:
-        raise ValueError("合并模型无效，请在「预处理」中选择 MobileNet、ViCLIP 或不合并")
+    if not isinstance(value, str) or (value != "none" and value not in _MERGE_LABELS):
+        raise ValueError("合并模型无效，请在「预处理」中选择 MobileNet、ViCLIP 或关闭合并")
     return value
 
 
@@ -2677,16 +2687,13 @@ def _saved_prep_target(settings):
     return 0 if value is None else value
 
 
-def _merge_controls(encoder):
-    return {"interactive": encoder != "none"}
-
-
-def _select_merge_encoder(encoder):
-    if not _valid_prep("merge_encoder", encoder):
+def _select_merge_enabled(enabled, encoder):
+    if type(enabled) is not bool or not _valid_prep("merge_encoder", encoder):
         return gr.skip()
-    _save_prep("merge_encoder", encoder)
-    # 仅切显隐和可用性，不改用户已设的片长、数量或相似度。
-    return gr.update(visible=encoder != "none"), gr.update(**_merge_controls(encoder))
+    # 一次写入开关与当前模型，首次开启旧配置时也会把 none 迁移为有效选择。
+    _save_settings({"merge_enabled": enabled, "merge_encoder": encoder})
+    # 只更新显隐和可用性，保留最短时长、数量及相似度。
+    return gr.update(visible=enabled), gr.update(visible=enabled), gr.update(interactive=enabled)
 
 
 def _select_prep_target(value):
@@ -2701,18 +2708,23 @@ def run_preprocess(video, strategy, scene_sens, smart_th, min_clip_d, max_clip_d
                    use_black, black_th, use_freeze, freeze_d,
                    use_blur, blur_th, use_motion, motion_sensitivity, tl_state=None,
                    repeat_strength=0.0, merge_threshold=_MERGE_DEFAULT,
-                   merge_encoder=_MERGE_ENCODER_DEFAULT, target_clips=0, progress=gr.Progress(),
-                   request: gr.Request = None):
+                   merge_encoder=_MERGE_ENCODER_DEFAULT, target_clips=0, merge_enabled=True,
+                   progress=gr.Progress(), request: gr.Request = None):
     """预处理入口：按下先置按钮为「处理中…」禁连点，结束（含失败）恢复。
     build67：预处理期间「开始运行」（高级处理）同步禁用，结束恢复。
     build68：渲染/导出同步禁用；恢复时按轨道实际状态（_btns_upd），
     避免失败路径把导出误点亮。"""
+    if callable(merge_enabled) or merge_enabled is None:  # 旧调用在目标数后按位置传 progress、request
+        if isinstance(progress, gr.Request):
+            request = progress
+        progress, merge_enabled = merge_enabled, True
     yield from _run_preprocess_impl(
         video, strategy, scene_sens, smart_th, min_clip_d, max_clip_d,
         use_black, black_th, use_freeze, freeze_d,
         use_blur, blur_th, use_motion, motion_sensitivity, tl_state,
         repeat_strength=repeat_strength, merge_threshold=merge_threshold,
-        merge_encoder=merge_encoder, target_clips=target_clips, progress=progress, public=True, request=request)
+        merge_encoder=merge_encoder, target_clips=target_clips, merge_enabled=merge_enabled,
+        progress=progress, public=True, request=request)
 
 
 def prune_runs(keep=10):
@@ -3337,7 +3349,7 @@ def _run_preprocess_impl(video, strategy, scene_sens, smart_th, min_clip_d,
                          use_blur, blur_th, use_motion, motion_sensitivity, tl_state,
                          repeat_strength=0.0, merge_threshold=_MERGE_DEFAULT,
                          merge_encoder=_MERGE_ENCODER_DEFAULT, target_clips=0,
-                         progress=gr.Progress(), *, public=False, request=None):
+                         progress=gr.Progress(), *, merge_enabled=True, public=False, request=None):
     if callable(repeat_strength):  # 旧调用可在 tl_state 后按位置传 progress
         progress, repeat_strength = repeat_strength, 0.0
     elif callable(merge_threshold):  # 或在 repeat_strength 后传 progress
@@ -3348,6 +3360,11 @@ def _run_preprocess_impl(video, strategy, scene_sens, smart_th, min_clip_d,
         progress, target_clips = target_clips, 0
     try:
         merge_encoder = _validate_merge_encoder(merge_encoder)
+        if type(merge_enabled) is not bool:
+            raise ValueError("合并开关无效，请重新选择。")
+        # 只针对本次任务转换为后端的 none，不能用隐藏参数或磁盘偏好覆盖点击快照。
+        if not merge_enabled or merge_encoder == "none":
+            merge_encoder, min_clip_d = "none", 0.0
         if _NATIVE_DESKTOP and strategy == "smart_cut" and not _SMART_CUT_AVAILABLE:
             raise ValueError("智能镜头切缺少可选依赖，请查看「预处理设置」或选「按场景变换切」。")
         target_clips = 0 if merge_encoder == "none" else _prep_target_value(target_clips)
@@ -3382,7 +3399,7 @@ def _preprocess_events(video, strategy, scene_sens, smart_th, min_clip_d,
     # 开始时清空旧输出（防止残留上次的统计/画廊）
     if progress is None:
         progress = gr.Progress()
-    model_label = _MERGE_LABELS[merge_encoder]
+    model_label = "不合并" if merge_encoder == "none" else _MERGE_LABELS[merge_encoder]
     if merge_encoder == "none":
         target_clips = 0
     start = f"准备切片 · 合并方式：{model_label}"
@@ -4014,7 +4031,7 @@ def clear_prep_outputs(p_state, prep_state, cur_video=None):
 
 def run_agent(video, route, interval, target_clips, target_duration,
               auto, prep_state, tl_state=None, local_model=WEMM, progress=gr.Progress(),
-              auto_clips=False, auto_duration=False, provider_label=None, cloud_model=None,
+              auto_clips=SCENE_LAB, auto_duration=SCENE_LAB, provider_label=None, cloud_model=None,
               overwrite_track=False, wemm_batch=True,
               request: gr.Request = None):
     """开始运行入口：按下先置按钮为「处理中…」禁连点，结束（含失败）恢复。
@@ -4026,12 +4043,18 @@ def run_agent(video, route, interval, target_clips, target_duration,
             request = overwrite_track
         overwrite_track, wemm_batch = provider_label, cloud_model is not False
         provider_label = cloud_model = None
-    # 只读本次点击的快照。局部自动不改变等待确认的工作流，也不影响 B/C。
+    # 旧场景调用未传开关时保持模型自主选片；成片开关不参与目标计算。
     if ROUTE_KEY.get(route) in ("d", "e", "f"):
-        if auto_clips:
+        if auto_clips is True:
             target_clips = None
-        if auto_duration:
+        elif SCENE_LAB and not _valid_manual("target_clips", target_clips):
+            yield {"log": "⚠️ 片段数量上限须为 1–8 的整数。"}
+            return
+        if auto_duration is True:
             target_duration = None
+        elif SCENE_LAB and not _valid_manual("target_duration", target_duration):
+            yield {"log": "⚠️ 总时长上限须为 10–60 秒的整数。"}
+            return
     yield from _run_agent_impl(video, route, interval, target_clips, target_duration,
                                auto, prep_state, tl_state, progress=progress,
                                local_model=local_model, public=True, overwrite_track=overwrite_track is True,
@@ -4139,7 +4162,7 @@ def _check_scene_anchors(result, edl, prepared):
 
 
 def _scene_events(key, local_model, auto, prepared, state, tid, track_id, cancel, progress, *,
-                  overwrite_track=False, wemm_batch=True, cloud=None):
+                  overwrite_track=False, wemm_batch=True, cloud=None, target_clips=None, target_duration=None):
     """沿用项目锁、后台队列和自动渲染，按点击时的设置落轨。不经过旧 Agent.run。"""
     from .agent.scene_backend import BoundSceneCloud, CloudBindingError
 
@@ -4164,7 +4187,7 @@ def _scene_events(key, local_model, auto, prepared, state, tid, track_id, cancel
         yield failure(scene_ui.PREP_REQUIRED)
         return
     mode = "wemm" if key == "f" else "cloud"
-    name = WEMM if key == "f" else _ROUTE_TITLES[key]
+    name = WEMM if key == "f" else _SCENE_CLOUD
     origin = ('手动切片' if all(s == 'manual' for s, _ in prepared.get('selected', ()))
               else '当前轨道切片') if manual else '预切片'
     logs.append(f"选片 · {name}")
@@ -4273,6 +4296,14 @@ def _scene_events(key, local_model, auto, prepared, state, tid, track_id, cancel
             # 已校验的警告在空结果或后续渲染失败时也要保留。
             for warning in result['warnings']:
                 events.put(('record', f'⚠️ {warning}'))
+            # 必须先校验全部模型结果（含不会入选的片段），渲染与落轨再共用同一份整段子集。
+            from .scene_ui import limit_selection
+            error = "选片上限无效，已保留原轨道，未生成成片。"
+            edl = limit_selection(edl, target_clips=target_clips, target_duration=target_duration)
+            if result['edl'] and not edl:
+                reason = "时长上限内没有合适的完整片段" if target_duration is not None else "未选出合适的完整片段"
+                events.put(('error', f'{reason}，已保留原轨道，未生成成片。'))
+                return
             compilation = None
             if auto and edl:
                 if not current():
@@ -4377,6 +4408,7 @@ def _agent_events(video, route, interval, target_clips, target_duration, auto,
     if SCENE_LAB:
         yield from _scene_events(key, local_model, auto is True, scene_prep, tl_state,
                                  start_task_id, start_track_id, cancel_ev, progress,
+                                 target_clips=target_clips, target_duration=target_duration,
                                  overwrite_track=overwrite_track, wemm_batch=wemm_batch, cloud=cloud)
         return
     if not key:
@@ -4927,6 +4959,7 @@ def _prep_initial_state(strategy):
 
 
 _INITIAL_PREP = _prep_initial_state(_UI_SETTINGS.get("p_strategy"))
+_INITIAL_MERGE_ENABLED = _saved_merge_enabled(_UI_SETTINGS)
 
 # 只在对应的云端入口提示传输内容；本地模式不占提示行。
 _CLOUD_FRAMES = "向云端发送部分画面，可能收费。"
@@ -4943,11 +4976,13 @@ def _route_state(route, automatic=True):
     supports_auto = key in ("d", "e", "f")
     invalid = "请重新选择处理方式。"
     if SCENE_LAB:
+        if key == "e":
+            key = "d"  # 只迁移本页选择，回填不改旧设置或供应商。
         return {"label": _ROUTE_LABELS[key] if supports_auto else None,
                 "summary": _ROUTE_NOTICES[key] if supports_auto else invalid,
                 "supports_auto": supports_auto, "automatic": automatic,
-                "interval": False, "targets": False, "asr": False,
-                "local": key == "f", "cloud": key in ("d", "e")}
+                "interval": False, "targets": supports_auto, "asr": False,
+                "local": key == "f", "cloud": key == "d"}
     return {"label": _ROUTE_LABELS.get(key),
             "description": _ROUTE_NOTICES.get(key, invalid),
             "supports_auto": supports_auto, "automatic": automatic,
@@ -4965,7 +5000,7 @@ def _saved_route(settings):
 
 # 滑杆即使被隐藏，Gradio 在点击运行时仍会先校验它们。旧配置中的空值、
 # 非数字和越界值只在显示时回退，不把默认值或自动选片结果写回手动偏好。
-_MANUAL_FIELDS = {"target_clips": (2, 8, 4), "target_duration": (10, 60, 30),
+_MANUAL_FIELDS = {"target_clips": (1 if SCENE_LAB else 2, 8, 4), "target_duration": (10, 60, 30),
                   "interval": (-math.inf, math.inf, 0)}
 
 
@@ -4981,7 +5016,16 @@ def _saved_manual(settings):
 
 
 def _target_auto(settings, key):
-    return settings.get(key) is True
+    value = settings.get(key)
+    return value if type(value) is bool else SCENE_LAB
+
+
+def _select_target_auto(key, value):
+    if type(value) is not bool:
+        return gr.skip()
+    _save_setting(key, value)
+    # 只更新对应滑杆的可用性，保持页面最后一次输入，不从磁盘回填旧值。
+    return gr.update(interactive=not value)
 
 
 def _save_manual(key, value):
@@ -5062,11 +5106,13 @@ def _restore_route():
         updates[wemm_batch].update(value=settings.get("wemm_batch") is not False, interactive=True)
     for control in overwrite_controls:
         updates[control] = gr.update(value=settings.get("overwrite_track") is True, interactive=True)
-    for switch, name in target_switches:
-        updates[switch] = gr.update(value=_target_auto(settings, name))
     manual = _saved_manual(settings)
     for comp, key in manual_inputs:
         updates[comp] = gr.update(value=manual[key])
+    for switch, name, slider in target_switches:
+        automatic = _target_auto(settings, name)
+        updates[switch] = gr.update(value=automatic)
+        updates[slider].update(interactive=not automatic)
     updates[local_model].update(_saved_local_model(settings))
     # 仅显示本进程已选择的服务商和模型；不读取密钥，不请求模型列表。
     owner = config.current_provider()
@@ -5082,10 +5128,12 @@ def _restore_route():
         if not _valid_prep(key, value):
             value = _PREP_CHECKS[key] if key in _PREP_CHECKS else _PREP_SLIDERS[key][-1]
         updates[comp] = gr.update(value=value)
-    encoder = _saved_merge_encoder(settings)
-    updates[merge_encoder] = gr.update(value=encoder)
-    updates[merge_options] = gr.update(visible=encoder != "none")
-    updates[min_clip_d].update(_merge_controls(encoder))
+    enabled = _saved_merge_enabled(settings)
+    updates[merge_enabled] = gr.update(value=enabled)
+    updates[merge_encoder] = gr.update(value=_saved_merge_encoder(settings))
+    updates[merge_options] = gr.update(visible=enabled)
+    updates[merge_minimum] = gr.update(visible=enabled)
+    updates[min_clip_d]['interactive'] = enabled
     count = _saved_prep_target(settings)
     updates[prep_target_clips] = gr.update(value=count)
     updates[merge_threshold]['interactive'] = count == 0
@@ -5376,17 +5424,16 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
             with gr.Group(visible=_INITIAL_PREP["smart_visible"]) as prep_smart_group:
                 smart_th = _prep_slider('smart_th', '镜头切分要求')
             with gr.Column(min_width=0, elem_classes=["settings-stack"]) as prep_len_group:
-                with gr.Row(elem_classes=["settings-pair"]):
-                    with gr.Column(min_width=220):
-                        min_clip_d = _prep_slider('min_clip_d', '每段最短（秒）', **_merge_controls(_saved_merge_encoder(_UI_SETTINGS)))
-                    with gr.Column(min_width=220):
-                        max_clip_d = _prep_slider('max_clip_d', '每段最长（秒）· 0 不限')
+                max_clip_d = _prep_slider('max_clip_d', '每段最长（秒）· 0 不限')
+                merge_enabled = gr.Checkbox(value=_INITIAL_MERGE_ENABLED, elem_id="merge_enabled",
+                                            label="合并相邻切片", interactive=True)
+            with gr.Column(min_width=0, elem_classes=["settings-stack"], visible=_INITIAL_MERGE_ENABLED) as merge_options:
+                with gr.Column(min_width=0, visible=_INITIAL_MERGE_ENABLED) as merge_minimum:
+                    min_clip_d = _prep_slider('min_clip_d', '每段最短（秒）', interactive=_INITIAL_MERGE_ENABLED)
                 merge_encoder = gr.Radio(
-                    _MERGE_ENCODERS, label="合并相邻切片", elem_id="merge_encoder",
+                    _MERGE_ENCODERS, label="合并模型", elem_id="merge_encoder",
                     elem_classes=["settings-choice"], interactive=True,
                     value=_saved_merge_encoder(_UI_SETTINGS))
-            with gr.Accordion("合并数量与相似度", open=False, elem_classes=["quality-filters"],
-                              visible=_saved_merge_encoder(_UI_SETTINGS) != "none") as merge_options:
                 with gr.Row(elem_classes=["settings-pair"]):
                     with gr.Column(min_width=220):
                         prep_target_clips = gr.Number(
@@ -5449,21 +5496,22 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
                           elem_classes=["manual-only"] if _INITIAL_ROUTE["supports_auto"] else []) as cd_box:
                 interval = gr.Number(label="取样间隔（秒）", interactive=True, value=_INITIAL_MANUAL["interval"],
                                      info="0 自动")
-            with gr.Row(visible=_INITIAL_ROUTE["targets"], elem_classes=["manual-only", "settings-pair"]) as d_box:
+            with gr.Row(visible=_INITIAL_ROUTE["targets"],
+                        elem_classes=["settings-pair"] if SCENE_LAB else ["manual-only", "settings-pair"]) as d_box:
                 with gr.Column(min_width=220, elem_classes=["target-option"]):
                     auto_clips = gr.Checkbox(label="自动", elem_id="auto_clips", interactive=True,
                                              value=_target_auto(_UI_SETTINGS, "auto_clips"))
                     target_clips = gr.Slider(
                         *_MANUAL_FIELDS["target_clips"][:2], step=1, elem_id="clip_count",
-                        elem_classes=["settings-slider"], interactive=True,
-                        value=_MANUAL_FIELDS["target_clips"][2], label="目标片段数")
+                        elem_classes=["settings-slider"], interactive=not auto_clips.value,
+                        value=_INITIAL_MANUAL["target_clips"], label="片段数量上限" if SCENE_LAB else "目标片段数")
                 with gr.Column(min_width=220, elem_classes=["target-option"]):
                     auto_duration = gr.Checkbox(label="自动", elem_id="auto_duration", interactive=True,
                                                 value=_target_auto(_UI_SETTINGS, "auto_duration"))
                     target_duration = gr.Slider(
-                        *_MANUAL_FIELDS["target_duration"][:2], step=5, elem_id="clip_duration",
-                        elem_classes=["settings-slider"], interactive=True,
-                        value=_MANUAL_FIELDS["target_duration"][2], label="目标总时长（秒）")
+                        *_MANUAL_FIELDS["target_duration"][:2], step=1 if SCENE_LAB else 5, elem_id="clip_duration",
+                        elem_classes=["settings-slider"], interactive=not auto_duration.value,
+                        value=_INITIAL_MANUAL["target_duration"], label="总时长上限（秒）" if SCENE_LAB else "目标总时长（秒）")
             if SCENE_LAB:
                 with gr.Accordion("性能", open=False, visible=_INITIAL_ROUTE["local"],
                                   elem_classes=["quality-filters"]) as route_details:
@@ -5679,13 +5727,13 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
                 [video, p_strategy, scene_th, smart_th, min_clip_d, max_clip_d,
                  use_black, black_th, use_freeze, freeze_d,
                  use_blur, blur_th, use_motion, motion_sensitivity, tl_state,
-                 repeat_strength, merge_threshold, merge_encoder, prep_target_clips],
+                 repeat_strength, merge_threshold, merge_encoder, prep_target_clips, merge_enabled],
                 [log_all, p_state, p_run, start_btn, prep_state, agent_prog,
                  monitor, tl_html, tl_state, track_sel, task_tabs,
                  render_btn, export_btn, clip_info, undo_push],
                 js="""(...args) => {
                     // Gradio 会在 Python 回调前校验隐藏的 Number。只改此次请求，不写回表单。
-                    if (args[17] === 'none') args[18] = 0;
+                    if (args[19] === false || args[17] === 'none') args[18] = 0;
                     return args;
                 }""",
                 show_progress="hidden")   # 进度浮层不覆盖监视器/时间轴
@@ -5701,7 +5749,7 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
     # 只保存用户输入；load 回填和 visible 更新不能回写启动时的旧值。
     manual_inputs = [(interval, "interval"), (target_clips, "target_clips"),
                      (target_duration, "target_duration")]
-    target_switches = [(auto_clips, "auto_clips"), (auto_duration, "auto_duration")]
+    target_switches = [(auto_clips, "auto_clips", target_clips), (auto_duration, "auto_duration", target_duration)]
     overwrite_controls = [general_overwrite_track, advanced_overwrite_track] if SCENE_LAB else []
     if SCENE_LAB:
         overwrite_request = gr.Textbox(visible="hidden", interactive=False, container=False)
@@ -5716,10 +5764,10 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
         overwrite_request.change(_save_overwrite_track, [overwrite_request, overwrite_seq], [overwrite_seq],
                                  trigger_mode="multiple", concurrency_limit=1, show_progress="hidden",
                                  api_visibility="private")
-    for control, name in target_switches:
-        control.input(functools.partial(_save_setting, name), [control], None,
+    for control, name, slider in target_switches:
+        control.input(functools.partial(_select_target_auto, name), [control], [slider],
                       trigger_mode="always_last", concurrency_id=name, concurrency_limit=1,
-                      show_progress="hidden")
+                      show_progress="hidden", api_visibility="private")
     route_outputs = [route_mode, b_box, cd_box, d_box, auto, route_details if SCENE_LAB else route_desc, local_model,
                      provider, api_key_in, model_row, cloud_shown]
     if SCENE_LAB:
@@ -5736,7 +5784,8 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
                                    *route_outputs, model_sel,
                                    *(comp for comp, _ in manual_inputs), auto_clips, auto_duration,
                                    *overwrite_controls, undo_limit, undo_limit_value, undo_preference,
-                                   p_strategy, prep_cfg_btn, *prep_groups, *prep_inputs, merge_encoder, merge_options, prep_target_clips,
+                                   p_strategy, prep_cfg_btn, *prep_groups, *prep_inputs,
+                                   merge_enabled, merge_encoder, merge_options, merge_minimum, prep_target_clips,
                                    assess_cfg_btn, assess_mode, *assess_fields, assess_model_owner, assess_api_key],
              queue=False, show_progress="hidden", api_visibility="private")
     assess_save = dict(trigger_mode="always_last", show_progress="hidden", api_visibility="private",
@@ -5788,7 +5837,10 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
     preference_event = dict(queue=True, trigger_mode='always_last', concurrency_limit=1,
                             show_progress='hidden', api_visibility='private')
     local_model.input(_select_local_model, [local_model], [local_model], **preference_event)
-    merge_encoder.input(_select_merge_encoder, [merge_encoder], [merge_options, min_clip_d], **preference_event)
+    _persist(merge_encoder, 'merge_encoder', _save_prep)
+    merge_enabled.input(_select_merge_enabled, [merge_enabled, merge_encoder],
+                        [merge_options, merge_minimum, min_clip_d],
+                        concurrency_id='preference:merge_encoder', **preference_event)
     prep_target_clips.input(_select_prep_target, [prep_target_clips], [merge_threshold],
                             preprocess=False, **preference_event)
     p_strategy.input(_select_prep_strategy, [p_strategy], prep_groups, **preference_event)

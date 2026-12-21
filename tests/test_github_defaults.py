@@ -109,7 +109,7 @@ class EditorDefaults(Isolated):
         self.settings.write_text(raw, encoding='utf-8')
         ui = self.launch('linux')
         view = ui._restore_route()
-        for control, value in [(ui.merge_encoder, 'mobilenet'), (ui.route, '运动增强 Agent'),
+        for control, value in [(ui.merge_encoder, 'mobilenet'), (ui.route, 'LLM Agent'),
                                (ui.p_strategy, 'keyframe_cut'), (ui.auto, False),
                                (ui.assess_mode, 'cloud'), (ui.assess_provider, 'kimi')]:
             self.assertEqual(control.value, value)

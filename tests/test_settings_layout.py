@@ -270,27 +270,61 @@ class SettingsLayout(unittest.TestCase):
         self.assertFalse(ui._PAGE_KEYS)
         self.assertIsNone(ui._page_key_timer)
 
+    def test_merge_switch_precedes_collapsible_parameters_but_maximum_stays_available(self):
+        ui = self.ui
+        params = (ui.min_clip_d, ui.merge_encoder, ui.prep_target_clips, ui.merge_threshold)
+
+        # 按实际布局树遍历：父容器收起时，其子控件也不可见。
+        def visible(root, updates):
+            if updates.get(root, {}).get('visible', root.visible):
+                yield root
+                for child in getattr(root, 'children', ()):
+                    yield from visible(child, updates)
+
+        panel, = [c for c in ui.app.blocks.values() if getattr(c, 'elem_id', None) == 'prep_pop_wrap']
+        switch = self.events['_select_merge_enabled']
+        ui._save_settings(dict(min_clip_d=3., max_clip_d=20.))
+        for enabled in (False, True, False):
+            changed = dict(zip(switch.outputs, switch.fn(enabled, ui.merge_encoder.value), strict=True))
+            restored = self.events['_restore_route'].fn()
+            self.assertEqual(restored[ui.max_clip_d]['value'], 20.)
+            for updates in (changed, restored):
+                shown = list(visible(panel, updates))
+                self.assertLess(shown.index(ui.max_clip_d), shown.index(ui.merge_enabled))
+                self.assertIsNot(updates.get(ui.max_clip_d, {}).get('interactive', ui.max_clip_d.interactive), False)
+                for control in params:
+                    self.assertEqual(control in shown, enabled, control.label)
+                    if enabled:
+                        self.assertLess(shown.index(ui.merge_enabled), shown.index(control), control.label)
+                        self.assertIn(control, visible(ui.merge_options, updates), control.label)
+
     def test_no_merge_preserves_values_and_ignores_target_at_click(self):
         ui = self.ui
-        self.assertIn(('不合并', 'none'), ui.merge_encoder.choices)
+        self.assertNotIn(('不合并', 'none'), ui.merge_encoder.choices)
         saved = dict(min_clip_d=3., merge_threshold=.82, prep_target_clips=11)
-        ui._save_settings(saved)
-        change = self.events['_select_merge_encoder']
-        self.assertEqual(change.targets, [(ui.merge_encoder._id, 'input')])
-        for encoder in ('none', 'mobilenet', 'none'):
-            options, minimum = change.fn(encoder)
-            self.assertEqual((options['visible'], minimum['interactive']), (encoder != 'none',) * 2)
+        ui._save_settings(dict(saved, merge_encoder='none'))
+        change = self.events['_select_merge_enabled']
+        self.assertEqual(change.targets, [(ui.merge_enabled._id, 'input')])
+        self.assertEqual(change.inputs, [ui.merge_enabled, ui.merge_encoder])
+        self.assertEqual(change.outputs, [ui.merge_options, ui.merge_minimum, ui.min_clip_d])
+        for enabled, encoder in [(True, 'viclip'), (False, 'viclip'), (True, 'viclip'),
+                                 (True, 'mobilenet'), (False, 'mobilenet')]:
+            options, column, minimum = change.fn(enabled, encoder)
+            self.assertEqual((options['visible'], column['visible'], minimum['interactive']), (enabled,) * 3)
             self.assertNotIn('value', minimum)
             self.assertNotIn('info', minimum)
             view = ui._restore_route()
-            self.assertEqual(view[ui.merge_options]['visible'], encoder != 'none')
-            self.assertEqual(view[ui.min_clip_d]['interactive'], encoder != 'none')
+            self.assertIs(view[ui.merge_enabled]['value'], enabled)
+            self.assertEqual(view[ui.merge_encoder]['value'], encoder)
+            self.assertIs(view[ui.merge_options]['visible'], enabled)
+            self.assertIs(view[ui.merge_minimum]['visible'], enabled)
+            self.assertIs(view[ui.min_clip_d]['interactive'], enabled)
             self.assertNotIn('info', view[ui.min_clip_d])
-            self.assertEqual(ui._load_settings(), dict(saved, merge_encoder=encoder))
+            self.assertEqual(ui._load_settings(), dict(saved, merge_enabled=enabled, merge_encoder=encoder))
         enter = self.enterContext
         enter(patch.object(ui, 'RUNS_DIR', str(self.root)))
         enter(patch.object(ui.accel, 'bind'))
-        enter(patch.object(ui.device_ui, 'check_device'))
+        device = enter(patch.object(ui.device_ui, 'check_device'))
         enter(patch.object(ui.device_ui, 'usage', return_value=''))
         enter(patch.object(ui.scene_ui, 'measure_final', return_value={}))
         video = str(self.root / 'unused.mp4')
@@ -304,15 +338,19 @@ class SettingsLayout(unittest.TestCase):
                      mapping_path=None, segments_path=None, clips_path=None)
         backend = enter(patch.object(ui, 'preprocess_video', return_value=stats))
         click = self.events['run_preprocess']
-        for count in (11, None, -1):
-            values = {ui.video: video, ui.tl_state: state, ui.p_strategy: 'scene_cut',
-                      ui.merge_encoder: 'none', ui.prep_target_clips: count}
+        for encoder, count in [('none', 11), ('viclip', 11), ('mobilenet', None), ('viclip', -1)]:
+            values = {ui.video: video, ui.tl_state: state, ui.p_strategy: 'scene_cut', ui.min_clip_d: 3.,
+                      ui.merge_enabled: encoder == 'none', ui.merge_encoder: encoder, ui.prep_target_clips: count}
+            backend.reset_mock()
             progress = Mock()
             updates = list(click.fn(*(values.get(c, c.value) for c in click.inputs), progress))
             for button in (ui.start_btn, ui.render_btn, ui.export_btn):
                 self.assertFalse(updates[0][button]['interactive'])
                 self.assertEqual(updates[0][button]['value'], button.value)
                 self.assertEqual(updates[-1][button]['value'], button.value)
+            backend.assert_called_once()
+            self.assertIs(device.call_args.kwargs['model'], False)
+            self.assertEqual(backend.call_args.kwargs['min_clip_d'], 0.)
             self.assertEqual(backend.call_args.kwargs['merge_encoder'], 'none')
             self.assertEqual(backend.call_args.kwargs['target_clips'], 0)
             logs = str([u.get(ui.log_all) for u in updates]) + str(progress.call_args_list)
@@ -325,7 +363,8 @@ class SettingsLayout(unittest.TestCase):
     def test_client_switch_wipes_unconfirmed_input_and_masks_hidden_target(self):
         ui = self.ui
         click = self.events['run_preprocess']
-        values = ['none' if c is ui.merge_encoder else 12 if c is ui.prep_target_clips else None for c in click.inputs]
+        sample = {ui.merge_enabled: True, ui.merge_encoder: 'none', ui.prep_target_clips: 12}
+        values = [sample.get(c) for c in click.inputs]
         payload = [ui.NLE_JS, self.events['switch_provider'].js, self.events['_select_assess_provider'].js,
                    self.events['_select_assess_mode'].js, click.js, values]
         script = r'''
@@ -347,8 +386,14 @@ class SettingsLayout(unittest.TestCase):
         assert.deepEqual(js(assess)('kimi','extra'),['kimi']);
         assert.deepEqual(js(mode)('local','extra'),['local']);
         assert.deepEqual(resets,['#advanced_api_key','#assess_api_key','#assess_api_key']);
-        assert.equal(js(prep)(...values).at(-1),0);
-        assert.equal(values.at(-1),12);
-        values[values.length-2]='viclip'; assert.deepEqual(js(prep)(...values),values);
+        assert.equal(js(prep)(...values).at(-2),0);
+        assert.equal(values.at(-2),12);
+        values[values.length-3]='viclip'; assert.deepEqual(js(prep)(...values),values);
+        values[values.length-1]=false;
+        for (const count of [12, -1, null]) {
+          values[values.length-2]=count;
+          assert.deepEqual(js(prep)(...values).slice(-3), ['viclip', 0, false]);
+          assert.equal(values.at(-2),count);
+        }
         '''
         subprocess.run(['node', '-e', script], input=json.dumps(payload), encoding='utf-8', check=True, timeout=10)

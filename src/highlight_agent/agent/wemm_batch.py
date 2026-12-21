@@ -140,13 +140,24 @@ def _workspace_bytes(cfg, batch, maximum):
     padded = b * ((width + 63) // 64) * 64
     delta = padded * heads * (4 * (4*k + 4*v + 4*64) + 2 * (2*k + 2*v))
     mlp = 2 * b * width * (3*c.intermediate_size + 4*c.hidden_size)
+    sdpa = 0
+    if sys.platform == 'win32' and full:
+        # Windows 不能假定命中融合内核。预填充按 math SDPA 估算，逐层复用工作区；
+        # 解码每步只有一个 query，增长的 KV 已在上面计入。
+        q_heads = c.num_attention_heads
+        scores = 4 * b * q_heads * width * width  # FP32 分数与 softmax 输出同时存活
+        mask = 4 * b * width * width              # 跨头广播的加性遮罩
+        # GQA 展开到查询头数后的 FP32 Q/K/V 和输出，另留 BF16 查询、门控和原始 K/V。
+        qkvo = 4 * b * width * q_heads * c.head_dim * 4
+        projections = 2 * b * width * (2 * q_heads + 2 * c.num_key_value_heads) * c.head_dim
+        sdpa = 2 * scores + mask + qkvo + projections
     vision = 2 * batch['pixel_values_videos'].shape[0] * cfg.vision_config.hidden_size * 12
     audio = 0
     if 'audio_feature' in batch:
         a = cfg.audio_config
         audio = 2 * min(16, batch['audio_feature'].shape[0]) * a.max_source_positions * a.d_model * 12
     transfer = sum(x.numel() * x.element_size() for x in batch.values())
-    return (128 << 20) + transfer + kv + state + max(delta, mlp, vision, audio)
+    return (128 << 20) + transfer + kv + state + max(delta, mlp, sdpa, vision, audio)
 
 
 def _fits(budget, need):

@@ -49,7 +49,7 @@ class MacCheckTest(unittest.TestCase):
         self.private = self.enterContext(patch.object(media_tools, 'private_dir'))
         self.media = self.enterContext(patch.object(media_tools, 'media_path',
                                                    side_effect=lambda root: patch.dict(os.environ, PATH=str(self.bin))))
-        self.enterContext(patch.object(bootstrap, '_ai_lock', return_value=nullcontext()))
+        self.lock = self.enterContext(patch.object(bootstrap, '_ai_lock', return_value=nullcontext()))
         self.home = self.root / '.ai-repair'
         self.enterContext(patch.object(bootstrap, '_active_home', return_value=self.home))
         self.verified = self.enterContext(patch.object(bootstrap, '_verified_mode', return_value='cpu'))
@@ -88,6 +88,8 @@ class MacCheckTest(unittest.TestCase):
         self.assertEqual(done.exception.code, 0)
         self.invoke(['private.mp4'], 2)
         self.invoke(['--a'], 2)
+        self.invoke(['--ai', '--wemm'], 2)
+        self.invoke(['--wemm', 'private.mp4'], 2)
         self.host.assert_not_called()
         self.private.assert_not_called()
         self.run.assert_not_called()
@@ -170,10 +172,117 @@ class MacCheckTest(unittest.TestCase):
         for key, value in [('HIGHLIGHT_WEMM_PYTHON', 'private'), ('HIGHLIGHT_PORTABLE', '1')]:
             with patch.dict(os.environ, {key: value}):
                 self.invoke(['--ai'], 1)
+                self.assertIn('受管', self.invoke(['--wemm'], 1))
         self.verified.assert_not_called()
         self.verified.side_effect = bootstrap.InstallError('verify')
         self.assertIn('bootstrap', self.invoke(['--ai'], 1))
         self.assertFalse(any('-IB' in c.args[0] for c in self.run.call_args_list))
+
+    def test_wemm_managed_only_and_separate_receipt(self):
+        device = SimpleNamespace(kind='mps', name='Apple M5 private', index=0, uuid='')
+        candidates = Mock(return_value=[device])
+        self.enterContext(patch.object(runpy, 'run_path', return_value={'candidates': candidates}))
+        self.reply = b'WEMM1 4096 8192 7000000000\n'
+        text = self.invoke(['--wemm'], 0)
+        for word in ('BF16', '设备名', '统一内存', '7000000000', '未加载模型'):
+            self.assertIn(word, text)
+        candidates.assert_called_once_with(model=True)
+        self.lock.assert_called_once_with(self.root, probe=True)
+        self.verified.assert_called_once_with(self.home)
+        cmd, kwargs = self.run.call_args.args[0], self.run.call_args.kwargs
+        self.assertEqual(Path(cmd[0]), paths._wemm_at(self.home))
+        self.assertEqual(cmd[1], '-IB')
+        self.assertEqual(kwargs['stderr'], subprocess.DEVNULL)
+        env = kwargs['env']
+        self.assertEqual(env['HIGHLIGHT_CHECK_MPS_NAME'], device.name)
+        self.assertEqual(env['HIGHLIGHT_RUNTIME_ROOT'], str(self.root))
+        self.assertNotIn('FFREPORT', env)
+        for key, value in [('PYTORCH_ENABLE_MPS_FALLBACK', '0'), ('PYTORCH_JIT', '0'), ('TORCH_COMPILE_DISABLE', '1'),
+                           ('TORCHDYNAMO_DISABLE', '1'), ('HF_HUB_OFFLINE', '1'), ('TRANSFORMERS_OFFLINE', '1')]:
+            self.assertEqual(env[key], value)
+        self.invoke(['--ai'], 1)
+        for reply in (b'MPS1 4096 8192 8000000000\n', b'WEMM1 4096 8192 6999999999\n',
+                      b'WEMM1 8192 4096 8000000000\n', self.reply + b'private\n'):
+            self.reply = reply
+            self.invoke(['--wemm'], 1)
+        self.run.reset_mock()
+        self.verified.return_value = None
+        self.assertIn('bootstrap', self.invoke(['--wemm'], 1))
+        candidates.return_value = []
+        self.assertIn('候选', self.invoke(['--wemm'], 1))
+        self.assertFalse(any('-IB' in c.args[0] for c in self.run.call_args_list))
+
+    def test_wemm_preflight_real_gates_with_simulated_mps(self):
+        # Exercise the installed BF16 probe and budget, but no OS sandbox, GPU, model or system profiler.
+        def script(name):
+            return run_path(str(mac_check._AGENT / name))
+
+        run_path = runpy.run_path
+        native, sandbox, accel = map(script, ('native_runtime.py', 'wemm_native.py', 'acceleration.py'))
+        trace = []
+        native['watch_parent'] = Mock()
+        native['acquire_mps'] = Mock(side_effect=lambda *a, **kw: trace.append('lease') or 5)
+        sandbox['_seatbelt'] = Mock(side_effect=lambda: trace.append('sandbox'))
+        query = Mock(return_value='{"SPDisplaysDataType":[{"sppci_model":"Apple M5"}]}')
+        self.enterContext(patch.dict(accel['_mac_media'].__globals__, _query=query))
+        scripts = {'native_runtime.py': native, 'wemm_native.py': sandbox, 'acceleration.py': accel}
+        self.enterContext(patch.object(runpy, 'run_path', side_effect=lambda p: scripts[Path(p).name]))
+        self.enterContext(patch.object(sys, 'addaudithook'))
+        self.enterContext(patch.object(sys, 'flags', Mock(wraps=sys.flags, isolated=1, dont_write_bytecode=1,
+                                                          optimize=sys.flags.optimize, verbose=sys.flags.verbose)))
+        psutil = Mock()
+        psutil.virtual_memory.return_value.available = 16_000_000_000
+        torch = Mock(device=str, bfloat16='torch.bfloat16', inference_mode=nullcontext)
+        self.enterContext(patch.dict(sys.modules, torch=torch, psutil=psutil, transformers=None))
+        torch.backends.mps.is_available.side_effect = lambda: trace.append('available') or True
+        torch.backends.mps.get_name.return_value = 'Apple M5'
+        torch.mps.recommended_max_memory.return_value = 16_000_000_000
+        torch.mps.current_allocated_memory.return_value = 4096
+        torch.mps.driver_allocated_memory.return_value = 8192
+        torch.ones.return_value.device.type = 'mps'
+        torch.ones.return_value.add.return_value.item.return_value = 2
+        torch.isfinite.return_value.all.return_value.item.return_value = True
+        result = SimpleNamespace(device='mps:0', dtype=torch.bfloat16)
+        ops = torch.nn.functional
+        probes = (ops.conv3d, ops.conv1d, ops.unfold, ops.scaled_dot_product_attention)
+        for op in probes:
+            op.return_value = result
+
+        def simulate(cmd, **kwargs):
+            if '-IB' not in cmd:
+                return self.child(cmd, **kwargs)
+            with patch.dict(os.environ, kwargs['env'], clear=True), redirect_stdout(io.StringIO()) as out:
+                status = mac_check._worker(int(cmd[-1]))
+            return subprocess.CompletedProcess(cmd, status, out.getvalue().encode())
+
+        self.run.side_effect = simulate
+        self.assertIn('8000000000', self.invoke(['--wemm'], 0))
+        self.assertEqual(trace[:3], ['lease', 'sandbox', 'available'])
+        native['acquire_mps'].assert_called_once_with(self.root, os.getpid(), timeout=10)
+        for op in probes:
+            op.assert_called_once()
+        torch.compile.assert_not_called()
+        torch.load.assert_not_called()
+        ops.conv3d.side_effect = NotImplementedError('private')
+        self.assertIn('BF16', self.invoke(['--wemm'], 1))
+        ops.conv3d.side_effect = None
+        result.device = 'cpu'
+        self.assertIn('BF16', self.invoke(['--wemm'], 1))
+        result.device = 'mps:0'
+        torch.backends.mps.get_name.side_effect = AttributeError('private')
+        self.assertIn('设备名', self.invoke(['--wemm'], 1))
+        torch.backends.mps.get_name.side_effect = None
+        torch.backends.mps.get_name.return_value = 'Apple M5 private'
+        self.assertIn('不匹配', self.invoke(['--wemm'], 1))
+        torch.backends.mps.get_name.return_value = 'Apple M5'
+        psutil.virtual_memory.return_value.available = (4 << 30) + 6_999_999_999
+        self.assertIn('6999999999 字节，至少需要 7 GB', self.invoke(['--wemm'], 1))
+        psutil.virtual_memory.return_value.available = 0
+        self.assertIn('初始化', self.invoke(['--wemm'], 1))
+        sandbox['_seatbelt'].side_effect = RuntimeError('private')
+        self.assertIn('沙箱', self.invoke(['--wemm'], 1))
+        native['acquire_mps'].side_effect = TimeoutError('private')
+        self.assertIn('独占锁', self.invoke(['--wemm'], 1))
 
     def test_worker_lease_before_torch_and_actual_math(self):
         trace = []

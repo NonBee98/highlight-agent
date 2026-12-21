@@ -119,7 +119,7 @@ class CloudBinding(unittest.TestCase):
         self.assertEqual(ui._model_choices('kimi')['value'], 'page-default')
         ui.update_api_key('dummy-A', self.a, 'd', True, self.request)
         ui.switch_provider(self.b, 'e', True, self.request)
-        a = self.start(self.a, 'custom-A')  # 甲仍显示 A，进程偏好已经是 B。
+        a = self.start(self.a, 'custom-A', route='云端')  # 甲仍显示 A，进程偏好已经是 B。
         ui.update_api_key('dummy-new', self.a, 'd', True, self.request)
         ui.select_model('new-A', self.a)
         b = self.start(self.b, 'org/custom-B', 'e', 'task2')
@@ -132,6 +132,17 @@ class CloudBinding(unittest.TestCase):
         self.check_calls('openrouter', 'org/custom-B', 'dummy-B')
         self.check_calls('kimi', 'custom-A', 'dummy-A', 2)
         self.assertFalse(ui._TASK_JOBS)
+
+    def test_unified_cloud_and_aliases_keep_local_only_guard(self):
+        ui = self.ui
+        remote = ui.gr.Request(client={'host': '192.0.2.1'}, session_hash='remote',
+                               headers={'host': 'localhost', 'origin': 'http://localhost'})
+        with patch.object(ui, '_page_api_key', side_effect=AssertionError('no lookup')):
+            for route in ('云端', 'LLM Agent', '运动增强 Agent', 'D', 'E'):
+                updates = list(ui.run_agent(None, route, 0, 1, 10, False, None, request=remote))
+                self.assertIn('本机编辑器', str(updates))
+        self.clients.assert_not_called()
+        self.engine.assert_not_called()
 
     def test_same_provider_pages_share_only_with_own_panel_and_refresh(self):
         ui = self.ui

@@ -75,7 +75,10 @@ class PlainLabels(unittest.TestCase):
     def test_setting_effects_and_contextual_cloud_disclosure(self):
         ui = self.ui
         self.assertEqual(ui.merge_encoder.choices, [('极速 · MobileNet', 'mobilenet'),
-                                                    ('精细 · ViCLIP', 'viclip'), ('不合并', 'none')])
+                                                    ('精细 · ViCLIP', 'viclip')])
+        self.assertIsInstance(ui.merge_enabled, type(ui.use_black))
+        self.assertEqual((ui.merge_enabled.elem_id, ui.merge_enabled.label), ('merge_enabled', '合并相邻切片'))
+        self.assertEqual(ui.merge_encoder.label, '合并模型')
         self.assertEqual(ui.merge_threshold.label, '合并相似度')
         self.assertEqual((ui.scene_th.label, ui.smart_th.label), ('画面变化敏感度', '镜头切分要求'))
         for control in (ui.scene_th, ui.smart_th, ui.min_clip_d, ui.merge_encoder, ui.black_th, ui.freeze_d,
@@ -99,11 +102,13 @@ class PlainLabels(unittest.TestCase):
         self.assertFalse(ui.assess_model.visible)
         for mode in ('cloud', 'local'):
             self.assertIs(ui._assess_visibility(mode)[ui.assess_model]['visible'], mode == 'cloud')
-        for old, key in [('LLM Agent', 'd'), ('运动增强 Agent', 'e'), ('本地小模型', 'f')]:
-            title, = [title for title, value in ui.route.choices if value == old]
+        for old, key in [('LLM Agent', 'd'), ('运动增强 Agent', 'd'), ('本地小模型', 'f')]:
+            canonical = 'LLM Agent' if key == 'd' else old
+            title, = [title for title, value in ui.route.choices if value == canonical]
+            self.assertEqual(title, '云端' if key == 'd' else old)
             self.assertEqual(ui.ROUTE_KEY[title], key)
             view = ui._saved_route({'route': old})
-            self.assertEqual(view['label'], old)
+            self.assertEqual(view['label'], canonical)
             self.assertEqual(view['cloud'], key != 'f')
             desc = view['summary']
             update = ui._route_visibility(view)
@@ -121,14 +126,22 @@ class PlainLabels(unittest.TestCase):
                 parent = parent.parent
             return parent
 
-        for accordion, controls in [(ui.merge_options, [ui.prep_target_clips, ui.merge_threshold]),
-                                    (ui.route_details, [ui.wemm_batch])]:
+        # 合并开关直接展开整组参数，不再要求二次打开折叠栏。
+        self.assertIsNone(fold(ui.merge_enabled))
+        self.assertIsInstance(ui.merge_options, ui.gr.Column)
+        for control in (ui.merge_encoder, ui.prep_target_clips, ui.merge_threshold):
+            self.assertIsNone(fold(control))
+            parent = control.parent
+            while parent is not None and parent is not ui.merge_options:
+                parent = parent.parent
+            self.assertIs(parent, ui.merge_options)
+        for accordion, controls in [(ui.route_details, [ui.wemm_batch])]:
             self.assertIs(accordion.open, False)
             self.assertTrue(all(fold(c) is accordion for c in controls))
         self.assertFalse(hasattr(ui, 'device_help'))
         self.assertFalse(hasattr(ui, 'merge_help'))
         self.assertEqual([c.label for c in ui.app.blocks.values() if isinstance(c, ui.gr.Accordion)
-                          and 'quality-filters' in c.elem_classes], ['合并数量与相似度', '质量筛选', '性能'])
+                          and 'quality-filters' in c.elem_classes], ['质量筛选', '性能'])
         for control in (ui.prep_desc, ui.merge_encoder, ui.route_summary, ui.advanced_overwrite_track,
                         ui.auto, ui.assess_mode, ui.assess_model, ui.accel_device, ui.accel_status):
             self.assertIsNone(fold(control))

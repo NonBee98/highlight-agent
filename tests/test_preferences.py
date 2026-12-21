@@ -153,6 +153,56 @@ class Preferences(unittest.TestCase):
             self.assert_restored(ui, dict(self.values, p_strategy=strategy, prep_target_clips=0))
         self.assertIsNone(ui._UI_SETTINGS.get('p_strategy'))
 
+    def test_merge_switch_legacy_reload_and_new_editor(self):
+        from gradio.state_holder import SessionState
+        ui = self.ui
+        saved = dict(self.values, merge_encoder='none')
+        self.assertTrue(ui._save_settings(saved))
+        old = self.editor()
+        self.assertFalse(old.merge_enabled.value)
+        self.assertFalse(old.merge_options.visible)
+        self.assertFalse(old.min_clip_d.interactive)
+        self.assertEqual(old.merge_encoder.value, old._MERGE_ENCODER_DEFAULT)
+        self.assertEqual(ui._load_settings(), saved)
+        switch = self.listener(ui.merge_enabled)
+        encoder = self.listener(ui.merge_encoder)
+        self.assertEqual(switch.trigger_mode, 'always_last')
+        self.assertEqual(switch.concurrency_limit, 1)
+        self.assertTrue(switch.queue)
+
+        async def roundtrip():
+            state = SessionState(ui.app)
+            async def invoke(event, *values):
+                result = await ui.app.process_api(event, list(values), state=state)
+                return dict(zip(event.outputs, result['data'], strict=True))
+            initial = await invoke(self.load)
+            self.assertIs(initial[ui.merge_enabled]['value'], False)
+            self.assertEqual(initial[ui.merge_encoder]['value'], ui._MERGE_ENCODER_DEFAULT)
+            await invoke(switch, True, ui._MERGE_ENCODER_DEFAULT)
+            await invoke(encoder, 'mobilenet')
+            for enabled in (False, True, False):
+                changed = await invoke(switch, enabled, 'mobilenet')
+                self.assertIs(changed[ui.merge_options]['visible'], enabled)
+                self.assertIs(changed[ui.merge_minimum]['visible'], enabled)
+                self.assertIs(changed[ui.min_clip_d]['interactive'], enabled)
+                self.assertNotIn('value', changed[ui.min_clip_d])
+                restored = await invoke(self.load)
+                self.assertIs(restored[ui.merge_enabled]['value'], enabled)
+                self.assertEqual(restored[ui.merge_encoder]['value'], 'mobilenet')
+                self.assertEqual(restored[ui.merge_threshold]['value'], 0)
+                self.assertIs(restored[ui.merge_threshold]['interactive'], False)
+                self.assertEqual(restored[ui.prep_target_clips]['value'], 12)
+                self.assertEqual(restored[ui.min_clip_d]['value'], 3.5)
+        asyncio.run(roundtrip())
+        reopened = self.editor()
+        self.assertFalse(reopened.merge_enabled.value)
+        self.assertFalse(reopened.merge_options.visible)
+        self.assertEqual(reopened.merge_encoder.value, 'mobilenet')
+        self.assert_restored(reopened, dict(self.values, merge_enabled=False, merge_encoder='mobilenet'))
+        for enabled, choice in [(1, 'viclip'), ('false', 'viclip'), (True, 'none'), (True, [])]:
+            switch.fn(enabled, choice)
+        self.assertEqual(ui._load_settings(), dict(self.values, merge_enabled=False, merge_encoder='mobilenet'))
+
     def test_slider_reset_and_fast_edits_leave_last_value(self):
         ui = self.ui
         controls = [c for c in ui.prep_inputs if isinstance(c, ui.gr.Slider)] + [ui.target_clips, ui.target_duration]

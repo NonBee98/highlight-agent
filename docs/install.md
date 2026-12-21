@@ -2,23 +2,40 @@
 
 [返回首页](../README.md) · [时间轴](editing.md) · [命令行](cli.md)
 
-编辑器需要 64 位 CPython 3.12 或更高版本。Windows 和 Linux 支持 x86-64。Intel Mac 需 macOS 13+；[Apple Silicon 预览版](apple-silicon.md)需 macOS 15+ 和原生 arm64 Python。
+编辑器需要 64 位 CPython 3.12 或更高版本。Windows 和 Linux 支持 x86-64。Intel Mac 需 macOS 13+；[M 系列 Mac（含 M5）](apple-silicon.md)需 macOS 15+ 和原生 arm64 Python。Mac 真机尚未实测。
 
 ## 用 pip 安装或升级
 
-在要使用的 Python 环境中运行。pip 直接从 GitHub 获取 `apple-silicon` 测试分支的源码，安装编辑器和 FFmpeg，不需要 Git。更新前先保存项目，回到终端按 `Ctrl+C` 停止编辑器，在原环境重跑同一条命令：
+M5 请先按 [Mac 指南](apple-silicon.md)创建或检查独立的 Python 3.12 环境。其他平台在要使用的 Python 环境中运行。pip 从 GitHub 获取 `main` 源码，只安装编辑器和 FFmpeg，不需要 Git 或手动解压。更新前先保存项目，回到终端按 `Ctrl+C` 停止编辑器，在原环境重跑同一条命令：
 
 ```sh
-python -m pip install --upgrade --only-binary=:all: https://github.com/NonBee98/highlight-agent/archive/refs/heads/apple-silicon.zip
+python -m pip install --upgrade --only-binary=:all: https://github.com/NonBee98/highlight-agent/archive/refs/heads/main.zip
 ```
 
-运行 `highlight-agent`，打开 <http://127.0.0.1:7860/>。找不到启动命令时，用 `python -m highlight_agent`。端口已占用可用 `highlight-agent --port 7861`。ViCLIP 和 WeMM 还需要[本地 AI 运行库](#pytorch-和显卡)。
+安装成功后，用同一个 Python 启动：
+
+```sh
+python -m highlight_agent
+```
+
+打开 <http://127.0.0.1:7860/>。端口被占用时，在启动命令末尾加 `--port 7861`，改用 <http://127.0.0.1:7861/>。ViCLIP 和 WeMM 还需要[本地 AI 运行库](#pytorch-和显卡)。
+
+**M5**：使用 Mac 指南创建的环境时，下文的 `python` 用 `~/.highlight-m5/bin/python -I` 替代，启动用 `~/.highlight-m5/bin/python -I -m highlight_agent`，避免 PATH 指向旧的 Intel 版。沿用原生 `~/.highlight-mac` 时，将上述路径中的 `.highlight-m5` 换成 `.highlight-mac`。已有 1.4.1 或预览版请看 [Mac 升级步骤](apple-silicon.md#安装或升级并启动)。
 
 如果用过 `install.py`，先按下表激活原 `.venv`，再执行上面的更新命令。不要从 PyPI 按同名项目安装。
 
+### 还没有独立环境
+
+Windows、Linux 和 Intel Mac 建议使用 64 位 CPython 3.12，方便后续安装本地 AI。选一个空的工作目录，确认没有名为 `.venv` 的文件或目录，再运行 `python -m venv .venv`（也可用 `py -3.12` 或 `python3.12` 替代 `python`）。按下表激活后回到上面的安装步骤。已有兼容的虚拟环境或 Conda 环境可直接激活使用，无需删除旧环境。
+
+| 系统 | 激活环境 | 不激活，直接启动 |
+| --- | --- | --- |
+| Windows PowerShell | `.\.venv\Scripts\Activate.ps1` | `.\.venv\Scripts\python.exe -I -m highlight_agent` |
+| Linux、macOS | `source .venv/bin/activate` | `.venv/bin/python -I -m highlight_agent` |
+
 ## 从源码安装
 
-已有源码、希望按锁定版本创建独立环境时，在有 `install.py` 的那一层运行：
+已有源码、希望按锁定版本创建独立环境时，在有 `install.py` 的那一层运行（与上面的 pip 安装二选一，不要先创建 `.venv`）：
 
 ```sh
 python install.py
@@ -29,11 +46,6 @@ python install.py
 默认还会检查用户数据目录里的独立 AI 环境。Windows、Linux 和 Apple Silicon 新建这个环境需要 CPython 3.12；用更新的 Python 时会复用已通过校验的环境，没有就只安装编辑器。[补装 AI](#pytorch-和显卡)不用重装原编辑器。Intel Mac 的独立环境自带解释器。
 
 `install.py` 随附标准 CPython 3.12–3.15 的编辑器安装锁。Linux 的 3.15 锁中，orjson 需要 glibc 2.39 或更高版本。当前 Python 没有对应锁时，请用[上面的 pip 命令](#用-pip-安装或升级)查找兼容的预编译包。
-
-| 系统 | 激活环境 | 不激活，直接启动 |
-| --- | --- | --- |
-| Windows PowerShell | `.\.venv\Scripts\Activate.ps1` | `.\.venv\Scripts\highlight-agent.exe` |
-| Linux、macOS | `source .venv/bin/activate` | `.venv/bin/highlight-agent` |
 
 `.venv` 已存在时安装器会停止。已有虚拟环境且想安装手头的源码，可在源码根目录运行 `python -m pip install --upgrade --only-binary=:all: .`。pip 会沿用兼容的依赖。FFmpeg 工具包与内置校验值配套，不要单独升级。
 
@@ -47,23 +59,23 @@ python -V
 python -m pip debug --verbose 2>/dev/null | grep -m1 macosx_
 ```
 
-系统已经是 macOS 13 或更高，但 pip 仍显示 `macosx_10_16` 时，换用能识别真实系统版本且与机器架构一致的 Python 3.12+ 环境。不要伪造平台标签。系统和解释器都符合要求、镜像缺包时，可在本次安装中指定官方源：
+系统已经达到要求（Intel Mac 13+，M 系列 15+），但 pip 仍显示 `macosx_10_16` 时，换用能识别真实系统版本且与机器架构一致的 Python 3.12+ 环境。不要伪造平台标签。系统和解释器都符合要求、镜像缺包时，可在本次安装中指定官方源：
 
 ```sh
-SYSTEM_VERSION_COMPAT=0 python -m pip --isolated install --upgrade --index-url https://pypi.org/simple --only-binary=:all: https://github.com/NonBee98/highlight-agent/archive/refs/heads/apple-silicon.zip
+SYSTEM_VERSION_COMPAT=0 python -m pip --isolated install --upgrade --index-url https://pypi.org/simple --only-binary=:all: https://github.com/NonBee98/highlight-agent/archive/refs/heads/main.zip
 ```
 
 如果第一条安装命令失败，先处理第一处错误。此时 `No module named highlight_agent` 或 `command not found` 通常是安装没完成。
 
 ## PyTorch 和显卡
 
-用 pip 安装的编辑器，或之前只安装了编辑器时，关闭编辑器后按平台操作：
+通过 pip 安装的编辑器不含 PyTorch 或模型权重。关闭编辑器后按平台操作。M5 用 `~/.highlight-m5/bin/python -I -m highlight_agent.bootstrap --auto`，详见 [Mac 自检步骤](apple-silicon.md#另装本地-ai可选)。
 
 - **Windows / Linux / Apple Silicon，编辑器使用 CPython 3.12**，或 **Intel Mac，编辑器使用任意受支持版本**：在编辑器环境运行 `python -m highlight_agent.bootstrap --auto`。
 - **Windows / Linux / Apple Silicon，编辑器使用 Python 3.13 或更新版本**：受管 AI 依赖使用 `cp312-cp312` 二进制包。已有通过校验的运行库可直接复用。需要新建时，另建并激活一个 64 位 CPython 3.12 虚拟环境，依次执行以下两行。不要替换原编辑器的 Python。
 
 ```sh
-python -m pip install --upgrade --only-binary=:all: https://github.com/NonBee98/highlight-agent/archive/refs/heads/apple-silicon.zip
+python -m pip install --upgrade --only-binary=:all: https://github.com/NonBee98/highlight-agent/archive/refs/heads/main.zip
 python -m highlight_agent.bootstrap --auto
 ```
 
@@ -95,12 +107,12 @@ python -m highlight_agent.bootstrap --repair
 已知 Hugging Face 不可用时，可以在启动前直接指定魔搭。下面任选一种，只影响这次设置所在的进程或终端。
 
 ```sh
-HIGHLIGHT_MODEL_SOURCE=modelscope highlight-agent
+HIGHLIGHT_MODEL_SOURCE=modelscope python -m highlight_agent
 ```
 
 ```powershell
 $env:HIGHLIGHT_MODEL_SOURCE = 'modelscope'
-highlight-agent
+python -m highlight_agent
 ```
 
 可选值为 `auto`、`huggingface`、`modelscope`。固定来源后只访问所选平台。`highlight weights` 也接受这个环境变量。
@@ -123,7 +135,7 @@ highlight-agent
 
 先在有网络时装好运行库、下载需要的模型，再设置 `HIGHLIGHT_OFFLINE=1` 或 `HF_HUB_OFFLINE=1` 禁止自动下载。离线剪辑请使用本地模型，不要主动点下载或选择云端服务。只有明确设置 `HIGHLIGHT_AUTO_RUNTIME=1` 才会在启动编辑器时尝试补装缺失的运行库。
 
-离线重装请使用同一平台、相同 Python 小版本。以下 CPU 全量安装示例适用于 Linux（CPython 3.12）或 Intel Mac。仅装编辑器时，把两条命令中的 `--cpu` 都换成 `--editor-only`。联网时在源码目录准备依赖：
+离线重装请使用同一系统、CPU 架构和 Python 小版本，Intel 与 Apple Silicon 依赖包不能混用。以下 CPU 全量安装示例适用于 Linux（CPython 3.12）或 Intel Mac。仅装编辑器时，把两条命令中的 `--cpu` 都换成 `--editor-only`。联网时在源码目录准备依赖：
 
 ```sh
 python install.py --cpu --prepare-only --bundle ./offline

@@ -39,7 +39,8 @@ class TargetSettingsTest(unittest.TestCase):
         self.assertEqual(change.outputs, [ui.merge_threshold])
         prep = self.events["run_preprocess"].inputs
         advanced = self.events["run_agent"].inputs
-        self.assertEqual(prep[-3:], [ui.merge_threshold, ui.merge_encoder, count])
+        self.assertEqual(prep[-4:], [ui.merge_threshold, ui.merge_encoder, count, ui.merge_enabled])
+        self.assertNotIn(ui.merge_enabled, advanced)
         self.assertNotIn(count, advanced)
         for component in (ui.target_clips, ui.auto_clips):
             self.assertNotIn(component, prep)
@@ -67,6 +68,53 @@ class TargetSettingsTest(unittest.TestCase):
                 self.assertEqual(view[ui.target_clips]["value"], 6)
                 self.assertIs(view[ui.auto_clips]["value"], True)
 
+    def test_advanced_goals_restore_and_toggle_independently(self):
+        ui = self.ui
+        self.assertTrue(ui.d_box.visible)
+        self.assertNotIn("manual-only", ui.d_box.elem_classes)
+        self.assertEqual((ui.target_clips.minimum, ui.target_clips.maximum, ui.target_clips.step), (1, 8, 1))
+        self.assertEqual((ui.target_duration.minimum, ui.target_duration.maximum, ui.target_duration.step), (10, 60, 1))
+        self.assertTrue(ui.auto_clips.value and ui.auto_duration.value)
+        self.assertFalse(ui.target_clips.interactive or ui.target_duration.interactive)
+        saved = dict(prep_target_clips=28, target_clips=1, target_duration=17, auto=False, route="E")
+        self.assertTrue(ui._save_settings(saved))
+        for checkbox, slider, name in ((ui.auto_clips, ui.target_clips, "target_clips"),
+                                       (ui.auto_duration, ui.target_duration, "target_duration")):
+            listener, = [f for f in ui.app.fns.values() if (checkbox._id, "input") in f.targets]
+            self.assertEqual((listener.inputs, listener.outputs), ([checkbox], [slider]))
+            self.assertEqual(listener.api_visibility, "private")
+            for value in (False, True, False):
+                update = listener.fn(value)
+                self.assertEqual(update["interactive"], not value)
+                self.assertNotIn("value", update)
+                saved[checkbox.elem_id] = value
+                view = ui._restore_route()
+                self.assertIs(view[checkbox]["value"], value)
+                self.assertIs(view[slider]["interactive"], not value)
+                self.assertEqual(view[slider]["value"], saved[name])
+                self.assertEqual(ui._load_settings(), saved)
+                self.assertTrue(view[ui.d_box]["visible"])
+                for automatic in (True, False):
+                    changed = ui._select_route("LLM Agent", automatic, ("LLM Agent", not automatic))
+                    self.assertTrue(changed[ui.d_box]["visible"])
+                    self.assertTrue(set((ui.target_clips, ui.target_duration, ui.auto_clips,
+                                         ui.auto_duration)).isdisjoint(changed))
+                self.assertEqual(ui._load_settings(), saved)
+
+    def test_invalid_goals_do_not_destroy_last_manual_values(self):
+        ui = self.ui
+        saved = dict(target_clips=1, target_duration=53, auto_clips="false", auto_duration=0)
+        self.assertTrue(ui._save_settings(saved))
+        for name, bad in (("target_clips", [True, 0, 9, None, 1.2]),
+                          ("target_duration", [False, 9, 61, None, 10.5])):
+            for value in bad:
+                ui._save_manual(name, value)
+        self.assertEqual(ui._load_settings(), saved)
+        view = ui._restore_route()
+        self.assertTrue(view[ui.auto_clips]["value"] and view[ui.auto_duration]["value"])
+        self.assertEqual(view[ui.target_clips]["value"], 1)
+        self.assertEqual(view[ui.target_duration]["value"], 53)
+
     def test_damaged_preferences_and_invalid_submission(self):
         ui = self.ui
         for value in (None, True, False, -1, 10000, 1.5, "9", [], {}, float("nan"), float("inf")):
@@ -86,6 +134,35 @@ class TargetSettingsTest(unittest.TestCase):
                 list(ui.run_preprocess(*([None] * 15), *extras[:i], progress))
                 self.assertIs(stream.call_args.kwargs["progress"], progress)
                 self.assertEqual(stream.call_args.args[-1], 0)
+
+        # 旧版还能在目标数之后传 progress、request，不能误作开关。
+        with patch.object(ui, "_job_stream", return_value=()) as stream:
+            progress, request = Mock(), ui.gr.Request(session_hash="page")
+            list(ui.run_preprocess(*([None] * 15), *extras, 8, progress, request))
+            self.assertIs(stream.call_args.kwargs["progress"], progress)
+            self.assertIs(stream.call_args.kwargs["request"], request)
+            self.assertEqual(stream.call_args.args[-2:], ("viclip", 8))
+
+    def test_switch_at_click_and_legacy_none(self):
+        ui = self.ui
+        with patch.object(ui, "_job_stream", return_value=()) as stream:
+            for encoder, enabled, expected in [("none", True, "none"), ("viclip", False, "none"),
+                                               ("mobilenet", False, "none"), ("mobilenet", True, "mobilenet")]:
+                with self.subTest(encoder=encoder, enabled=enabled):
+                    stream.reset_mock()
+                    args = [None] * 15
+                    args[4:6] = [3., 10.]
+                    list(ui.run_preprocess(*args, merge_enabled=enabled, merge_encoder=encoder,
+                                           target_clips=9, merge_threshold=.81))
+                    stream.assert_called_once()
+                    snapshot = stream.call_args.args[4:]
+                    self.assertEqual(snapshot[4:6], (0. if expected == "none" else 3., 10.))
+                    self.assertEqual(snapshot[-3:], (.81, expected, 0 if expected == "none" else 9))
+            stream.reset_mock()
+            for invalid in ("bad", []):
+                error, = ui.run_preprocess(*([None] * 14), merge_enabled=True, merge_encoder=invalid)
+                self.assertIn("合并模型无效", error["p_log"])
+            stream.assert_not_called()
 
     def test_click_to_backend_and_log(self):
         ui = self.ui
