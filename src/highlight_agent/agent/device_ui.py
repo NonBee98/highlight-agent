@@ -75,6 +75,9 @@ def _status(value, kinds, portable):
         return '未检测到可用显卡，使用 CPU。'
     if value != DEFAULT_DEVICE and value not in kinds:
         return '显卡不可用，请重新检测或更换设备。'
+    if (not portable and accel.apple_silicon() and 'videotoolbox' in kinds.values()):
+        return ('本地 AI 优先使用 MPS，不可用时使用 CPU。' if value == DEFAULT_DEVICE
+                else '本地 AI 使用 MPS，不可用时停止。')
     if value == DEFAULT_DEVICE:
         return '本地 AI 使用 CPU。' if not portable and 'cuda' not in kinds.values() else ''
     if not portable and kinds[value] != 'cuda':

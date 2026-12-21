@@ -12,6 +12,7 @@ from highlight_agent import bootstrap, entrypoints, native_bundle as native, pat
 
 
 class NativeLock(unittest.TestCase):
+    @patch.object(platform, 'machine', lambda: 'x86_64')  # Intel conda, including on ARM hosts.
     def test_native_plans(self):
         for system, mode, suffix in [('win32', 'cpu', '+cpu'), ('win32', 'cuda', '+cu128'), ('darwin', 'cpu', '')]:
             wheels, conda, pins = native._plan(system, mode)

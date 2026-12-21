@@ -13,6 +13,7 @@
 import json
 import math
 import os
+import platform
 import re
 import shutil
 import signal
@@ -23,6 +24,7 @@ import threading
 import time
 from bisect import bisect_left, bisect_right
 from contextlib import ExitStack, contextmanager, redirect_stdout
+from contextvars import ContextVar
 from functools import wraps
 from itertools import accumulate, pairwise
 from numbers import Real
@@ -54,7 +56,7 @@ def _prepare_model(cancel_event, key):
 
 
 class _TransNetUnavailable(Exception):
-    """只有 CUDA 准入/分配故障才允许自动模式尝试下一个候选。"""
+    """只有硬件准入、算子或分配故障才允许自动模式尝试下一个候选。"""
 
 
 @contextmanager
@@ -103,8 +105,42 @@ def _transnet_device(torch, *, lease_fd=None):
         torch.cuda.empty_cache()
 
 
-def _transnet_frames(video, threshold, *, lease_fd=None):
+def _transnet_frames(video, threshold, *, lease_fd=None, mps=None):
     import torch
+    if sys.platform == 'darwin' and platform.machine().lower() == 'arm64':
+        # TransNetV2 1.0.5 moves inputs to self.device. Calling .to() alone
+        # does not update that field, and its default auto selector skips MPS.
+        # 1.0.5 changes an environment flag and warning filters at import.
+        # torch is already initialized with fallback disabled in this worker.
+        import warnings
+        previous = os.environ.get('PYTORCH_ENABLE_MPS_FALLBACK')
+        try:
+            with warnings.catch_warnings():
+                from transnetv2_pytorch import TransNetV2
+        finally:
+            if previous is None:
+                os.environ.pop('PYTORCH_ENABLE_MPS_FALLBACK', None)
+            else:
+                os.environ['PYTORCH_ENABLE_MPS_FALLBACK'] = previous
+        device = 'mps' if mps else 'cpu'
+        try:
+            if mps:
+                mps['configure_mps'](torch)
+            model = TransNetV2(device=device).eval()
+            if (str(model.device) not in (device, device + ':0')
+                    or any(param.device.type != device for param in model.parameters())):
+                raise RuntimeError('智能镜头切设备不匹配')
+            if mps:
+                mps['check_mps'](torch)
+            with torch.no_grad():
+                shots = model.detect_scenes(video, threshold=threshold)
+            if mps:
+                mps['check_mps'](torch)
+        except RuntimeError as exc:
+            if mps and mps['is_mps_error'](exc):
+                raise _TransNetUnavailable from None
+            raise
+        return [float(s['start_frame']) for s in (shots or [])[1:] if s.get('start_frame', 0) > 0]
     with _transnet_device(torch, lease_fd=lease_fd) as device:
         from transnetv2_pytorch import TransNetV2
         model = TransNetV2()
@@ -159,13 +195,23 @@ if __name__ == "__main__":
     parent, fd = (os.getppid(), -1) if len(sys.argv) == 3 else map(int, sys.argv[1:3])
     if len(sys.argv) == 3:  # 原独立入口没有租约，强制只在这个子进程用 CPU。
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    mps = None
     try:
         _transnet_worker_init(parent, fd)
-    except (RuntimeError, OSError):
+        if len(sys.argv) == 6 and sys.argv[3] == 'mps':
+            if fd != -1 or not _ROOT:
+                raise RuntimeError('智能镜头切设备未隔离')
+            mps = runpy.run_path(str(Path(helper).with_name('native_runtime.py')))
+            mps['watch_parent'](parent)
+            # A separate flag, never a CUDA mask/descriptor. Keep until exit.
+            _mps_fd = mps['acquire_mps'](Path(_ROOT), parent)
+        elif len(sys.argv) not in (3, 5):
+            raise RuntimeError('智能镜头切设备参数无效')
+    except (RuntimeError, OSError, ValueError):
         raise SystemExit(20) from None
     try:
         with redirect_stdout(sys.stderr):
-            frames = _transnet_frames(sys.argv[-2], float(sys.argv[-1]), lease_fd=fd)
+            frames = _transnet_frames(sys.argv[-2], float(sys.argv[-1]), lease_fd=fd, mps=mps)
     except _TransNetUnavailable:
         raise SystemExit(21) from None
     print(json.dumps(frames, allow_nan=False))
@@ -183,14 +229,18 @@ STRATEGY_LABELS = {"scene_cut": "按场景变换切", "keyframe_cut": "按关键
                    "smart_cut": "智能镜头切（AI）", "motion_cut": "运动分析切"}
 
 
-def _transnet_attempt(video, threshold, mask, cancel_event):
+def _transnet_attempt(video, threshold, mask, cancel_event, *, mps=False):
     _check_cancel(cancel_event)
+    if mps and (mask or not accel.apple_silicon() or not _ROOT):
+        raise accel.DeviceError('智能镜头切 MPS 运行环境无效')
     env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR", "LD_LIBRARY_PATH",
                                      "OMP_NUM_THREADS",
                                      "OPENBLAS_NUM_THREADS", "SYSTEMROOT") if k in os.environ}
     if _ROOT is not None:
         env["HIGHLIGHT_RUNTIME_ROOT"] = _ROOT
     env.update(CUDA_VISIBLE_DEVICES=mask, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
+    if mps:
+        env['PYTORCH_ENABLE_MPS_FALLBACK'] = '0'
     # 先入栈租约，后入栈 Popen：包括异常回收在内，必须先 wait/reap，再关父 FD。
     with ExitStack() as stack:
         fd = -1
@@ -204,7 +254,7 @@ def _transnet_attempt(video, threshold, mask, cancel_event):
         _check_cancel(cancel_event)
         # Keep the venv launcher path, not the target of its Python symlink.
         cmd = [str(transnet_python() or sys.executable), "-I", "-B", os.path.abspath(__file__),
-               str(os.getpid()), str(fd), video, str(threshold)]
+               str(os.getpid()), str(fd), *(["mps"] if mps else []), video, str(threshold)]
         proc = stack.enter_context(subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, errors="replace", env=env, start_new_session=True,
@@ -231,7 +281,7 @@ def _transnet_attempt(video, threshold, mask, cancel_event):
     _check_cancel(cancel_event)
     if proc.returncode == 20:
         raise accel.DeviceError("智能镜头切设备隔离启动失败")
-    if proc.returncode == 21 and mask:
+    if proc.returncode == 21 and (mask or mps):
         raise _TransNetUnavailable
     if proc.returncode:
         raise RuntimeError("智能镜头切失败，请检查本地模型、依赖和视频")
@@ -241,18 +291,24 @@ def _transnet_attempt(video, threshold, mask, cancel_event):
 def extract_transnet_cuts(video, threshold=0.5, *, cancel_event=None):
     """先取任务设备快照；沿用 detect_scenes 的起始帧 / fps。"""
     _check_cancel(cancel_event)
-    if sys.platform in ("darwin", "win32"):
-        # 只有 WeMM 和 ViCLIP 使用原生 CUDA 运行库。智能切仍不接收非 Linux GPU 租约。
+    if sys.platform == 'win32' or (sys.platform == 'darwin' and not accel.apple_silicon()):
+        # Windows 和 Intel Mac 仍只允许智能切 CPU 路径。
         if accel.bind(cancel_event) not in ("auto", "cpu"):
             raise accel.DeviceError("智能镜头切的 CUDA 推理仅支持 Linux，请选择自动或 CPU。")
         devices = ((accel._CPU, ""),)
     else:
         devices = model_devices(cancel_event)
+    fallback = ''
     for device, mask in devices:
         try:
-            frames = _transnet_attempt(video, threshold, mask, cancel_event)
+            if device.kind == 'mps':
+                frames = _transnet_attempt(video, threshold, mask, cancel_event, mps=True)
+            else:
+                frames = _transnet_attempt(video, threshold, mask, cancel_event)
         except _TransNetUnavailable:
             _check_cancel(cancel_event)
+            if device.kind == 'mps':
+                fallback = 'MPS 不可用，改用 CPU'
             continue
         cuts = []
         if frames:
@@ -260,7 +316,7 @@ def extract_transnet_cuts(video, threshold=0.5, *, cancel_event=None):
             cuts = sorted(set(round(frame / fps, 3) for frame in frames))
         _check_cancel(cancel_event)
         if cancel_event is not None:
-            accel.note(cancel_event, "transnet", device)
+            accel.note(cancel_event, "transnet", device, fallback)
         return cuts
     raise accel.DeviceError("智能镜头切所选显卡不可用或显存不足")
 
@@ -291,6 +347,16 @@ DEFAULTS = {
 
 _RUN_LOCK = threading.Lock()
 _ACTIVE_RUNS = set()
+# Scope the frozen device to this synchronous pipeline, including sidecar
+# retries. Never infer it from a mutable global UI preference mid-render.
+_DEVICE_EVENT = ContextVar('preprocess_device', default=None)
+
+
+def _media_run(cmd):
+    event = _DEVICE_EVENT.get()
+    if event is not None and accel.apple_silicon():
+        return T._run(cmd, cancel_event=event)
+    return T._run(cmd)
 
 
 def _exclusive_run(func):
@@ -303,6 +369,8 @@ def _exclusive_run(func):
             if path in _ACTIVE_RUNS:
                 raise RuntimeError("该目录已有预处理任务，请等待完成后重试")
             _ACTIVE_RUNS.add(path)
+        event = kwargs.get('cancel_event')
+        token = _DEVICE_EVENT.set(event if event is not None else threading.Event())
         try:
             return func(video, run_dir, *args, **kwargs)
         except Exception:
@@ -310,6 +378,7 @@ def _exclusive_run(func):
             _check_cancel(kwargs.get("cancel_event"))
             raise
         finally:
+            _DEVICE_EVENT.reset(token)
             with _RUN_LOCK:
                 _ACTIVE_RUNS.remove(path)
     return guarded
@@ -345,7 +414,7 @@ def _quality_pass(video, duration, *, black=None, freeze=None, blur=None):
     cmd = ["ffmpeg", "-loglevel", "level+info", "-hwaccel", "none", "-i", video]
     for vf in filters:
         cmd.extend(["-vf", vf, "-an", "-f", "null", "-"])
-    r = T._run(cmd)
+    r = _media_run(cmd)
     # 解码错误（如帧校验失败）不一定导致非零退出。VFR 经空封装器舍入后的
     # DTS 重复不是输入错误：检测器在封装前已取得原始 PTS。
     error = re.search(r"^(?:\[(?!null @ )[^\]\n]+ @ [^\]\n]+\] )*"
@@ -434,7 +503,7 @@ def _scan_quality(video, duration, *, black, freeze, blur, cancel_event=None):
     if sum(opt is not None for opt in (black, freeze, blur)) > 1:
         try:
             return _quality_pass(video, duration, black=black, freeze=freeze, blur=blur)
-        except InterruptedError:
+        except (InterruptedError, accel.DeviceError):
             raise
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
             _check_cancel(cancel_event)
@@ -495,7 +564,7 @@ def _finite_time(value):
 def _keyframe_pts(video):
     # nokey 仅作解码优化，部分解码器仍会输出非关键帧。时间原点与
     # ffmpeg 的 trim 一致，不能减去首个视频帧时间而消掉音视频偏移。
-    r = T._run(["ffprobe", "-v", "error", "-skip_frame", "nokey",
+    r = _media_run(["ffprobe", "-v", "error", "-skip_frame", "nokey",
                 "-select_streams", "v:0", "-show_entries",
                 "frame=key_frame,pts_time,best_effort_timestamp_time:format=start_time",
                 "-of", "json", video])
@@ -523,7 +592,7 @@ def extract_iframes(video, out_dir, extract_jpg=True):
     # 无效时间后的图片前移。用微秒整数避免 showinfo 的 pts_time 丢精度。
     os.makedirs(out_dir, exist_ok=True)
     pattern = os.path.join(out_dir, "i_%05d.jpg")
-    r = T._run(["ffmpeg", "-y", "-hwaccel", "none", "-copyts", "-start_at_zero", "-skip_frame",
+    r = _media_run(["ffmpeg", "-y", "-hwaccel", "none", "-copyts", "-start_at_zero", "-skip_frame",
                 "nokey", "-i", video, "-map", "0:v:0", "-vf",
                 "select=key,settb=AVTB,showinfo", "-fps_mode", "passthrough",
                 "-q:v", "3", pattern])
@@ -548,7 +617,7 @@ def extract_scene_frames(video, out_dir,
     extract_jpg=False 时跳过解码抽帧只拿 pts（提速，切片只需要切点）。
     返回 (frame_paths, pts_list)（不含 t=0 起始帧）。"""
     if not extract_jpg:
-        r = T._run(["ffmpeg", "-hwaccel", "none", "-i", video,
+        r = _media_run(["ffmpeg", "-hwaccel", "none", "-i", video,
                     "-vf", f"select='gt(scene,{threshold})',showinfo",
                     "-an", "-f", "null", "-"])
         pts = sorted(float(m) for m in
@@ -556,7 +625,7 @@ def extract_scene_frames(video, out_dir,
         return [], pts
     os.makedirs(out_dir, exist_ok=True)
     pattern = os.path.join(out_dir, "s_%05d.jpg")
-    r = T._run(["ffmpeg", "-y", "-hwaccel", "none", "-i", video,
+    r = _media_run(["ffmpeg", "-y", "-hwaccel", "none", "-i", video,
                 "-vf", f"select='gt(scene,{threshold})',showinfo",
                 "-fps_mode", "vfr", "-q:v", "4", pattern])
     if r.returncode != 0:
@@ -665,7 +734,7 @@ def _render_cleaned(video, cleaned_path, good, has_audio, raw_path=None):
         sidecar = ["-frames:v", str(_RAW_LIMIT // _RAW_FRAME_BYTES),
                    "-map", "[small]", "-c:v", "rawvideo", "-threads:v", "1",
                    "-f", "rawvideo", raw_path]
-    r = T._run(["ffmpeg", "-y", "-hwaccel", "none", "-i", video, "-filter_complex", ";".join(filters),
+    r = _media_run(["ffmpeg", "-y", "-hwaccel", "none", "-i", video, "-filter_complex", ";".join(filters),
                 *sidecar, "-map", source, *audio, "-c:v", "libx264", "-preset", "veryfast",
                 "-crf", "20", "-pix_fmt", "yuv420p", cleaned_path])
     if r.returncode != 0 or not os.path.exists(cleaned_path):
@@ -971,7 +1040,7 @@ def preprocess_video(video, run_dir=None, strategy="scene_cut",
         raise ValueError("参数矛盾：max_clip_d > 0 时，"
                          "min_clip_d 不能大于 max_clip_d")
     _check_cancel(cancel_event)
-    device_event = cancel_event if cancel_event is not None else threading.Event()
+    device_event = _DEVICE_EVENT.get()
     accel.bind(device_event)
     run_dir = prepare_preprocess_dir(run_dir)
 
@@ -1098,7 +1167,7 @@ def preprocess_video(video, run_dir=None, strategy="scene_cut",
     if probe["has_audio"]:
         report(.96, "正在提取音频")
         audio_path = os.path.join(out_dir, "audio.wav")
-        r = T._run(["ffmpeg", "-y", "-hwaccel", "none", "-i", video, "-vn", "-ac", "1",
+        r = _media_run(["ffmpeg", "-y", "-hwaccel", "none", "-i", video, "-vn", "-ac", "1",
                     "-ar", "16000", audio_path])
         if r.returncode != 0:
             audio_path = None

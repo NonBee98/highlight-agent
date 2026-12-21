@@ -1,4 +1,4 @@
-"""轨道导出的硬件 H.264 后端。只加速编码；解码、剪点和音频仍用原时间轴。"""
+"""轨道硬编与 Apple Silicon 的 H.264 硬解；剪点、滤镜和音频仍用原时间轴。"""
 import os
 import re
 import stat
@@ -9,7 +9,7 @@ import time
 from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from . import acceleration as accel
@@ -27,13 +27,38 @@ class Encoder:
     upload: str = ''
     cuda: str = ''
     dxgi: accel.Device | None = field(default=None, repr=False)
+    decode: bool = False
 
 
 _CPU = Encoder('libx264', ('-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p'))
 _UUID = re.compile(r'GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}')
-# 含对齐的 UHD/DCI 4K；限制输入面积、上传队列、参考帧和预读，不给解码器分配显存。
+# 含对齐的 UHD/DCI 4K；限制输入面积、上传队列、参考帧和预读。
 _MAX_PIXELS = 4096 * 2160
 _UPLOAD = ',format=nv12,hwupload=extra_hw_frames=16,format=d3d11'
+
+# 不能以 -hwaccel 或退出码证明硬解。强制 H.264 解码器输出 VT 帧并显式下载；
+# 软件帧无法通过 hwdownload。FFmpeg libavcodec/videotoolbox.c 对 H.264 要求
+# RequireHardwareAcceleratedVideoDecoder，HEVC 只要求 Enable，故不冒充硬解。
+_VT_INPUT = ('-hwaccel', 'videotoolbox', '-hwaccel_output_format', 'videotoolbox_vld',
+             '-codec:v', 'h264')
+_DOWNLOAD = 'hwdownload,format=nv12,format=yuv420p,'
+
+
+def can_decode(media):
+    if not media or not accel.apple_silicon():
+        return False
+    videos = [s for s in media['streams'] if s.get('codec_type') == 'video']
+    if len(videos) != 1:
+        return False  # 自动选流与 v:0 不一定相同，不能强制所有视频流使用同一解码器。
+    stream, = videos
+    w, h = stream.get('width'), stream.get('height')
+    return (stream.get('codec_name') == 'h264' and stream.get('pix_fmt') == 'yuv420p'
+            and stream.get('field_order') == 'progressive'
+            and stream.get('color_range') in (None, 'tv', 'unknown')
+            and stream.get('color_transfer') not in ('smpte2084', 'arib-std-b67')
+            and not stream.get('side_data_list')  # 自动旋转等须在原软件帧上处理。
+            and all(type(n) is int and 0 < n <= 4096 and not n % 2 for n in (w, h))
+            and w * h <= _MAX_PIXELS)
 
 
 def _dxgi_index(device):
@@ -87,7 +112,7 @@ def check(cancel):
         raise InterruptedError('视频导出已取消') from None
 
 
-def render(cancel, size, attempt):
+def render(cancel, size, attempt, *, decode=False):
     """每次尝试独立建临时目录、校验、发布；成功才登记实际编码器。"""
     check(cancel)
     selection = accel.selected(cancel)
@@ -97,6 +122,8 @@ def render(cancel, size, attempt):
             raise accel.DeviceError('所选设备已变化，请重新选择加速设备。')
         try:
             encoder = _encoder(device, size)
+            if decode and device.kind == 'videotoolbox' and accel.apple_silicon():
+                encoder = replace(encoder, decode=True)
             check(cancel)
             attempt(encoder)
         except _Unavailable as error:
@@ -105,13 +132,37 @@ def render(cancel, size, attempt):
                 raise accel.DeviceError(f'{error}，请检查驱动或手动选择 CPU。') from None
             continue
         accel.note(cancel, 'encode', device, encoder.codec)
+        if accel.apple_silicon():
+            accel.note(cancel, 'decode', device if encoder.decode else accel._CPU)
         return
     raise accel.DeviceError('没有可用的编码设备，请重新选择加速设备。')
 
 
 @contextmanager
-def _lease(cancel):
-    # run 仅对已选定的硬件编码器进入此处，生命周期覆盖 FFmpeg 启动至回收。
+def _lease(cancel, *, videotoolbox=False):
+    # 硬件编解码与 MPS 共用统一内存。编辑器代取锁，子进程也持有同一描述符，
+    # 只在 FFmpeg 已退出后关闭；路径或身份异常不能按设备忙处理。
+    if videotoolbox and accel.apple_silicon():
+        from ..paths import data_root
+        from .native_runtime import acquire_mps
+
+        root = Path(os.environ.get('HIGHLIGHT_RUNTIME_ROOT', data_root()))
+        parent = os.getppid()
+        deadline = time.monotonic() + 600
+        while True:
+            check(cancel)
+            try:
+                fd = acquire_mps(root, parent, timeout=.1)
+                break
+            except TimeoutError:
+                check(cancel)
+                if accel.selected(cancel) == 'auto' or time.monotonic() >= deadline:
+                    raise _Unavailable('Apple GPU 正忙') from None
+        try:
+            yield fd
+        finally:
+            os.close(fd)
+        return
     if sys.platform == 'win32' and (before_encode := getattr(cancel, 'before_encode', None)):
         with before_encode(cancel):
             yield None
@@ -193,7 +244,7 @@ def _start(cmd, stdout, stderr, prepare, encoder, lease):
     try:
         args, options = prepare(cmd) if prepare else (cmd, {})
         options = dict(options)
-        if encoder and 'env' not in options:
+        if (encoder or accel.apple_silicon()) and 'env' not in options:
             keys = ('PATH', 'SystemRoot', 'WINDIR', 'SystemDrive', 'TEMP', 'TMP', 'TMPDIR',
                     'LANG', 'LC_ALL', 'LC_CTYPE', 'OMP_NUM_THREADS', 'LD_LIBRARY_PATH')
             options['env'] = {k: os.environ[k] for k in keys if k in os.environ}
@@ -229,12 +280,36 @@ _DEVICE_ERROR = re.compile(
     r'failed to configure encoder|hardware accelerator failed|invalid device', re.I)
 
 
+_VT_ERROR = re.compile(
+    r'^(?:\[h264 @ [^\]\n]+\] Failed setup for format videotoolbox_vld: hwaccel initiali[sz]ation returned error\.|'
+    r'(?:\[(?:vist#|in#)[^\]\n]+\] )?(?:Unrecognized hwaccel: videotoolbox\.|'
+    r'Unrecognised hwaccel output format: videotoolbox_vld|'
+    r'No device available for decoder: device type videotoolbox needed for codec h264\.)|'
+    r'\[Parsed_hwdownload_\d+ @ [^\]\n]+\] (?:The input must have a hardware frame reference\.|'
+    r'Invalid output format nv12 for hwframe download\.|Input frames must have hardware context\.))$', re.M)
+
+# 若解码器直接返回软件帧，FFmpeg 会尝试在 hwdownload 前插入 auto_scale。
+# 必须同时匹配该转换失败及同一编号连向硬件下载的链路，不能泛化到其他滤镜。
+_SOFTWARE_FRAME = re.compile(
+    r"^Impossible to convert between the formats supported by the filter '[^'\n]+' and the filter '(auto_scale_\d+)'\r?$"
+    r"(?:\n[^\n]*){0,5}\nLink '\1\.default' -> 'Parsed_hwdownload_\d+\.default':", re.M)
+
+
+def _vt_unavailable(text):
+    # 只豁免确切的硬解诊断行，其他 h264、输入、磁盘等错误仍优先终止。
+    rest, count = _VT_ERROR.subn('', text)
+    return (bool(count or _SOFTWARE_FRAME.search(text)) and not _OTHER_ERROR.search(rest)
+            and 'Error opening output file' not in rest)
+
+
 def _capability_error(encoder, errors):
     errors.seek(0)
     data = errors.read(65537)
     if not data or len(data) > 65536:
         return False
     text = data.decode('utf-8', 'replace')
+    if encoder.decode and _vt_unavailable(text):
+        return True
     if _OTHER_ERROR.search(text):
         return False
     # 缺编码器时 FFmpeg 同样会打印 Error opening output file。
@@ -252,10 +327,26 @@ def _capability_error(encoder, errors):
     return False
 
 
+def _communicate(proc, cancel):
+    try:
+        while True:
+            check(cancel)
+            try:
+                result = proc.communicate(timeout=0.1)
+                check(cancel)
+                return result
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
 def run(cmd, cancel, stdout, prepare=None, encoder=None):
     """所有 ffmpeg / ffprobe 走原来的工具校验；异常先杀掉并回收子进程再释放锁。"""
     check(cancel)
-    with (_lease(cancel) if encoder else nullcontext()) as lease, \
+    with (_lease(cancel, videotoolbox=encoder.codec == 'h264_videotoolbox') if encoder else nullcontext()) as lease, \
             (tempfile.TemporaryFile(dir=Path(cmd[-1]).parent) if encoder
              else nullcontext(subprocess.DEVNULL)) as errors:
         check(cancel)
@@ -264,24 +355,99 @@ def run(cmd, cancel, stdout, prepare=None, encoder=None):
             _dxgi_index(encoder.dxgi)
             check(cancel)
         with _start(cmd, stdout, errors, prepare, encoder, lease) as proc:
-            try:
-                while True:
-                    check(cancel)
-                    try:
-                        data, _ = proc.communicate(timeout=0.1)
-                        break
-                    except subprocess.TimeoutExpired:
-                        continue
-                check(cancel)
-                if proc.returncode:
-                    if encoder and proc.returncode > 0 and _capability_error(encoder, errors):
-                        raise _Unavailable(f'{encoder.codec} 无法在所选显卡上完成硬件编码')
-                    raise RuntimeError
-                return data
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait()
+            data, _ = _communicate(proc, cancel)
+            if proc.returncode:
+                if encoder and proc.returncode > 0 and _capability_error(encoder, errors):
+                    stage = '编解码' if encoder.decode else '编码'
+                    raise _Unavailable(f'{encoder.codec} 无法在所选显卡上完成硬件{stage}')
+                raise RuntimeError
+            return data
+
+
+_CLEAN_TRIM = re.compile(r'(\[0:v\]trim=start=[0-9.eE+-]+:end=[0-9.eE+-]+,)(?=setpts=PTS-STARTPTS\[(?:sample)?v\d+\])')
+
+
+def _clean_outputs(cmd):
+    # 只接管 _render_cleaned 的两种输出布局。关键帧切片依赖净片的 GOP，
+    # 因此这里保留 x264；不改 skip_frame、抽图、纯音频或未知命令。
+    if (cmd[:5] != ['ffmpeg', '-y', '-hwaccel', 'none', '-i'] or len(cmd) < 20
+            or cmd[6] != '-filter_complex' or not cmd[7].startswith('[0:v]trim=')
+            or cmd[-9:-1] != ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p']):
+        return ()
+    if (cmd[7].count('[0:v]') != len(_CLEAN_TRIM.findall(cmd[7]))
+            or not str(cmd[-1]).endswith('.mp4')):
+        return ()
+    maps = cmd[8:-9]
+    outputs = ()
+    if (maps[:1] == ['-frames:v'] and maps[2:10] == [
+            '-map', '[small]', '-c:v', 'rawvideo', '-threads:v', '1', '-f', 'rawvideo']):
+        outputs = (18,)
+        maps = maps[11:]
+    if maps not in (['-map', '[v]', '-an'], ['-map', '[v]', '-map', '[a]', '-c:a', 'aac']):
+        return ()
+    return (*outputs, -1)
+
+
+def _clean_attempt(cmd, outputs, cancel, hardware):
+    # 两次尝试均用独立目录；不能让失败的 RGB 或半个 MP4 混入重试。
+    with tempfile.TemporaryDirectory(dir=Path(cmd[-1]).parent) as tmp:
+        args = list(cmd)
+        args[1] = '-n'
+        staged = {index: Path(tmp) / ('cleaned.mp4' if index == -1 else 'samples.rgb') for index in outputs}
+        for index, path in staged.items():
+            args[index] = str(path)
+        if hardware:
+            # 每段先按原时间戳 trim，再下载该段，避免每个 trim 都复制一遍整片。
+            args[7] = _CLEAN_TRIM.sub(r'\1' + _DOWNLOAD, args[7])
+            args[2:4] = ['-v', 'error', '-xerror', '-abort_on', 'empty_output_stream',
+                         '-max_pixels:v', str(4096 * 2304), *_VT_INPUT]
+        with (_lease(cancel, videotoolbox=True) if hardware else nullcontext()) as lease:
+            check(cancel)
+            with _start(args, subprocess.PIPE, subprocess.PIPE, None, None, lease) as proc:
+                out, err = _communicate(proc, cancel)
+        result = subprocess.CompletedProcess(cmd, proc.returncode, out.decode('utf-8', 'replace'),
+                                             err.decode('utf-8', 'replace'))
+        if proc.returncode:
+            if hardware and proc.returncode > 0 and len(err) <= 65536 and _vt_unavailable(result.stderr):
+                raise _Unavailable('VideoToolbox 硬件解码不可用')
+            return result
+        check(cancel)
+        if not staged[-1].stat().st_size:
+            raise RuntimeError('净片转码未生成视频')
+        for index, path in staged.items():
+            os.link(path, cmd[index])
+        return result
+
+
+def preprocess(cmd, cancel):
+    outputs = _clean_outputs(cmd)
+    if not outputs:
+        return None
+    from .track_video import probe_streams
+
+    selection = accel.bind(cancel)
+    device = next((d for d in accel.candidates(cancel) if d.kind == 'videotoolbox' and d.index == 0), None)
+    if not device:
+        if selection not in ('auto', 'cpu'):
+            raise accel.DeviceError('无法绑定所选解码设备。')
+        return None
+    if selection not in ('auto', device.key):
+        raise accel.DeviceError('所选设备已变化，请重新选择加速设备。')
+    if not can_decode(probe_streams(cmd[5], cancel)):
+        return None
+    if any(os.path.lexists(cmd[index]) for index in outputs):
+        raise FileExistsError('净片转码目标已存在')
+    try:
+        result = _clean_attempt(cmd, outputs, cancel, True)
+    except _Unavailable as error:
+        check(cancel)
+        if selection != 'auto':
+            raise accel.DeviceError(f'{error}，请手动选择 CPU。') from None
+        device = accel._CPU
+        result = _clean_attempt(cmd, outputs, cancel, False)
+    if result.returncode == 0:
+        accel.note(cancel, 'decode', device)
+    return result
 
 
 def encode(runner, encoder, cancel, folder, inputs, graph, audio, timing):
@@ -290,6 +456,12 @@ def encode(runner, encoder, cancel, folder, inputs, graph, audio, timing):
     result = folder / 'track.mp4'
     trace = None
     stats = []
+    decoder = ('-hwaccel', 'none')
+    if encoder.decode:
+        decoder = _VT_INPUT
+        if not graph.startswith('[0:v:0]settb=AVTB,'):
+            raise ValueError('不支持的硬解滤镜图')
+        graph = graph.replace('[0:v:0]', '[0:v:0]' + _DOWNLOAD, 1)
     if encoder is not _CPU:
         # 首帧之外也限制分辨率突变；给解码器保留少量块对齐空间。
         inputs = ['-max_pixels:v', str(4096 * 2304), *inputs]
@@ -301,7 +473,7 @@ def encode(runner, encoder, cancel, folder, inputs, graph, audio, timing):
         f.write(graph)
     cmd = ['ffmpeg', '-nostdin', '-v', 'error', '-n', '-xerror',
            '-abort_on', 'empty_output_stream', '-copyts', '-filter_threads', '1',
-           '-filter_complex_threads', '1', *encoder.setup, '-hwaccel', 'none', *inputs,
+           '-filter_complex_threads', '1', *encoder.setup, *decoder, *inputs,
            '-/filter_complex', str(script), '-map', '[v]', *audio,
            '-map_metadata', '-1', '-map_chapters', '-1', '-c:v', encoder.codec,
            '-threads:v', '2', *encoder.options, '-bf', '0', '-fps_mode:v', 'passthrough',

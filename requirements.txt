@@ -1,4 +1,4 @@
-# Editor dependencies for Python 3.12+ on Windows x64, Linux x86-64 and Intel macOS 13+.
+# Python 3.12+ editor: Windows x64, Linux x86-64, Intel macOS 13+ or Apple Silicon macOS 15+.
 av>=19.0.2,<20
 fastapi>=0.165,<1
 gradio>=6.32,<6.35

@@ -46,12 +46,17 @@ class MacStartup(unittest.TestCase):
             os.environ['HIGHLIGHT_HOME'] = str(self.home / '自选 目录')
             self.assertEqual(entrypoints._prepare_data(), self.home / '自选 目录')
             os.environ.pop('HIGHLIGHT_HOME')
+        with patch.object(sys, 'platform', 'darwin'), patch.object(platform, 'machine', return_value='arm64'), \
+                patch.object(platform, 'mac_ver', return_value=('15.2', (), 'arm64')):
+            self.assertEqual(media_tools.media_platform(), 'osx-arm64')
+            self.assertEqual(entrypoints._prepare_data(), root)
         with patch.object(sys, 'platform', 'linux'), patch.object(platform, 'machine', return_value='AMD64'):
             self.assertEqual(media_tools.media_platform(), 'linux')
             self.assertEqual(paths.data_root(), self.home / '.local/share/highlight-agent')
 
     def test_unsupported_hosts_do_not_create_data(self):
-        for system, machine, release in [('darwin', 'arm64', '15.2'), ('darwin', 'x86_64', '12.7'),
+        for system, machine, release in [('darwin', 'arm64', '14.7'), ('darwin', 'aarch64', '15.2'),
+                                         ('darwin', 'x86_64', '12.7'),
                                          ('darwin', 'x86_64', ''), ('linux', 'aarch64', ''), ('win32', 'AMD64', '')]:
             with self.subTest(system=system, machine=machine, release=release), \
                     patch.object(sys, 'platform', system), patch.object(platform, 'machine', return_value=machine), \
@@ -131,6 +136,9 @@ class MacStartup(unittest.TestCase):
             with media_tools.media_path(root):
                 directory, guard = map(Path, os.get_exec_path()[:2])
                 self.assertEqual(directory.parent, root / 'media-tools')
+                system = media_tools.media_platform()
+                prefix = 'osx-arm64' if system == 'osx-arm64' else f'{system}-amd64'
+                self.assertEqual(directory.name, f'{prefix}-{media_tools._PAYLOADS[system][0]}')
                 for name in names:
                     binary = directory / name
                     self.assertEqual(shutil.which(name), str(binary))

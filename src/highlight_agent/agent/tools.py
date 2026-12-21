@@ -62,7 +62,13 @@ def _client():
                       timeout=180.0)
 
 
-def _run(cmd):
+def _run(cmd, cancel_event=None):
+    if cancel_event is not None:
+        hw.check(cancel_event)
+        if accel.apple_silicon() and accel.selected(cancel_event) != 'cpu':
+            accelerated = hw.preprocess(cmd, cancel_event)
+            if accelerated is not None:
+                return accelerated
     return subprocess.run(cmd, capture_output=True, text=True)
 
 

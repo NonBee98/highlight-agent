@@ -72,7 +72,7 @@ pip_install() {
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     if [[ ${1:-} == --help ]]; then
-        printf '%s\n' '用法：bash scripts/install.sh  在全新 .venv 安装编辑器和 FFmpeg。Linux 新建 PyTorch 环境需要 CPython 3.12。' \
+        printf '%s\n' '用法：bash scripts/install.sh  在全新 .venv 安装编辑器和 FFmpeg。Linux 和 Apple Silicon 新建 PyTorch 环境需要 CPython 3.12。' \
             '设置 HIGHLIGHT_AUTO_RUNTIME=0 可跳过自动准备。离线安装可用 python install.py --offline。'
         exit 0
     fi
@@ -89,13 +89,13 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     # The verified editor is usable independently; never roll it back on
     # runtime failure. The AI installer owns its own locks and rollback.
     exec 9<&-
-    "$env_python" -IB -c 'from highlight_agent.bootstrap import prepare_initial_ai, safe_error
+    "$env_python" -IB -c 'from highlight_agent.bootstrap import prepare_initial_ai, runtime_label, safe_error
 try:
     mode = prepare_initial_ai()
 except Exception as exc:
     raise SystemExit(safe_error(exc) + "基础剪辑器已保留。")
 if mode != "editor-only":
-    print("独立 PyTorch " + mode.upper() + " 运行库已就绪。")'
+    print("独立 PyTorch " + runtime_label(mode) + " 运行库已就绪。")'
     printf '基础安装完成，已包含 FFmpeg。直接运行：\n  %q\n  %q --help\n' \
         "$env_dir/bin/highlight-agent" "$env_dir/bin/highlight"
 fi

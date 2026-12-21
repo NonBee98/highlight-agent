@@ -30,6 +30,7 @@ from .paths import data_root, _wemm_at
 _STAGES = {
     'select': '正在检查 PyTorch 运行平台和可用设备…',
     'cpu': '正在准备并校验 PyTorch CPU 依赖包…',
+    'apple': '正在准备并校验 Apple Silicon PyTorch 依赖包（CPU / MPS）…',
     'cuda': '正在准备并校验 PyTorch CUDA 依赖包…',
     'conda': '正在安装 Intel Mac 预编译 PyTorch CPU 环境…',
     'install': '正在安装独立 PyTorch 运行库和推理依赖…',
@@ -210,10 +211,24 @@ ee690f9165fe20e7ddea36c0c7f7697494c8f62d36419f7eaf3a6243b07d9485 02/92/c30de4e25
 """
 
 
+def _apple_silicon():
+    return sys.platform == 'darwin' and platform.machine().lower() == 'arm64'
+
+
+def _mac_bundle():
+    return 'wemm-osx-arm64' if _apple_silicon() else 'wemm-osx-64'
+
+
+def runtime_label(mode):
+    # 'cpu' means non-CUDA here. Only the inference worker can verify MPS.
+    if _apple_silicon() and mode in (None, 'cpu'):
+        return 'Apple Silicon（CPU，MPS 由任务运行时检测）'
+    return mode.upper() if mode else ''
+
+
 def needs_worker_python():
-    # Only new Windows/Linux venvs inherit the editor ABI. Intel Mac gets
-    # its own interpreter in the verified conda prefix on every host version.
-    return sys.platform in ('linux', 'win32') and sys.version_info[:2] != (3, 12)
+    # Only Intel Mac gets its own interpreter in a verified conda prefix.
+    return (sys.platform in ('linux', 'win32') or _apple_silicon()) and sys.version_info[:2] != (3, 12)
 
 
 def _require_worker_python():
@@ -224,9 +239,9 @@ def _require_worker_python():
 def _platform(*, editor=False):
     if sys.implementation.name != 'cpython' or sys.version_info[:2] < (3, 12):
         raise InstallError('python')
-    if (sys.platform not in ('linux', 'darwin') or platform.machine().lower() != 'x86_64'
-            or sys.maxsize < 2**32):
-        raise RuntimeError('需要 Linux/WSL x86-64 或 Intel macOS 13 及以上。')
+    if (sys.platform not in ('linux', 'darwin') or sys.maxsize < 2**32
+            or (sys.platform == 'linux' and platform.machine().lower() != 'x86_64')):
+        raise RuntimeError('需要 Linux/WSL x86-64、Intel macOS 13+ 或 Apple Silicon macOS 15+。')
     if sys.platform == 'darwin':
         from .media_tools import media_platform, StartupError
         try:
@@ -538,7 +553,20 @@ def can_install_ai():
 
 def transnet_python():
     """Detect the isolated worker without executing its Python or importing torch."""
-    if sys.platform != 'linux' or os.getenv('HIGHLIGHT_PORTABLE') == '1':
+    if os.getenv('HIGHLIGHT_PORTABLE') == '1':
+        return None
+    if _apple_silicon():
+        # Unlike Linux, this wheel and its bundled weights were verified as
+        # part of the same native environment. Never borrow an Intel prefix.
+        if 'HIGHLIGHT_WEMM_PYTHON' in os.environ:
+            return None
+        try:
+            home = _active_home(data_root())
+            _verified_mode(home)
+            return _wemm_at(home)
+        except (OSError, RuntimeError, ValueError, StartupError):
+            return None
+    if sys.platform != 'linux':
         return None
     home = _active_home(data_root())
     managed = _managed_linux()
@@ -646,7 +674,7 @@ def _inspect_worker(home):
         return 'existing', None
     python = _wemm_at(home)
     safe_path(python.parent)
-    if sys.platform == 'win32':
+    if sys.platform == 'win32' or _apple_silicon():
         safe_path(python)
     site = root / ('Lib/site-packages' if sys.platform == 'win32' else 'lib/python3.12/site-packages')
     if (not python.is_file() or not os.access(python, os.X_OK) or not python.stat().st_size
@@ -671,7 +699,7 @@ def _legacy_native(root):
     # The old native installer used micromamba or direct, pinned wheel URLs.
     from .native_bundle import _safe as safe
     try:
-        if sys.platform == 'darwin':
+        if sys.platform == 'darwin' and not _apple_silicon():
             return safe(root / 'conda-meta/history').is_file() and _torch_mode(root) == 'cpu'
         if sys.platform == 'win32' and safe(root / 'pyvenv.cfg').is_file():
             mode = _torch_mode(root)
@@ -698,10 +726,22 @@ def _torch_mode(root):
         return infos[0].name
 
     if sys.platform == 'darwin':
-        # The conda package is called pytorch; the Python distribution is
-        # torch. Use the same untagged pins as the native install probe.
-        from .native_bundle import _plan
-        pins = dict(pin.split('==') for pin in _plan('darwin', 'cpu')[2])
+        # Intel conda and arm64 PyPI use the same untagged versions. Reject
+        # the wrong prefix type even if both version strings happen to match.
+        from .native_bundle import _plan, _apple_receipt
+        records, _, expected = _plan('darwin', 'cpu')
+        if _apple_silicon():
+            try:
+                receipt = _apple_receipt(root, records)
+                with safe(root / '.highlight-verified').open('rb') as stream:
+                    if stream.read(len(receipt) + 1) != receipt:
+                        raise InstallError('verify')
+            except (OSError, ValueError) as exc:
+                raise InstallError('verify') from exc
+        elif os.path.lexists(root / 'pyvenv.cfg') or (
+                (root / '.highlight-verified').is_file() and safe(root / '.highlight-verified').stat().st_size):
+            raise InstallError('verify')
+        pins = dict(pin.split('==') for pin in expected)
         for name in ('torch', 'torchvision'):
             if name not in pins or unique_info(name) != f'{name}-{pins[name]}.dist-info':
                 raise InstallError('verify')
@@ -873,6 +913,8 @@ def _reuse_or_upgrade(home, *, offline, bundle, requested='auto', progress=None)
             return current
         if current == 'cuda':
             return 'cuda'  # The locked CUDA wheel also supports CPU inference.
+        if _apple_silicon() and current == 'cpu':
+            return current  # No CUDA upgrade; the same wheel includes MPS.
         if needs_worker_python():
             (progress or _print_stage)('复用已校验的 CPU 运行库。升级到 CUDA 请在 CPython 3.12 环境中运行 '
                                        'python -m highlight_agent.bootstrap --auto。')
@@ -962,7 +1004,7 @@ def _install(mode, *, offline, bundle, source=None, prepare_only=False):
         raise RuntimeError('Windows 请用 pip 安装编辑器，再用 python -m highlight_agent.bootstrap 安装 AI。')
     system = _platform(editor=bool(source) or mode == 'editor-only')
     if system == 'darwin' and (mode == 'cuda' or (not source and not prepare_only)):
-        raise RuntimeError('Intel Mac 仅支持原生 CPU 运行库。')
+        raise RuntimeError('Mac 不支持 CUDA，请使用 --auto。')
     home = _safe(data_root())
     runtime = _safe(Path(os.environ.get('HIGHLIGHT_RUNTIME_ROOT', home)))
     cache = _safe(Path(bundle).expanduser().absolute() if bundle is not None else home / 'offline')
@@ -975,7 +1017,7 @@ def _install(mode, *, offline, bundle, source=None, prepare_only=False):
             print('仅准备了编辑器离线包。准备 AI 离线包请用 CPython 3.12。')
             return 'editor-only'
         if (prepare_only and system == 'darwin' and offline and mode == 'auto'
-                and not (cache / 'wemm-osx-64').is_dir()):
+                and not (cache / _mac_bundle()).is_dir()):
             print('离线包仅含编辑器，已跳过 PyTorch。')
             return 'editor-only'
         return prepare_initial_ai(mode, offline=offline, bundle=cache, prepare_only=prepare_only,
@@ -1114,9 +1156,10 @@ def main(argv=None, *, source=None):
     parser = argparse.ArgumentParser(
         description=('可选：从源码新建独立编辑器环境。' if source else
                      '可选：为已安装的编辑器准备独立 AI 运行库，不重装当前环境。') +
-                    '不下载 WeMM 和 ViCLIP 权重。Windows 自动选择 CUDA 12.8 / CPU，Linux 选择 CUDA 12.9 / CPU，Intel Mac 使用 CPU。', allow_abbrev=False)
+                    '不下载 WeMM 和 ViCLIP 权重。Windows 自动选择 CUDA 12.8 / CPU，Linux 选择 CUDA 12.9 / CPU，'
+                    'Intel Mac 使用 CPU；Apple Silicon 使用原生 CPython 3.12 安装 CPU / MPS 共用包。', allow_abbrev=False)
     modes = parser.add_mutually_exclusive_group()
-    for mode, message in [('auto', '按兼容驱动和可见显卡选择版本；加装显卡后可再次执行'), ('cpu', '使用 CPU 运行库'),
+    for mode, message in [('auto', '按兼容驱动和可见显卡选择版本；加装显卡后可再次执行'), ('cpu', '使用非 CUDA 包（Apple Silicon 同包支持 MPS；强制 CPU 请在编辑器中选择）'),
                           ('cuda', '指定 CUDA 运行库，Windows 12.8、Linux 12.9，也可使用 CPU'),
                           ('editor-only', '仅编辑器，跳过 AI；已装软件仅准备离线包')]:
         modes.add_argument('--' + mode, dest='mode', action='store_const', const=mode, help=message)
@@ -1158,7 +1201,7 @@ def main(argv=None, *, source=None):
             print('启动编辑器：', shlex.quote(str(commands / 'highlight-agent')))
             print('命令行帮助：', shlex.quote(str(commands / 'highlight')), '--help')
         if mode != 'editor-only':
-            print(f'{mode.upper()} 运行库已就绪。请重启编辑器，按需在「设置 → 通用 → 本地模型」下载权重。')
+            print(f'{runtime_label(mode)} 运行库已就绪。请重启编辑器，按需在「设置 → 通用 → 本地模型」下载权重。')
     return 0
 
 

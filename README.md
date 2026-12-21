@@ -1,15 +1,15 @@
-# Highlight Agent
+# Highlight Agent · Apple Silicon 预览版
 
 在浏览器里剪本地视频。可以自己在时间轴上选段，也可以让 WeMM 从每个事件里挑一段，放到新轨道上。两条轨道可以来回切换，改完剪点再导出 MP4。
 
-[安装与升级](docs/install.md) · [时间轴操作](docs/editing.md) · [命令行](docs/cli.md)
+[M 系列 Mac 从零安装](docs/apple-silicon.md) · [安装与升级](docs/install.md) · [时间轴操作](docs/editing.md) · [命令行](docs/cli.md)
 
 ## 一键安装或更新
 
-使用 64 位 Python 3.12 或更高版本。无需 Git，也不用手动下载源码。更新前保存项目、关闭编辑器，在原 Python 环境运行同一条命令：
+M 系列 Mac 请用 macOS 15 或更新版本和原生 ARM64 Python。首次安装建议用 Python 3.12，方便同时使用本地 AI。无需 Git 或手动解压。更新前保存项目、关闭编辑器，在原 Python 环境运行同一条命令：
 
 ```sh
-python -m pip install --upgrade --only-binary=:all: https://github.com/NonBee98/highlight-agent/archive/refs/heads/main.zip
+python -m pip install --upgrade --only-binary=:all: https://github.com/NonBee98/highlight-agent/archive/refs/heads/apple-silicon.zip
 ```
 
 启动编辑器：
@@ -18,7 +18,7 @@ python -m pip install --upgrade --only-binary=:all: https://github.com/NonBee98/
 highlight-agent
 ```
 
-支持 Windows x64、Linux x86-64 和 Intel Mac，macOS 需 13 或更新版本。pip 会安装编辑器和 FFmpeg。[本地 AI 运行库](docs/install.md#pytorch-和显卡)单独安装。
+pip 安装编辑器和 FFmpeg。[本地 AI 运行库](docs/install.md#pytorch-和显卡)单独安装。Apple Silicon 的 VideoToolbox 和 MPS 路径待真机验证。Windows x64、Linux x86-64 和 Intel Mac 用户可继续使用[稳定版](https://github.com/NonBee98/highlight-agent/tree/main)。
 
 打开 <http://127.0.0.1:7860/>，拖入一段视频。选「按场景变换切」，没有安装 AI 时把「合并相邻切片」设为「不合并」，点「开始预处理」。检查剪点，删掉不需要的片段，点「下载视频」。
 

@@ -79,8 +79,9 @@ class EditorAbi(unittest.TestCase):
                     self.assertEqual(runtime_setup.snapshot()[0], 'skipped')
                     self.assertIn('3.12', runtime_setup.wait(None, None))
 
-    def test_mac_worker_has_its_own_python_even_on_a_future_editor(self):
-        with patch.object(sys, 'platform', 'darwin'), patch.object(sys, 'version_info', (3, 99, 0)), \
+    def test_intel_mac_worker_has_its_own_python_even_on_a_future_editor(self):
+        with patch.object(sys, 'platform', 'darwin'), patch('platform.machine', return_value='x86_64'), \
+                patch.object(sys, 'version_info', (3, 99, 0)), \
                 patch.dict(os.environ, {'HIGHLIGHT_HOME': str(self.root)}, clear=True), \
                 patch.object(native_bundle, 'media_platform'), patch.object(boot, 'ai_busy', return_value=False):
             self.assertTrue(boot.can_install_ai())

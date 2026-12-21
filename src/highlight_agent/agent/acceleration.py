@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from hashlib import sha256
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -45,6 +46,7 @@ class Device:
         if self.kind == 'cpu':
             return 'CPU'
         suffix = {'qsv': ' · QSV', 'amf': ' · AMF',
+                  'mps': ' · MPS',
                   'videotoolbox': ' · VideoToolbox（系统调度）'}.get(self.kind, '')
         return f'GPU {self.index} · {_text(self.name) or "图形处理器"}{suffix}'
 
@@ -166,6 +168,7 @@ def _parse_smi(output):
 _CUDA_PROBE = r"""
 import ctypes as c
 import os
+import platform
 import sys
 from uuid import UUID
 
@@ -343,6 +346,10 @@ def _windows_media():
     return tuple(d for d in devices if keys.count(d.key) == 1)
 
 
+def apple_silicon():
+    return sys.platform == 'darwin' and platform.machine().lower() == 'arm64'
+
+
 def _mac_media():
     import json
 
@@ -454,6 +461,8 @@ def summary() -> str:
     result = f'当前选择：{current}。' + detected
     kinds = {d.kind for d in devices}
     if 'videotoolbox' in kinds:
+        if apple_silicon():
+            return result + '视频使用 VideoToolbox，本地模型运行时验证 MPS。'
         return result + 'VideoToolbox 仅加速导出编码，由系统调度；WeMM 和 ViCLIP 使用 CPU。'
     if sys.platform == 'win32':
         result += 'WeMM 和 ViCLIP 支持 NVIDIA CUDA 或 CPU；智能镜头切和解码使用 CPU。'
@@ -492,17 +501,21 @@ def candidates(cancel=None, *, model=False) -> tuple[Device, ...]:
     key = selected(cancel)
     if key == 'cpu':
         return (_CPU,)
-    if model and sys.platform == 'darwin':
+    if model and sys.platform == 'darwin' and not apple_silicon():
         if key == 'auto':
             return (_CPU,)
         raise DeviceError('VideoToolbox 只支持视频编码，本地推理请选择自动或 CPU。')
     # 指定卡和 Windows DXGI 序号在使用前重新解析，绝不沿用上次的 GPU 0。
     devices = inventory(refresh=key != 'auto' or sys.platform == 'win32')
+    if model and apple_silicon():
+        # 同一系统设备池、同一持久化 key；这里只是候选，worker 持锁后实测。
+        devices = tuple(Device(d.key, d.name, 'mps', d.index) for d in devices
+                        if d.kind == 'videotoolbox' and d.name.lower().startswith('apple'))
     if key == 'auto':
-        return tuple(d for d in devices if not model or d.kind == 'cuda') + (_CPU,)
+        return tuple(d for d in devices if not model or d.kind in ('cuda', 'mps')) + (_CPU,)
     for dev in devices:
         if dev.key == key:
-            if model and dev.kind != 'cuda':
+            if model and dev.kind not in ('cuda', 'mps'):
                 raise DeviceError('所选 GPU 仅支持视频加速。运行本地模型请选择 CUDA 显卡或 CPU。')
             return (dev,)
     raise DeviceError('所选 GPU 已不可用，任务不会自动换卡。请重新选择 GPU 或 CPU。')

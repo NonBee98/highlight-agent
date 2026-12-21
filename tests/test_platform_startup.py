@@ -77,7 +77,13 @@ class PlatformStartup(unittest.TestCase):
         for reported, expected in [('13.0', 'osx'), ('15.2.1', 'osx'), ('12.7', None), ('10.15.7', None)]:
             with self.subTest(reported=reported):
                 self.check_host('darwin', reported, expected)
-        self.check_host('darwin', '10.16', None, machine='arm64')
+        self.check_host('darwin', '10.16', None, machine='aarch64')
+        self.check_host('darwin', '14.6', None, machine='arm64')
+        self.check_host('darwin', '15.0', 'osx-arm64', machine='arm64')
+
+    def test_arm_compatibility_version(self):
+        self.check_host('darwin', '10.16', 'osx-arm64', machine='arm64', probe='15.2\n')
+        self.check_host('darwin', '10.16', None, machine='arm64', probe='14.7\n')
 
     def test_windows_does_not_probe(self):
         with patch.object(os, 'name', 'nt'), patch.object(sysconfig, 'get_platform', return_value='win-amd64'):

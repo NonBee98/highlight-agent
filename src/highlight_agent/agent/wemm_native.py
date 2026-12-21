@@ -1,4 +1,4 @@
-"""Windows / Intel Mac 的一次性 WeMM 进程；仅依赖标准库和同包受信脚本。
+"""Windows / macOS 的一次性 WeMM 进程；仅依赖标准库和同包受信脚本。
 
 macOS 由 Seatbelt 禁用网络和派生进程。Windows 禁用进程创建，网络防护仅覆盖
 Python 审计事件、受控文件入口、HF 离线设置和 libav 协议白名单，不是操作系统
@@ -71,8 +71,10 @@ def _audit(event, args):
 
 
 def _seatbelt():
-    if os.uname().machine != 'x86_64' or int(os.uname().release.split('.')[0]) < 22:
-        raise RuntimeError('本地 WeMM 需要 Intel macOS 13 或更新版本')
+    system = os.uname()
+    minimum = {'x86_64': 22, 'arm64': 24}.get(system.machine.lower())  # Darwin 22/24 = macOS 13/15
+    if minimum is None or int(system.release.split('.')[0]) < minimum:
+        raise RuntimeError('本地推理需要 Intel macOS 13+ 或 Apple 芯片 macOS 15+')
     lib = ct.CDLL('/usr/lib/libsandbox.dylib')
     init = lib.sandbox_init
     init.argtypes = (ct.c_char_p, ct.c_uint64, ct.POINTER(ct.c_char_p))

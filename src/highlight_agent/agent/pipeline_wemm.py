@@ -576,7 +576,7 @@ class WeMMAgent(MotionAgent):
             self._check()
             if len(prompt) > _MAX_PROMPT:
                 raise ValueError('叙事上下文超过本地预算')
-            # 同一个 worker 同步逐次问答。不要并发、预取、二次加锁或在 OOM 后重放请求。
+            # 同步逐次问答。设备回退由运行时统一处理，本层不针对硬件错误重放请求。
             raw = runtime.ask(prompt, **kwargs)
             self._check()
             if (isinstance(raw, str) and _MEMORY_ERROR.search(raw) and
@@ -1149,7 +1149,7 @@ class WeMMAgent(MotionAgent):
         self.state = 'error'
         text = str(exc) or type(exc).__name__
         if isinstance(exc, MemoryError) or _MEMORY_ERROR.search(text):
-            text = '显存或内存预算不足，已停止本地推理，未重试或切换云端。请释放资源后再试。'
+            text = '显存或内存预算不足，已停止本地推理，未切换云端。请释放资源后再试。'
         for key in ('render_video', 'video_path', 'segments_path', 'motion_path'):
             path = self.ctx.get(key)
             if path:

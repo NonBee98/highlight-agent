@@ -7,6 +7,7 @@ from fractions import Fraction
 import math
 import os
 from pathlib import Path
+import platform
 from queue import Empty, Full, Queue
 import select
 import struct
@@ -30,11 +31,13 @@ if _ROOT is not None and (not Path(_ROOT).is_absolute() or '..' in Path(_ROOT).p
     raise ValueError('HIGHLIGHT_RUNTIME_ROOT 必须是绝对路径，且不能包含 ..')
 _LOCK = Path(_ROOT) / 'runtime/gpu.lock' if _ROOT is not None else Path('/mnt/e/cache/highlight_wemm/runtime/gpu.lock')
 _TIMEOUT = 3600
+_MPS_HEADER = struct.Struct('<Q8sQQQQ')
+_MPS_TAG = b'MPS-F32\x01'
 _STATS = ContextVar('viclip_stats', default=None)
 
 
 def last_stats():
-    """同一调用上下文最近一次成功推理的设备和分配器峰值，非整卡统计。"""
+    """同一调用上下文最近一次成功推理的设备及 CUDA 峰值或 MPS 最后一批同步采样。"""
     return dict(_STATS.get() or {})
 
 
@@ -50,7 +53,7 @@ def _environment(home, gpu):
         'HF_HOME': home, 'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1',
         'HF_HUB_DISABLE_TELEMETRY': '1', 'HF_HUB_DISABLE_IMPLICIT_TOKEN': '1',
         'PYTORCH_JIT': '0', 'TORCHDYNAMO_DISABLE': '1', 'TORCH_COMPILE_DISABLE': '1',
-        'TORCH_DEVICE_BACKEND_AUTOLOAD': '0',  # 只用内置 CPU/CUDA，不扫描或加载第三方设备插件。
+        'TORCH_DEVICE_BACKEND_AUTOLOAD': '0',  # 只用内置 CPU/CUDA/MPS，不扫描或加载第三方设备插件。
         'CUDA_DISABLE_PTX_JIT': '1', 'CUDA_CACHE_DISABLE': '1',
         'CUDA_VISIBLE_DEVICES': mask,
         'OMP_NUM_THREADS': '4', 'MKL_NUM_THREADS': '4', 'OPENBLAS_NUM_THREADS': '1',
@@ -67,7 +70,9 @@ def _environment(home, gpu):
                 raise RuntimeError('ViCLIP 无法核实 Windows 系统目录')
             env.update(system, USERPROFILE=home, APPDATA=home, LOCALAPPDATA=home, TEMP=home, TMP=home)
         elif mask:
-            raise accel.DeviceError('ViCLIP 在 Intel Mac 上仅支持 CPU')
+            raise accel.DeviceError('ViCLIP 在 Mac 上不支持 CUDA')
+        else:
+            env['PYTORCH_ENABLE_MPS_FALLBACK'] = '0'
     return env
 
 
@@ -196,14 +201,23 @@ class _GPUUnavailable(accel.DeviceError):
     pass
 
 
-def _finish(proc, check):
+class _MPSUnavailable(_GPUUnavailable):
+    pass
+
+
+def _finish(proc, check, *, mps=False, awaiting=False):
     while proc.poll() is None:
         check()
         time.sleep(.03)
     check()
     if proc.returncode == 20:
         raise accel.DeviceError('ViCLIP 设备隔离启动失败')
-    if proc.returncode == 21:
+    if mps and awaiting and proc.returncode == 26:
+        # 写入遇到断管时也要检查读端；不能把残缺或多余的回执解释为硬件错误。
+        if proc.stdout.read(1):
+            raise accel.DeviceError('ViCLIP MPS 回执异常')
+        raise _MPSUnavailable('ViCLIP MPS 忙碌、不可用、内存不足或缺少所需算子')
+    if not mps and proc.returncode == 21:
         raise _GPUUnavailable('ViCLIP 所选显卡不可用、显存不足或不支持原生 BF16')
     if proc.returncode:
         reason = {22: '模型或源码 SHA256 校验失败' if sys.platform == 'linux' else '权重缺失或 SHA256 校验失败',
@@ -238,13 +252,17 @@ def _exchange(proc, count, check):
 
 def _unpack(packet, count):
     peaks = struct.unpack_from('<QQ', packet)
-    vectors = np.frombuffer(packet, '<f4', offset=16).reshape(count, 512)
+    return _vectors(packet, count, 16), peaks
+
+
+def _vectors(packet, count, offset):
+    vectors = np.frombuffer(packet, '<f4', offset=offset).reshape(count, 512)
     if not np.isfinite(vectors).all() or (np.abs(np.linalg.norm(vectors, axis=1) - 1) > 1e-4).any():
         raise RuntimeError('ViCLIP 切片向量异常')
-    return vectors, peaks
+    return vectors
 
 
-def _pipe_batch(proc, batch):
+def _pipe_batch(proc, batch, *, mps=False):
     # Windows 匿名管道不能 poll；把双向阻塞 I/O 都留给同一个线程。只在
     # 收到完整响应后才提交下一批，不把像素写入工作目录或命令行。
     for part in (bytes([len(batch)]), *batch):
@@ -254,31 +272,50 @@ def _pipe_batch(proc, batch):
             if not sent:
                 raise BrokenPipeError
             view = view[sent:]
-    size = 24 + len(batch) * 512 * 4  # venv 启动器 PID 不一定是推理进程 PID
+    size = (_MPS_HEADER.size if mps else 24) + len(batch) * 512 * 4  # venv 启动器 PID 不一定是推理进程 PID
     packet = bytearray()
     while len(packet) < size:
-        chunk = proc.stdout.read(size - len(packet))
+        try:
+            chunk = proc.stdout.read(size - len(packet))
+        except OSError:
+            if mps and packet:
+                raise accel.DeviceError('ViCLIP MPS 回执不完整') from None
+            raise
         if not chunk:
+            if mps and packet:
+                raise accel.DeviceError('ViCLIP MPS 回执不完整')
             raise EOFError
         packet.extend(chunk)
+        if mps and len(packet) >= 16 and packet[8:16] != _MPS_TAG:
+            raise accel.DeviceError('ViCLIP MPS 设备或精度回执异常')
     return packet
 
 
-def _native_exchange(pool, proc, batch, check, worker_pid):
+def _native_exchange(pool, proc, batch, check, worker_pid, *, sequence=None):
     check()
-    future = pool.submit(_pipe_batch, proc, tuple(batch))
+    mps = sequence is not None
+    future = pool.submit(_pipe_batch, proc, tuple(batch), **({'mps': True} if mps else {}))
     while not future.done():
         check()
         wait((future,), timeout=.05)
     try:
         packet = future.result()
     except (EOFError, OSError):
-        _finish(proc, check)
+        _finish(proc, check, mps=mps, awaiting=True)
         raise RuntimeError('ViCLIP 响应不完整') from None
     pid, = struct.unpack_from('<Q', packet)
     from .native_runtime import matches_worker
     if not (matches_worker(proc.pid, pid) if worker_pid is None else pid == worker_pid):
         raise RuntimeError('ViCLIP 进程编号异常')
+    if mps:
+        _, tag, seq, allocated, driver, limit = _MPS_HEADER.unpack_from(packet)
+        # 与 native_runtime.configure_mps / check_mps 的字节边界一致。
+        if (tag != _MPS_TAG or seq != sequence or len(batch) != 1
+                or not 1 << 30 <= limit <= 8_000_000_000 or not 0 < allocated < limit
+                or not allocated <= driver < 9_000_000_000):
+            raise accel.DeviceError('ViCLIP MPS 批次或内存统计异常')
+        usage = dict(mps_allocated_bytes=allocated, mps_driver_bytes=driver, mps_limit_bytes=limit)
+        return _vectors(packet, 1, _MPS_HEADER.size), usage, pid
     vectors, peaks = _unpack(memoryview(packet)[8:], len(batch))
     return vectors, peaks, pid
 
@@ -289,10 +326,14 @@ def _prefetch(path, spans, check):
     # 最多 64 组 8×224×224 RGB，不增加显存，不改变分批和样本顺序。
     slots = Queue(maxsize=64)
     stop = threading.Event()
+    decode_error = None
+
+    class Stopped(Exception):
+        pass
 
     def active():
         if stop.is_set():
-            raise InterruptedError
+            raise Stopped
         check()
 
     def send(value):
@@ -304,12 +345,16 @@ def _prefetch(path, spans, check):
                 continue
 
     def produce():
+        nonlocal decode_error
         try:
             active()
             for sample in _samples(path, spans, active):
                 active()
                 send(sample)
+        except Stopped:
+            pass
         except BaseException as exc:
+            decode_error = exc
             send(exc)
         finally:
             send(None)
@@ -329,11 +374,18 @@ def _prefetch(path, spans, check):
 
     decoder = threading.Thread(target=produce, name='viclip-samples', daemon=True)
     decoder.start()
+    retry = False
     try:
         yield consume()
+    except _MPSUnavailable:
+        retry = True
+        raise
     finally:
         stop.set()
         decoder.join()
+        # 预取线程可能已遇到坏帧，而主线程仍在等设备。不能靠换设备绕过检查。
+        if retry and decode_error is not None:
+            raise decode_error
 
 
 def _stop_windows_job(job):
@@ -427,7 +479,9 @@ def _worker_lifetime(proc, channel):
         proc.wait()
 
 
-def _run(path, spans, lease, check, selected=None, *, mask=''):
+def _run(path, spans, lease, check, selected=None, *, mask='', mps=False):
+    if mps and (sys.platform != 'darwin' or platform.machine().lower() != 'arm64' or mask != ''):
+        raise accel.DeviceError('ViCLIP MPS 需要原生 Apple Silicon 且不能指定 CUDA 显卡')
     native = sys.platform in ('darwin', 'win32')
     gpu = bool(mask)
     if (lease is not None) != (gpu and not native):
@@ -442,7 +496,7 @@ def _run(path, spans, lease, check, selected=None, *, mask=''):
             _prefetch(path, spans, check) as samples:
         cmd = [str(_PYTHON), '-IB', str(_WORKER), str(os.getpid())]
         if native:
-            cmd.append('cuda' if gpu else 'cpu')
+            cmd.append('mps' if mps else 'cuda' if gpu else 'cpu')
             options = dict(creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             if sys.platform == 'win32':
                 options['creationflags'] |= 0x4  # CREATE_SUSPENDED
@@ -460,6 +514,7 @@ def _run(path, spans, lease, check, selected=None, *, mask=''):
                 indices, batch = [], []
                 pid = None if native else proc.pid
                 done = encoded = received = largest = 0
+                usage = {}
                 for i, pixels in samples:
                     check()
                     if native:
@@ -467,17 +522,23 @@ def _run(path, spans, lease, check, selected=None, *, mask=''):
                     elif os.pwrite(fd, pixels, len(indices) * pixels.nbytes) != pixels.nbytes:
                         raise RuntimeError('ViCLIP 采样传输失败')
                     indices.append(i)
-                    if len(indices) == 4 or done + len(indices) == len(spans):
-                        # 保持原来所有窗口的 PTS、空段检查、采样和分批。只跳过
-                        # 整批均不参与比较的前向，不能重排或凑批改变数值路径。
+                    if mps or len(indices) == 4 or done + len(indices) == len(spans):
+                        # MPS 每批一片，其他后端保持原分批。每个窗口都采样并检查，
+                        # 只跳过整批均不参与比较的前向，不能重排或凑批。
                         if rows is None or any(index in rows for index in indices):
-                            if native:
+                            if mps:
+                                vectors, receipt, pid = _native_exchange(channel, proc, batch, check, pid,
+                                                                         sequence=encoded + 1)
+                                if usage and usage['mps_limit_bytes'] != receipt['mps_limit_bytes']:
+                                    raise accel.DeviceError('ViCLIP MPS 内存上限发生变化')
+                                usage = receipt
+                            elif native:
                                 vectors, peaks, pid = _native_exchange(channel, proc, batch, check, pid)
                             else:
                                 vectors, peaks = _exchange(proc, len(indices), check)
                             if gpu and not 0 < peaks[0] <= peaks[1] <= 3_000_000_000:
                                 raise accel.DeviceError('ViCLIP 显存统计异常')
-                            if not gpu and peaks != (0, 0):
+                            if not mps and not gpu and peaks != (0, 0):
                                 raise accel.DeviceError('ViCLIP CPU 隔离异常')
                             encoded += len(indices)
                             largest = max(largest, len(indices))
@@ -489,13 +550,17 @@ def _run(path, spans, lease, check, selected=None, *, mask=''):
                         indices.clear()
                         batch.clear()
                 proc.stdin.close()
-                _finish(proc, check)
+                _finish(proc, check, mps=mps)
+                if mps and proc.stdout.read(1):
+                    raise accel.DeviceError('ViCLIP MPS 回执长度异常')
                 if done != len(spans) or received != len(result):
                     raise RuntimeError('ViCLIP 缺少切片向量')
-                return result, dict(device='cuda' if gpu else 'cpu', pid=pid,
+                if not mps:
+                    usage = dict(peak_allocated=peaks[0], peak_reserved=peaks[1])
+                return result, dict(device='mps' if mps else 'cuda' if gpu else 'cpu', pid=pid,
                                     dtype='autocast_bf16' if gpu else 'float32',
                                     batch=largest, clips=encoded, sampled=done, returned=received,
-                                    peak_allocated=peaks[0], peak_reserved=peaks[1])
+                                    **usage)
 
 
 class _HandoffFailure(Exception):
@@ -526,7 +591,7 @@ def extract_centers(cleaned_path, clips, *, cancel_event=None, indices=None) -> 
     """
     _STATS.set(None)
     if sys.platform not in ('linux', 'darwin', 'win32'):
-        raise RuntimeError('ViCLIP 需要 Linux、Windows x64 或 Intel Mac（macOS 13 以上）。')
+        raise RuntimeError('ViCLIP 需要 Linux、Windows x64 或 macOS。')
     deadline = time.monotonic() + _TIMEOUT
 
     def check():
@@ -546,13 +611,20 @@ def extract_centers(cleaned_path, clips, *, cancel_event=None, indices=None) -> 
             return np.empty((0, 512), np.float32)
     if not spans:
         return np.empty((0, 512), np.float32)
+    mps = False
+    fallback = ''
     try:
         path = Path(cleaned_path)
         if not path.is_file():
             raise ValueError('ViCLIP 需要可读的本地净片')
         devices = model_devices(cancel_event)
         for i, (device, mask) in enumerate(devices):
+            mps = device.kind == 'mps'
             check()
+            if mps and (device.index != 0 or device.uuid or mask != ''):
+                raise accel.DeviceError('ViCLIP MPS 设备绑定无效')
+            if fallback and (device.kind != 'cpu' or device.key != 'cpu' or mask != ''):
+                raise accel.DeviceError('ViCLIP MPS 仅可回退到 CPU')
             try:
                 guard = nullcontext()
                 if mask and sys.platform == 'linux':
@@ -561,15 +633,29 @@ def extract_centers(cleaned_path, clips, *, cancel_event=None, indices=None) -> 
                     guard = _windows_handoff(cancel_event)
                 with guard as lease:
                     check()
-                    output, stats = _run(path, spans, lease, check, indices, mask=mask)
-            except _GPUUnavailable:
+                    output, stats = _run(path, spans, lease, check, indices, mask=mask,
+                                         **({'mps': True} if mps else {}))
+            except _GPUUnavailable as exc:
                 check()
-                if not mask or i == len(devices) - 1:
+                if i == len(devices) - 1 or (not mask and not mps):
                     raise
+                if mps:
+                    if not isinstance(exc, _MPSUnavailable) or accel.selected(cancel_event) != 'auto':
+                        raise
+                    fallback = str(exc) or 'ViCLIP MPS 不可用'
                 continue
             check()
+            detail = ''
+            if mps:
+                if stats.get('device') != 'mps' or stats.get('dtype') != 'float32':
+                    raise accel.DeviceError('ViCLIP MPS 设备或精度不匹配')
+                detail = 'FP32'
+            elif fallback:
+                if stats.get('device') != 'cpu':
+                    raise accel.DeviceError('ViCLIP CPU 回退设备不匹配')
+                stats['fallback'] = detail = fallback
             if cancel_event is not None:
-                accel.note(cancel_event, 'viclip', device)
+                accel.note(cancel_event, 'viclip', device, detail)
             _STATS.set(stats)
             return output
     except _HandoffFailure as exc:
@@ -580,9 +666,20 @@ def extract_centers(cleaned_path, clips, *, cancel_event=None, indices=None) -> 
             raise exc.__cause__ from None
         raise accel.DeviceError('ViCLIP 显卡交接失败。') from exc.__cause__
     except (InterruptedError, accel.DeviceError):
-        check()
+        if not (mps or fallback):
+            check()
+        elif cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError('ViCLIP 任务已取消') from None
         raise
     except Exception as exc:
+        if mps or fallback:
+            # 上层允许普通视觉故障降级为仅修片长；这里不能掩盖错误或换算法。
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError('ViCLIP 任务已取消') from None
+            message = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else ''
+            if not message.startswith('ViCLIP '):
+                message = 'ViCLIP 任务超时' if isinstance(exc, TimeoutError) else 'ViCLIP 净片解码或独立进程运行失败'
+            raise accel.DeviceError(message) from None
         check()
         if isinstance(exc, (ValueError, RuntimeError)) and str(exc).startswith('ViCLIP '):
             raise

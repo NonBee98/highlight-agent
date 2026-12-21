@@ -1,6 +1,7 @@
 """Isolated native WeMM/ViCLIP worker. No model or editor downloads."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -38,7 +39,7 @@ def _roots():
     # Inspecting and reusing a verified prefix doesn't create a new venv.
     if (sys.platform not in ('win32', 'darwin') or sys.version_info[:2] < (3, 12)
             or sys.implementation.name != 'cpython' or sys.maxsize < 2**32):
-        raise RuntimeError('需要 Windows x64 或 Intel macOS 13 及以上的 CPython 3.12+。')
+        raise RuntimeError('需要 Windows x64、Intel macOS 13+ 或 Apple Silicon macOS 15+ 的 CPython 3.12+。')
     media_platform()  # includes the macOS 10.16 compatibility-mode probe
     if os.getenv('HIGHLIGHT_PORTABLE') == '1' or 'HIGHLIGHT_WEMM_PYTHON' in os.environ:
         raise RuntimeError('便携版或外置解释器模式下不自动安装运行库。')
@@ -82,20 +83,23 @@ def _env(tmp):
 
 def _plan(system, mode):
     if system == 'darwin' and mode != 'cpu':
-        raise ValueError('Intel Mac 仅支持 CPU。')
+        raise ValueError('Mac 不支持 CUDA，请使用 --auto。')
     if system not in ('darwin', 'win32') or mode not in ('cpu', 'cuda'):
         raise ValueError('无效的本地运行库版本。')
-    mac = system == 'darwin'
-    wheels = lock.SHARED + (lock.MAC if mac else lock.WINDOWS + lock.TORCH[mode])
+    intel = system == 'darwin' and not boot._apple_silicon()
+    if system == 'win32':
+        wheels = lock.SHARED + lock.WINDOWS + lock.TORCH[mode]
+    else:
+        wheels = lock.SHARED + (lock.MAC if intel else lock.APPLE)
     records = [line for line in wheels.splitlines() if line]
-    conda = lock.CONDA.strip().splitlines() if mac else []
+    conda = lock.CONDA.strip().splitlines() if intel else []
     pins = {}
     for line in records:
         name, version, _ = line.rsplit('/', 1)[1].split('-', 2)
         if name in pins:
             raise ValueError(f'运行库版本重复：{name}')
         pins[name] = version
-    if mac:
+    if intel:
         for line in conda:
             name, version, _ = line.rsplit('/', 1)[1].rsplit('-', 2)
             if name in ('pytorch', 'torchvision', 'numpy', 'pillow', 'pip'):
@@ -184,15 +188,20 @@ def _worker(root, tmp, env, files, conda):
             if not conda:
                 (root / '.installing').touch(exist_ok=False)
                 boot._run(sys.executable, env, '-m', 'venv', '--without-pip', '--copies', root)
-            python = root / ('bin/python' if conda else 'Scripts/python.exe')
+            python = root / ('Scripts/python.exe' if sys.platform == 'win32' else 'bin/python')
+            if boot._apple_silicon():
+                _safe(python)  # Require a real --copies launcher, never a symlink.
             if not python.resolve(strict=True).is_relative_to(root.resolve()):
                 raise ValueError('独立解释器路径无效。')
-            boot._run(python, env, '-c', _PREFIX, root)
+            prefix = _PREFIX + (_APPLE_PREFIX if boot._apple_silicon() else '')
+            boot._run(python, env, '-c', prefix, root)
             yield python
             # Publish readiness only after pip check and the isolated import probe.
             if not os.path.samestat(original, root.lstat()):
                 raise ValueError('独立环境目录已更换。')
-            (root / '.highlight-verified').touch(exist_ok=False)
+            with (root / '.highlight-verified').open('xb') as marker:
+                if boot._apple_silicon():
+                    marker.write(_apple_receipt(root, _plan('darwin', 'cpu')[0]))
             (root / '.installing').unlink()
     except BaseException:
         if os.path.lexists(root) and os.path.samestat(original, root.lstat()):
@@ -214,6 +223,60 @@ if (sys.version_info[:2] != {version!r} or not os.path.samefile(root, sys.prefix
 
 
 _PREFIX = _prefix((3, 12))  # Native worker ABI, including Intel Mac's own conda Python.
+_APPLE_PREFIX = """
+import platform
+if (sys.platform != 'darwin' or platform.machine().lower() != 'arm64'
+        or sys.implementation.name != 'cpython' or sys.prefix == sys.base_prefix
+        or not Path(sys.executable).resolve(strict=True).is_relative_to(root)):
+    sys.exit('需要独立的 Apple Silicon CPython 3.12 环境')
+"""
+
+
+def _apple_receipt(root, records):
+    """Bind the verified installation to the ARM lock and local venv metadata.
+
+    The startup check must not execute the saved interpreter or load extensions.
+    Inspect small files only; always reject links, mixed conda/venv and x86 tags.
+    """
+    def small(path):
+        if not _safe(path).is_file():
+            raise ValueError('缺少独立环境元数据。')
+        with path.open('rb') as stream:
+            data = stream.read(65537)
+        if len(data) > 65536:
+            raise ValueError('独立环境元数据异常。')
+        return data
+
+    cfg = small(root / 'pyvenv.cfg')
+    if (os.path.lexists(root / 'conda-meta') or b'include-system-site-packages = false' not in cfg.splitlines()
+            or not any(line.startswith(b'version = 3.12.') for line in cfg.splitlines())):
+        raise ValueError('独立环境不是 CPython 3.12 venv。')
+    site = root / 'lib/python3.12/site-packages'
+    digest = hashlib.sha256(('\n'.join(records) + '\n').encode('ascii'))
+    digest.update(cfg)
+    # Cheap replacement detection on restart. The full wheel hashes and
+    # imports were checked at install time, not on the GUI's hot path.
+    for path in (root / 'bin/python', site / 'torch/_C.cpython-312-darwin.so',
+                 site / 'torchvision/_C.so', site / 'transnetv2_pytorch/transnetv2-pytorch-weights.pth'):
+        info = _safe(path).lstat()
+        if not stat.S_ISREG(info.st_mode) or not info.st_size:
+            raise ValueError('独立环境文件不完整。')
+        digest.update(f'{info.st_size}:{info.st_mtime_ns}\n'.encode('ascii'))
+    for record in records:
+        filename = record.rsplit('/', 1)[1]
+        package, version, _ = filename.split('-', 2)
+        if package in ('torch', 'torchvision'):
+            wheel = small(site / f'{package}-{version}.dist-info/WHEEL')
+            tag = '-'.join(filename[:-4].rsplit('-', 3)[-3:])
+            if not tag.endswith('_arm64') or ('Tag: ' + tag).encode('ascii') not in wheel.splitlines():
+                raise ValueError('独立环境架构不匹配。')
+            digest.update(wheel)
+    for name in ('transnetv2_pytorch', 'ffmpeg', 'pandas', 'tqdm'):
+        if not _safe(site / name / '__init__.py').is_file():
+            raise ValueError('智能镜头切依赖不完整。')
+    return b'osx-arm64-cp312:' + digest.hexdigest().encode('ascii') + b'\n'
+
+
 _PROBE = """
 from importlib.metadata import distribution
 from pathlib import Path
@@ -230,7 +293,7 @@ from transformers import AutoModelForImageTextToText, AutoProcessor
 
 def _install_wheels(python, env, files, records, pins):
     boot._stage('install')
-    if sys.platform == 'win32':
+    if sys.platform == 'win32' or boot._apple_silicon():
         record = boot._PIP.strip()
         pip = Path(env['TMPDIR']) / files[record].name
         shutil.copyfile(files[record], pip)
@@ -245,7 +308,14 @@ def _install_wheels(python, env, files, records, pins):
               '--only-binary=:all:', '--no-compile', '--quiet', *urls)
     boot._stage('verify')
     boot._run(python, env, '-m', 'pip', '--isolated', '--disable-pip-version-check', 'check')
-    boot._run(python, dict(env, CUDA_VISIBLE_DEVICES=''), '-c', _PROBE, *pins)
+    probe = _PROBE
+    if boot._apple_silicon():
+        # The wheel includes the checkpoint; verify it without constructing a model.
+        boot._verify(_safe(python.parents[1] / 'lib/python3.12/site-packages/transnetv2_pytorch'
+                           / 'transnetv2-pytorch-weights.pth'),
+                     'a313d0b3bebfa9a71914b375bfdf918a30b5c3b1e6be51972d35dd8078b442de')
+        probe += '\nimport ffmpeg, pandas, tqdm\nfrom transnetv2_pytorch import TransNetV2\n'
+    boot._run(python, dict(env, CUDA_VISIBLE_DEVICES=''), '-c', probe, *pins)
 
 
 def install(mode, *, offline, bundle, prepare_only):
@@ -259,10 +329,10 @@ def _install(mode, *, offline, bundle, prepare_only):
     home, root = _roots()
     boot._require_worker_python()
     cache = _safe(Path(bundle).expanduser().absolute() if bundle is not None else home / 'offline')
-    folder = _safe(cache / ('wemm-osx-64' if sys.platform == 'darwin' else 'wemm-win-amd64'))
+    folder = _safe(cache / (boot._mac_bundle() if sys.platform == 'darwin' else 'wemm-win-amd64'))
     boot._outside_workers(home, cache)
     if mode == 'cuda' and sys.platform == 'darwin':
-        raise ValueError('Intel Mac 仅支持 CPU。')
+        raise ValueError('Mac 不支持 CUDA，请使用 --auto。')
     if not prepare_only:
         boot._require_new(root)
     with ExitStack() as stack:
@@ -277,7 +347,7 @@ def _install(mode, *, offline, bundle, prepare_only):
         if mode == 'auto':
             mode = 'cuda' if sys.platform == 'win32' and boot._cuda(env) else 'cpu'
         records, conda, pins = _plan(sys.platform, mode)
-        boot._stage(mode)
+        boot._stage('apple' if boot._apple_silicon() else mode)
         all_records = records + ([lock.MICROMAMBA, *conda] if conda else [])
         with ThreadPoolExecutor(max_workers=4) as pool:
             files = dict(zip(all_records, pool.map(lambda r: boot._wheel(folder, r, offline), all_records)))

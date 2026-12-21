@@ -5,6 +5,7 @@ import errno
 import hashlib
 import os
 from pathlib import Path
+import platform
 import runpy
 import signal
 import stat
@@ -172,7 +173,14 @@ def _vision_tower():
             self.proj = nn.Parameter(torch.empty(width, 512))
 
         def forward(self, x):
-            x = self.conv1(x)
+            if x.device.type == 'mps':
+                # 时间核与步长均为 1。按帧使用同一份权重，不依赖 MPS 的 3D 卷积。
+                b, c, t, h, w = x.shape
+                frames = x.transpose(1, 2).reshape(b * t, c, h, w)
+                patches = nn.functional.conv2d(frames, self.conv1.weight.squeeze(2), stride=16)
+                x = patches.reshape(b, t, *patches.shape[1:]).transpose(1, 2)
+            else:
+                x = self.conv1(x)
             b, c, t, h, w = x.shape
             x = x.permute(0, 2, 3, 4, 1).reshape(b * t, h * w, c)
             cls = self.class_embedding.to(x.dtype) + x.new_zeros((b * t, 1, c))
@@ -263,37 +271,60 @@ def _headroom(cuda):
         raise _GPUUnavailable
 
 
+def _require_mps(tensor, torch):
+    if tensor.device.type != 'mps' or tensor.dtype != torch.float32:
+        raise ValueError('ViCLIP MPS 设备或精度异常')
+
+
 def _encode(model, pixels, device, mean, std):
     import torch
     x = torch.from_numpy(pixels).to(device).float().div_(255.).sub_(mean).div_(std)
-    features = model(x.permute(0, 4, 1, 2, 3).contiguous()).float()
+    x = x.permute(0, 4, 1, 2, 3).contiguous()
+    if device == 'mps':
+        _require_mps(x, torch)
+    features = model(x)
+    if device == 'mps':
+        _require_mps(features, torch)
+    features = features.float()
     norms = torch.linalg.vector_norm(features, dim=-1, keepdim=True)
     if tuple(features.shape) != (len(pixels), 512) or not (torch.isfinite(norms) & (norms > 0)).all():
         raise FloatingPointError
     return (features / norms).cpu().numpy().astype('<f4', copy=False)
 
 
-def _serve(model, fd, gpu, output):
+def _serve(model, fd, gpu, output, *, mps=None):
     import numpy as np
     import torch
-    device = 'cuda:0' if gpu else 'cpu'
+    if mps is not None and (gpu or fd is not None):
+        raise ValueError
+    device = 'mps' if mps is not None else 'cuda:0' if gpu else 'cpu'
     try:
         if gpu:
             _preflight()
             _check_visible(torch.cuda)
             _configure(torch.cuda)
-        model.to(device)
+        if mps is not None:
+            mps['configure_mps'](torch)
+            model.to(device=device, dtype=torch.float32)
+            for tensor in (*model.parameters(), *model.buffers()):
+                _require_mps(tensor, torch)
+        else:
+            model.to(device)
         mean = torch.tensor([.485, .456, .406], device=device)
         std = torch.tensor([.229, .224, .225], device=device)
+        if mps is not None:
+            _require_mps(mean, torch)
+            _require_mps(std, torch)
     except (RuntimeError, OSError, AttributeError, AssertionError):
         if gpu:
             raise _GPUUnavailable from None
         raise
     precision = torch.autocast('cuda', dtype=torch.bfloat16) if gpu else nullcontext()
+    sequence = 0
     with torch.inference_mode(), precision:
         while request := sys.stdin.buffer.read(1):
             n = request[0]
-            if not 1 <= n <= 4:
+            if not 1 <= n <= (1 if mps is not None else 4):
                 raise ValueError
             pixels = np.empty((n, 8, 224, 224, 3), np.uint8)
             if fd is None:
@@ -303,20 +334,31 @@ def _serve(model, fd, gpu, output):
                 raise ValueError
             if gpu:
                 _headroom(torch.cuda)
+            if mps is not None:
+                mps['check_mps'](torch)
             try:
                 vectors = _encode(model, pixels, device, mean, std)
             except RuntimeError as exc:
                 if gpu and isinstance(exc, torch.cuda.OutOfMemoryError):
                     raise _GPUUnavailable from None
                 raise
-            if gpu:
-                _headroom(torch.cuda)
-                peaks = torch.cuda.max_memory_allocated(0), torch.cuda.max_memory_reserved(0)
+            if mps is not None:
+                torch.mps.synchronize()
+                stats = mps['check_mps'](torch)
+                sequence += 1
+                # MPS 仅有同步后的采样值，绝不当作 CUDA 分配器峰值。
+                usage = tuple(stats[k] for k in ('mps_allocated_bytes', 'mps_driver_bytes', 'mps_limit_bytes'))
+                if any(type(value) is not int for value in usage):
+                    raise ValueError
+                output.write(struct.pack('<Q8sQQQQ', os.getpid(), b'MPS-F32\x01', sequence, *usage))
             else:
                 peaks = 0, 0
-            if fd is None:
-                output.write(struct.pack('<Q', os.getpid()))
-            output.write(struct.pack('<QQ', *peaks))
+                if gpu:
+                    _headroom(torch.cuda)
+                    peaks = torch.cuda.max_memory_allocated(0), torch.cuda.max_memory_reserved(0)
+                if fd is None:
+                    output.write(struct.pack('<Q', os.getpid()))
+                output.write(struct.pack('<QQ', *peaks))
             output.write(vectors.tobytes())
             output.flush()
 
@@ -330,18 +372,23 @@ def _offline(event, args):
 
 
 def _native_main():
-    global _native_lease  # 一次性进程持有到退出；包括 CUDA 清理和异常退出路径。
+    global _native_lease  # 一次性进程持有到退出；包括设备清理和异常退出路径。
     stage = 20
     try:
         parent, kind = sys.argv[1:]
         parent = int(parent)
+        arm = sys.platform == 'darwin' and platform.machine().lower() == 'arm64'
+        mps = kind == 'mps'
         if (_ROOT is None or not sys.flags.isolated or not sys.flags.dont_write_bytecode
-                or kind not in ('cpu', 'cuda') or (kind == 'cuda' and sys.platform != 'win32')):
+                or kind not in ('cpu', 'cuda', 'mps') or (kind == 'cuda' and sys.platform != 'win32')
+                or (mps and (not arm or os.environ.get('PYTORCH_ENABLE_MPS_FALLBACK', '0') != '0'))):
             raise RuntimeError
         gpu = kind == 'cuda'
         _check_visible(cpu=not gpu)
         native = runpy.run_path(str(Path(__file__).with_name('native_runtime.py')))
         native['watch_parent'](parent)
+        if arm:
+            runpy.run_path(str(Path(__file__).with_name('wemm_native.py')))['_seatbelt']()
         sys.addaudithook(_offline)
         with os.fdopen(os.dup(1), 'wb') as output:
             os.dup2(2, 1)
@@ -351,6 +398,13 @@ def _native_main():
                 if _native_lease is None:
                     raise RuntimeError
                 _preflight()
+            elif mps:
+                try:
+                    _native_lease = native['acquire_mps'](Path(_ROOT), parent, timeout=600)
+                except (native['MpsUnavailable'], TimeoutError):
+                    return 26
+                if type(_native_lease) is not int or _native_lease < 0:
+                    raise RuntimeError
             # 为不可变快照、反序列化、Torch 和四片前向预留主存。
             stage = 23
             if native['available_ram']() < 3_000_000_000:
@@ -361,7 +415,12 @@ def _native_main():
             model = _load(None, weights)
             del weights
             stage = 24
-            _serve(model, None, gpu, output)
+            try:
+                _serve(model, None, gpu, output, mps=native if mps else None)
+            except RuntimeError as exc:
+                if mps and (isinstance(exc, native['MpsUnavailable']) or native['is_mps_error'](exc)):
+                    return 26
+                raise
         return 0
     except _GPUUnavailable:
         return 21

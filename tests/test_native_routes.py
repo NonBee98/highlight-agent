@@ -241,7 +241,11 @@ class NativeUI(unittest.TestCase):
             self.assertIsNone(options['target_duration'])
 
     def test_windows_scene_and_assessment_do_not_touch_pool_or_cloud(self):
-        from highlight_agent.agent import clip_assessment, scene_highlight
+        from highlight_agent.agent import clip_assessment, scene_highlight, scene_pairs
+        # Simulate Windows routing, not the file metadata of the host OS.
+        # Linux stat_result has no Windows birth-time field.
+        from types import SimpleNamespace
+        self.enterContext(patch.object(scene_pairs, 'sys', SimpleNamespace(platform=sys.platform)))
         ui = self.editor('win32', True)
         video = str(self.root / 'local.mp4')
         Path(video).touch()

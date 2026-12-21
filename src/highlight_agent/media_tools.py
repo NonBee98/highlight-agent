@@ -1,4 +1,4 @@
-"""Verify the offline x86-64 payload supplied by portable-ffmpeg-full 0.5.0."""
+"""Verify the offline payload supplied by portable-ffmpeg-full 0.5.0."""
 from contextlib import ExitStack, contextmanager, redirect_stdout
 from functools import lru_cache
 import hashlib
@@ -25,6 +25,12 @@ _PAYLOADS = {
         'ffmpeg': 'b25689cf2211c0582d317e849912769a1f1c93904fe102c485b5364a425633d1',
         'ffprobe': 'b5df9964b0c2048318fafedcd4e3bbafbc561033cee77de8da1840685d8a9d0d',
     }),
+    # PyPI portable_ffmpeg_full-0.5.0-py3-none-macosx_12_0_arm64.whl, SHA-256
+    # c146f8c37e25f964c1333a65e27c42068e2b33b727a0ad67df8b7f523329e3b6
+    'osx-arm64': ('671856b6c592ba81', '38436f085276ba1325d82481aaa5d9818645fbfb3e4078c8938c06cdb8160512', {
+        'ffmpeg': '2e11c6f90993cdb79fff84d3f90044d28316b310e75b3e030cfc9a54f2c9d384',
+        'ffprobe': '2738aa46a7f9acbc8ab09a6715554c90f7de603171ac403726765685df6a0059',
+    }),
     # PyPI portable_ffmpeg_full-0.5.0-py3-none-win_amd64.whl, SHA-256
     # cfeb70fbde4582cef12b930ba5fa6cba10657c3bf23a1b36f0baeee089fc0c64
     'windows': ('1643a4825efd33e6', '0e9e40b1e0305c84904163de7215b9c879f9a6aa74196045a5060cd1ca093e73', {
@@ -40,21 +46,21 @@ class StartupError(Exception):
     """An actionable startup error, safe to print without disclosing paths."""
 
 
-_MAC_REQUIRED = 'Intel Mac 需要 macOS 13 及以上。'
+_MAC_REQUIRED = 'Intel Mac 需要 macOS 13 及以上，Apple Silicon 需要 macOS 15 及以上。'
 _MAC_COMPAT = r'10\.16(?:\.(?:0|[1-9][0-9]{0,2}))?'
 
 
-def _require_macos13(version: str, source: str) -> None:
+def _require_macos(version: str, source: str, minimum: int) -> None:
     if not re.fullmatch(r'[1-9][0-9]{0,2}(?:\.(?:0|[1-9][0-9]{0,2})){1,2}', version):
         raise StartupError(f'{source}未返回有效的 macOS 版本。{_MAC_REQUIRED}')
     if re.fullmatch(_MAC_COMPAT, version):
         raise StartupError(f'{source}仍返回兼容版本 {version}，无法确认实际系统版本。{_MAC_REQUIRED}')
-    if int(version.partition('.')[0]) < 13:
+    if int(version.partition('.')[0]) < minimum:
         raise StartupError(f'{source}检测到 macOS {version}。{_MAC_REQUIRED}')
 
 
 @lru_cache(maxsize=1)
-def _check_compat_macos(reported: str, run) -> None:
+def _check_compat_macos(reported: str, minimum: int, run) -> None:
     # Startup preflight and FFmpeg verification check the same host. Only a
     # successful probe is reusable; never cache a failed or inconclusive check.
     source = f'Python 报告兼容版本 {reported}，/usr/bin/sw_vers '
@@ -71,7 +77,7 @@ def _check_compat_macos(reported: str, run) -> None:
         raise StartupError(f'{source}查询失败，无法确认实际系统版本。{_MAC_REQUIRED}') from None
     if result.returncode != 0:
         raise StartupError(f'{source}查询失败，无法确认实际系统版本。{_MAC_REQUIRED}')
-    _require_macos13(output.removesuffix('\n') if isinstance(output, str) else '', source)
+    _require_macos(output.removesuffix('\n') if isinstance(output, str) else '', source, minimum)
 
 
 def media_platform() -> str:
@@ -87,8 +93,10 @@ def media_platform() -> str:
     if sys.platform == 'linux' and machine in ('x86_64', 'amd64'):
         return 'linux'
     if sys.platform == 'darwin':
-        if machine != 'x86_64':
-            raise StartupError('Mac 仅支持 Intel Mac 和 x86_64 Python。')
+        if machine not in ('x86_64', 'arm64'):
+            raise StartupError('Mac 需要 x86_64 或 arm64 Python。')
+        # The Apple Silicon OpenCV 5.1 wheel targets macOS 15.
+        minimum = 15 if machine == 'arm64' else 13
         try:
             version = platform.mac_ver()[0]
         except (OSError, ValueError, IndexError, TypeError):
@@ -96,11 +104,11 @@ def media_platform() -> str:
         if not isinstance(version, str):
             raise StartupError(f'Python 未返回有效的 macOS 版本。{_MAC_REQUIRED}')
         if re.fullmatch(_MAC_COMPAT, version):
-            _check_compat_macos(version, subprocess.run)
+            _check_compat_macos(version, minimum, subprocess.run)
         else:
-            _require_macos13(version, 'Python ')
-        return 'osx'
-    raise StartupError('此版本需要 WSL2、Linux x86-64 或 Intel Mac（macOS 13 及以上，x86_64 Python）。')
+            _require_macos(version, 'Python ', minimum)
+        return 'osx-arm64' if machine == 'arm64' else 'osx'
+    raise StartupError(f'此版本需要 Windows x64、WSL2、Linux x86-64 或 Mac。{_MAC_REQUIRED}')
 
 
 def private_dir(path: Path) -> None:
@@ -142,13 +150,17 @@ def _verified_dir(cache: Path) -> Path:
         raise StartupError(_REINSTALL)
     system = media_platform()
     cache_id, archive_sha, binaries = _PAYLOADS[system]
-    config = core.DOWNLOAD_URLS[OperatingSystems(system)][Architectures.AMD64]
+    if system == 'osx-arm64':
+        host, arch = OperatingSystems.OSX, Architectures.ARM64
+    else:
+        host, arch = OperatingSystems(system), Architectures.AMD64
+    config = core.DOWNLOAD_URLS[host][arch]
     archive = resources.files('portable_ffmpeg_full').joinpath('ffmpeg.tar.xz')
     if (config.cache_id != cache_id or config.sha256 != archive_sha or config.binary_sha256 != binaries
             or not isinstance(archive, Path) or archive.is_symlink() or not archive.is_file()
             or _sha256(archive) != archive_sha):
         raise StartupError(_REINSTALL)
-    directory = cache / f'{system}-amd64-{cache_id}'
+    directory = cache / f'{host.value}-{arch.value}-{cache_id}'
     if not os.path.lexists(directory):
         # Never call get_ffmpeg(): it can delete an incomplete cache or fall back to HTTPS.
         # Use only the preverified wheel payload; publish both tools together under the lock.

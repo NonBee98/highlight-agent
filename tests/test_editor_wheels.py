@@ -1,6 +1,7 @@
 """Validate the offline editor lock per target, without downloading packages."""
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from packaging.tags import compatible_tags, cpython_tags, mac_platforms
 from packaging.utils import parse_wheel_filename
@@ -9,6 +10,7 @@ from highlight_agent import bootstrap, editor_wheels
 
 
 class EditorWheelTests(unittest.TestCase):
+    @patch('platform.machine', new=lambda: 'x86_64')
     def test_platform_and_abi(self):
         for minor in (12, 13, 14, 15):
             for system, records in [('darwin', bootstrap._MAC), ('linux', bootstrap._LINUX)]:

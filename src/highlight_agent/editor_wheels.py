@@ -1,15 +1,71 @@
 """Additional hash-locked POSIX editor wheels. The AI workers have separate locks."""
+import platform
+import sys
 
 # Reuse pure-Python and stable-ABI wheels from the original lock. Gradio
 # needs audioop-lts from 3.13. On Intel Mac, OpenCV 4.12 requires NumPy
 # <2.3, which has no CPython 3.14+ wheel. Use the macOS 13 build of 4.11.
 _AUDIOOP = {
+    'osx-arm64': '9a13dc409f2564de15dd68be65b462ba0dde01b19663720c68c1140c782d1d75 1b/83/ea581e364ce7b0d41456fb79d6ee0ad482beda61faf0cab20cbd4c63a541/audioop_lts-0.2.2-cp313-abi3-macosx_11_0_arm64.whl',
     'linux': '51c916108c56aa6e426ce611946f901badac950ee2ddaf302b7ed35d9958970d b8/3b/e8964210b5e216e5041593b7d33e97ee65967f17c282e8510d19c666dab4/audioop_lts-0.2.2-cp313-abi3-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl',
     'darwin': '550c114a8df0aafe9a05442a1162dfc8fec37e9af1d625ae6060fed6e756f303 f8/5a/656d1c2da4b555920ce4177167bfeb8623d98765594af59702c8873f60ec/audioop_lts-0.2.2-cp313-abi3-macosx_10_13_x86_64.whl',
 }
 _MAC_OPENCV = 'a66c1b286a9de872c343ee7c3553b084244299714ebb50fbdcd76f07ebbe6c81 3b/43/68555327df94bb9b59a1fd645f63fafb0762515344d2046698762fc19d58/opencv_python_headless-4.11.0.86-cp37-abi3-macosx_13_0_x86_64.whl'
 
+# PyPI SHA-256 and paths for macOS 15 arm64. Even stable ABI wheels
+# need a different architecture; only the platform-independent lock is shared.
+_ARM_STABLE = """
+13cc54108dbbc010a15d94692319dd4184ec21cba46616f0517bf589dbdf8143 2e/34/b13c48f65a1003dfd95d7578861bd32205775f8ef63a4f152d103bcccc73/av-19.1.0-cp312-abi3-macosx_14_0_arm64.whl
+64917f32e5e92494afec745d5cdaddf0cd9a3dbb7939eeb1b223c5a5e108457e 9a/81/e58d9a7790b05d6a8cbcc542780ebef1683595b67a7be077454693d609e8/hf_xet-1.8.2-cp38-abi3-macosx_11_0_arm64.whl
+512f5c704eeedd0c550cf2daca42e4312f6d30bb047680f1563c661eb9ee7e82 a7/76/95bb6ecdb317bf839fc653d26055df7355b9290876ffebc0a8a68f0c8740/opencv_python_headless-5.1.0.95-cp37-abi3-macosx_15_0_arm64.whl
+c146f8c37e25f964c1333a65e27c42068e2b33b727a0ad67df8b7f523329e3b6 07/19/473fcb9720e08de2f18b3a4d4d50d4b048ff0d00fed978f7c1b30def70e0/portable_ffmpeg_full-0.5.0-py3-none-macosx_12_0_arm64.whl
+"""
+
 _LOCKS = {
+    ('osx-arm64', 12): """
+3975fb11f63e212b87a087e4a910187b522c6969a4989ca362d6f85f9dc36acd 34/5d/dcf82117cbb506cfe0b75a00c34f2f7e850e5d933d80c0e50e2a191f1fee/brotli-1.2.1-cp312-cp312-macosx_10_13_universal2.whl
+15673c35b3069096c060ea477e231b97239c61cf8cd108ea49c280347d80611f 9f/28/b1f7ace90a074ebe9f6ee2aa666283deefc58b5f0403e21352bd5d7b4d45/jiter-0.21.0-cp312-cp312-macosx_11_0_arm64.whl
+0930db9bdc62d22944e10b066448bb65dc9abe9112880c7cab8da54db4284d5f a2/f0/d6613774d86fbf6d145751d43c59875e47a6f9f17daee0aef173bd36d90e/markupsafe-3.0.4-cp312-cp312-macosx_11_0_arm64.whl
+a3856a97e48ed8371c680fb04120b99fbcc29f2076ebe6dc3deb34f77947c5ca 8a/92/6de34324a266b73c04ba977db5864b9016500076b26f09078a565f527d34/numpy-2.5.5-cp312-cp312-macosx_14_0_arm64.whl
+6ff2a2c67f35202f7d823753d38ad371a9b7fc297567cdfff4420e763cb9f6f8 6f/4d/9332eb96d2e379384be0f211f543835eebc81f460c9403b84abe1294c431/orjson-3.13.0-cp312-cp312-macosx_15_0_arm64.whl
+88f565b046befa51b6729a4c1e919302209cf4026ef0414264f01514842b0984 3c/09/de1a750767d6884efb0aabaed17931d547cecb121f09b0a00b2e3250b377/pandas-3.1.2-cp312-cp312-macosx_11_0_arm64.whl
+fc481f742ccda20e9ed760b8f978dff50f2a4e9bc253ac167fb0a05b0783ef52 39/4b/f2ed53d83aa44ac19599ac0a54897f867fafb95f406980d1e24083f8cbe3/pillow-13.0.0-cp312-cp312-macosx_11_0_arm64.whl
+a9bcf23628860d5a90cacdc188ee3b7d0547a38eb985214f03e7002a6ca0e558 9f/6f/4e172894c2a4ca3bacd6c5f823ea5576df25eafe7593ffeb3576895b92aa/pydantic_core-2.50.5-cp312-cp312-macosx_11_0_arm64.whl
+33484b3c959ab405a3b120f664b0d8eb6aeae302b4e3fe3eab0e558d9eac7b5c b1/7a/7f92e1d4288a0b20e2657a2438b3d1df8a07bc3c65dc16eed469a0e7bf7e/pyyaml-6.0.5-cp312-cp312-macosx_11_0_arm64.whl
+""",
+    ('osx-arm64', 13): """
+a84e0ae14d1efe782a9f143021c4e01d5ed986a140fe5070505cc5978eaf0592 f0/85/d74a573b92ba449960eb088ce87dcb61a9dc6a0c5a7ba8d104ae180e64c3/brotli-1.2.1-cp313-cp313-macosx_10_13_universal2.whl
+05c1ea7af5773b46279b49be28392263de27e0f2dd700ea068f6f609654ad6cf 94/78/a9a7af7d82c67d0c3fc1dce772b3b3c8ff9663e892ef993b6c51367bd88f/jiter-0.21.0-cp313-cp313-macosx_11_0_arm64.whl
+73e77980c7207854f00fc4e71fb1626868d5740ab4012623d55c7a99ad122a72 ca/e0/4030bea613677e333c8a2c901fd405055f657f9d06acba5b7357984b6ef7/markupsafe-3.0.4-cp313-cp313-macosx_11_0_arm64.whl
+e0cf407a83118faf0463ade48a4533982f1737c7c58aac29e08855f7d9ad2977 03/bd/a1a721ab8da5632c811caf56b7735646a440eddbbf6e57817ae1a900c9c9/numpy-2.5.5-cp313-cp313-macosx_14_0_arm64.whl
+ded33b972cffdaf4ca0ac917338ab61d2bb10d68987dbcae641c313fbfdbf499 1f/19/725d23160b2471a3f27026c55bb79af34687652d8be8f5f583cee5dcd42f/orjson-3.13.0-cp313-cp313-macosx_15_0_arm64.whl
+7993f966066ad8d33e0011bc13937205e1a679fde3dae97a2f46c712dffce375 f9/cc/1fa91d968ecf5a4f44b38dbbd1d1387138c60a0f1eee8b409c7d58999278/pandas-3.1.2-cp313-cp313-macosx_11_0_arm64.whl
+f11a3c1358bb3c68012a7b1f41b223c3db9f7bfde90b481df028cfe1c3363313 98/c8/ccede3dcc4f274b80fb49199eed1ef34ba05566c8b71976b9d1f111da2e3/pillow-13.0.0-cp313-cp313-macosx_11_0_arm64.whl
+639a51931869c0594d8723b2f529c547db1aa33dc9571d001dc205d896170c08 6f/8a/53d7448d3e0c3fd8fb30621ef493e5340d6779f80cba2d515fc81915f96e/pydantic_core-2.50.5-cp313-cp313-macosx_11_0_arm64.whl
+a4b16f83777eef76db37cc56ff6a00db7a9fd140e3b3eac8e3c10ba8bde7fe9b 8b/87/1a880870af3b20046734a240d26cef63c8233c4decbed3cdcc8d04314004/pyyaml-6.0.5-cp313-cp313-macosx_11_0_arm64.whl
+""",
+    ('osx-arm64', 14): """
+b8b2fc7901b31d5885f26521cf2d74feccdc126a272ba1d879b7545bb25468bc af/dd/641dd6072ea8c5e0ef7d1f8dc02149b4b0b77ef68fe12fc08b08320980d5/brotli-1.2.1-cp314-cp314-macosx_10_15_universal2.whl
+c60e2c890b6597cb4e7c1e38eaf9c1657ea51893c6e5fde6f873de7c7a1444e4 7c/06/ae91c608e38606f5146d52dc45ecd0556ee2c34277f77df6b3927ae7e19f/jiter-0.21.0-cp314-cp314-macosx_11_0_arm64.whl
+52704c5d36eb6dda8866493decd61111fff86244c9b1ad225ca01b9e91e5970f ad/40/e2d117b048d47282ade906fbfd92814cbee5647afc13fda88a3406039372/markupsafe-3.0.4-cp314-cp314-macosx_11_0_arm64.whl
+229743571f901a082f031f511dc4f926b4b4a714075d98b1ff2af62d836365ac 4c/e1/016c3d9c9c6e5a457d615cfbcf6bcd01a4cabde82c639776be23365186c1/numpy-2.5.5-cp314-cp314-macosx_14_0_arm64.whl
+91d933e668ff0ffe164d7c2daec36beba6d1ce7fadb71538fbe142a71f8a1e6e 22/7c/7728c5280ab5202f4891ff4b0b96e2e1dbd5520dfee53edf083c54409a64/orjson-3.13.0-cp314-cp314-macosx_15_0_arm64.whl
+042e8696c5c5b2595c2b3ff830923076d73c1bbaeed95a628b24a63072b97bd0 a1/9d/5da2e9fb93503f113cf9cf9bb9475144b671c1e356701d5daba1a41ed102/pandas-3.1.2-cp314-cp314-macosx_11_0_arm64.whl
+d9b0a2bee3f3e03e9f29057aedb807dbf1e1d96ee1b9d0f422d9db6c8583271d b5/f4/0bf6f1ac9ba7ee2ffe9914aeb410a1035a0c1a3c42f122388d7fc950bc4b/pillow-13.0.0-cp314-cp314-macosx_11_0_arm64.whl
+e8fe516a4b3b06e4ff83b9adee4a786d28a617e5fb5fe90bda49fb6f52a5ac19 5b/a6/5bc38ad74a5705bcfdf1fd4e2009a62638a45dc246e3b0fc8a86e8c9ff4b/pydantic_core-2.50.5-cp314-cp314-macosx_11_0_arm64.whl
+cc7d000b00dad317f2a7498e5a1dad502aab02e1e174e6bd209e9c7b4eaece4b 66/ec/304dd51200232a60c94fcc654368a8fa3af2b28f026f340d0121e2b801cb/pyyaml-6.0.5-cp314-cp314-macosx_11_0_arm64.whl
+""",
+    ('osx-arm64', 15): """
+eea17e3cdc6f9aecffe15fe9a9eeba8e8c049a5d347de1561eed2240cdf35a79 a2/72/85ea89c1088673a297e8b652cf0080668812144d5525db6512eadddf9d19/brotli-1.2.1-cp315-cp315-macosx_10_15_universal2.whl
+cf563677cbe2cf777e765e903ed33c5c6e6471b0a9c778c3c36f44559a627be5 ba/32/78e8e82aa9ae59c35b14bba5c3c23c4cf0da60a9017d2beb86f4d27794f6/jiter-0.21.0-cp315-cp315-macosx_11_0_arm64.whl
+ae9dcb8fbe244cb82f8a6458b455b927a03685e383d9bacf1ea5ce180b96dc97 96/24/3ec292b44064c16229e064d770b2625bd8ea941aa61f44905a9fa44942c0/markupsafe-3.0.4-cp315-cp315-macosx_11_0_arm64.whl
+d0c7c0dfabdcb7cde080b7c9ef301c7533e90110198b39965141a903c7dddcf8 84/b7/de9e6d1ffbc33cc7bcf452c7924a7953daaf06bde559b73ebef93b7f85c6/numpy-2.5.5-cp315-cp315-macosx_14_0_arm64.whl
+84d87e322e1674408f85adea63f11aa19201eba082755aec20ebc217f493bbd2 0c/97/781be8b80a33b8171b3f5acea941af47182c8b4b5827c2b7c3fea706f21c/orjson-3.13.0-cp315-cp315-macosx_15_0_arm64.whl
+9f6c7b6f2fcdc2515a4f23747ace67d95154ec5f6895f89942edbac8a04f9af0 04/1e/7de6829c9e4af9fb227e74fffdbd8349fe3a65d761a34747143b63e408c8/pandas-3.1.2-cp315-cp315-macosx_11_0_arm64.whl
+04a63720f79e22fd54d897c233a68314c50ca0603360f54ce2bd5db8f0f43782 72/f5/a6b0610f946e9b54ae888ba7ad29d6e2f8d9b11f69e212d70416b7186c09/pillow-13.0.0-cp315-cp315-macosx_11_0_arm64.whl
+e93587aaa5660536b9188686e8fe0544b577ec57d896d424b5b2118b151a6845 ac/29/2cc2423f489d4526825d2371d047de505760260462eb72d838fc5e934aca/pydantic_core-2.50.5-cp315-cp315-macosx_11_0_arm64.whl
+898692e16e960e3fc48a300f4b005b89041eb6381cfbf09a9fdfc8cdbb03daac 49/eb/bdf395a62de6a709eb2082eb20bb9def6fa3929bb5948b4d50c3381bbd0a/pyyaml-6.0.5-cp315-cp315-macosx_11_0_arm64.whl
+""",
     ('linux', 13): """
 264fd5b200f6f6170cb551a4b9fcaabf8aa846ddaefe72db4d5f49f9d3743df9 65/85/4c57c3cd2eee42878677b4943086e6b36cefc50214a5447028268045ce63/brotli-1.2.1-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
 509aab1b15f117ea350d908ed1c04d8907cb1a54e46a5668f0a03cc7aeec5570 e9/62/dd16e09a80bffcbb069a6f22ef9df857f8b29dcfc658f52ecc4d856bdb73/jiter-0.21.0-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
@@ -80,10 +136,12 @@ ed98192279dd03cf6ca5147b4a0e478c9e8665fdb1655b40a51d1139768eec2c 12/fa/0406add92
 
 
 def select(records, minor):
-    """Substitute only ABI-specific wheels, retaining the platform lock format."""
-    if minor == 12:
-        return records
+    """Select the native architecture and ABI, retaining the platform lock format."""
     system = 'darwin' if 'macosx_' in records else 'linux'
+    if system == sys.platform == 'darwin' and platform.machine().lower() == 'arm64':
+        system = 'osx-arm64'
+    elif minor == 12:
+        return records
     try:
         locked = _LOCKS[system, minor]
     except KeyError:
@@ -92,15 +150,21 @@ def select(records, minor):
     def package(row):
         return row.rsplit('/', 1)[-1].split('-', 1)[0]
 
+    if system == 'osx-arm64':
+        locked += _ARM_STABLE
     replacements = {package(row): row for row in locked.splitlines() if row}
     if system == 'darwin' and minor >= 14:
         replacements['opencv_python_headless'] = _MAC_OPENCV
-    selected = [_AUDIOOP[system]]
+    selected = [_AUDIOOP[system]] if minor >= 13 else []
     for line in records.splitlines():
         if not line:
             continue
-        entry = replacements.pop(package(line), line)
-        if '-cp312-cp312-' in entry:
+        entry = replacements.pop(package(line), None)
+        if entry is None:
+            if system == 'osx-arm64':  # Never carry over a wheel from the Intel lock.
+                raise ValueError('编辑器依赖清单不匹配。')
+            entry = line
+        if minor != 12 and '-cp312-cp312-' in entry:
             raise ValueError('缺少适用的编辑器依赖。')
         selected.append(entry)
     if replacements:

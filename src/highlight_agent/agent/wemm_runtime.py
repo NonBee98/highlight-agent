@@ -1,4 +1,4 @@
-"""本地 WeMM 的轻量客户端；仅在独立进程里加载模型和 CUDA。"""
+"""本地 WeMM 的轻量客户端；仅在独立进程里加载模型和 GPU 后端。"""
 from __future__ import annotations
 
 import base64
@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import select
 import subprocess
 import sys
@@ -36,12 +37,29 @@ class _CudaUnavailable(RuntimeError):
     """仅表示 WeMM 已明确归因的 CUDA 启动故障，不用异常正文判断能否重试。"""
 
 
+class _MpsUnavailable(RuntimeError):
+    """只接受原生 MPS 进程发回的专用设备错误，不猜测日志或普通异常。"""
+
+
 def _device_stats(stats, kind):
     from .wemm_worker import _MAX_ALLOCATOR_BYTES, _MIB
 
     cpu = kind == 'cpu'
     keys = ('total_mib', 'budget_mib', 'free_before_mib', 'free_after_mib',
             'peak_allocated_mib', 'peak_reserved_mib')
+    mps_keys = ('mps_allocated_bytes', 'mps_driver_bytes', 'mps_limit_bytes')
+    if kind == 'mps':
+        if (stats.get('device') != 'mps:0' or stats.get('dtype') != 'torch.bfloat16'
+                or any(type(stats.get(k)) is not int for k in mps_keys)
+                or any(k in stats for k in (*keys, 'allocator_fraction'))):
+            raise RuntimeError('本地 WeMM MPS 设备或内存统计无效')
+        allocated, driver, limit = (stats[k] for k in mps_keys)
+        if not (7_000_000_000 <= limit <= 8_000_000_000 and 0 < allocated < limit
+                and allocated <= driver < 9_000_000_000):
+            raise RuntimeError('本地 WeMM MPS 内存用量或预算异常')
+        return
+    if kind not in ('cpu', 'cuda') or any(k in stats for k in mps_keys):
+        raise RuntimeError('本地 WeMM 设备统计不匹配')
     fraction = stats.get('allocator_fraction')
     if (stats.get('device') != ('cpu' if cpu else 'cuda:0') or stats.get('dtype') != 'torch.bfloat16'
             or any(type(stats.get(k)) is not int or stats[k] < 0 for k in keys)
@@ -132,7 +150,7 @@ def _environment(home):
 
 
 class WeMMRuntime:
-    """每个 with 一个离线任务，仅使用 CUDA 的子进程独占 GPU 租约。"""
+    """每个 with 一个离线任务，仅 CUDA 或 MPS 子进程独占 GPU 租约。"""
 
     _name = 'WeMM'
     _result = ('text', str)
@@ -149,6 +167,7 @@ class WeMMRuntime:
         self._lease = self._tmp = self._proc = None
         self._win_worker = self._io_thread = None
         self._wemm_device = None
+        self._mps_cpu = None
         self.info = {}
         self.last_stats = {}
 
@@ -212,10 +231,17 @@ class WeMMRuntime:
                 pool.discard()
         event = self._cancel if self._cancel is not None else threading.Event()
         choice = accel.bind(event)
-        for device in accel.candidates(event, model=True):
+        candidates = accel.candidates(event, model=True)
+        for device in candidates:
             self._check()
-            if device.kind not in ('cuda', 'cpu') or (choice != 'auto' and device.key != choice):
-                raise accel.DeviceError('本地 WeMM 仅支持所选 NVIDIA 显卡或 CPU')
+            if device.kind not in ('cuda', 'mps', 'cpu') or (choice != 'auto' and device.key != choice):
+                raise accel.DeviceError('本地 WeMM 不支持所选设备')
+            if device.kind == 'mps':
+                if (not _NATIVE or _WINDOWS or sys.platform != 'darwin' or platform.machine().lower() != 'arm64'
+                        or device.index != 0 or device.uuid):
+                    raise accel.DeviceError('本地 WeMM MPS 设备绑定无效')
+                if choice == 'auto':
+                    self._mps_cpu = next((d for d in candidates if d.kind == d.key == 'cpu'), None)
             self._wemm_device = device
             mask = ''
             try:
@@ -227,6 +253,9 @@ class WeMMRuntime:
                     if not _valid_mask(mask) or mask.lower() != device.uuid.lower():
                         raise _CudaUnavailable('无法核对所选显卡身份')
                 self._start(mask)
+            except _MpsUnavailable as exc:
+                self._fallback_mps(exc)
+                return
             except _CudaUnavailable as exc:
                 if choice != 'auto' or device.kind != 'cuda':
                     raise accel.DeviceError(f'本地 WeMM 所选显卡不可用：{exc}') from exc
@@ -235,9 +264,25 @@ class WeMMRuntime:
                 self._check()
                 continue
             self._check()
-            accel.note(event, 'wemm', device)
+            accel.note(event, 'wemm', device, 'BF16' if device.kind == 'mps' else '')
             return
         raise accel.DeviceError('本地 WeMM 没有可用的所选设备')
+
+    def _fallback_mps(self, exc):
+        from . import acceleration as accel
+
+        self._check()
+        if self._mps_cpu is None:
+            raise accel.DeviceError(f'本地 WeMM 所选 MPS 不可用：{exc}') from exc
+        # 只允许自动模式使用任务开始时冻结的 CPU 候选。先退出并回收 MPS，再重验相同模型。
+        self._stop_worker()
+        self._check()
+        self._wemm_device, self._mps_cpu = self._mps_cpu, None
+        self.info, self.last_stats = {}, {}
+        self._start('')
+        self._check()
+        self.info['fallback'] = f'MPS 转 CPU：{exc}'
+        accel.note(self._cancel, 'wemm', self._wemm_device, 'MPS 不可用，已回退')
 
     def _start(self, mask):
         if mask == '' or _NATIVE:
@@ -289,7 +334,8 @@ class WeMMRuntime:
             if os.write(self._proc.stdin.fileno(), b'1') != 1:
                 raise RuntimeError('本地 WeMM 启动确认失败')
         queue = _QUEUE_TIMEOUT if _NATIVE and not self._win_warm else 0
-        timeout = _CPU_LOAD_TIMEOUT if mask == '' else _LOAD_TIMEOUT + queue
+        mps = self._wemm_device is not None and self._wemm_device.kind == 'mps'
+        timeout = _LOAD_TIMEOUT + queue if mask or mps else _CPU_LOAD_TIMEOUT
         ready = self._exchange(None, timeout)['ready']
         self._accept_ready(ready, mask)
 
@@ -306,9 +352,12 @@ class WeMMRuntime:
                     raise RuntimeError('本地 WeMM 原生快照身份无效')
                 if self._win_warm and ready.get('task_protocol') != 'win-cuda-v1':
                     raise RuntimeError('本地 WeMM 预读协议无效')
+            mps = self._wemm_device.kind == 'mps'
+            if mps and (mask or ready.get('gpu') != self._wemm_device.name):
+                raise RuntimeError('本地 WeMM MPS 显卡与所选设备不匹配')
             if (type(ready.get('pid')) is not int or ready['pid'] != self.pid
                     or ready.get('offline') != policy or ready.get('attention') != 'sdpa'
-                    or type(ready.get('gpu')) is not str or bool(ready['gpu'].strip()) != bool(mask)):
+                    or type(ready.get('gpu')) is not str or bool(ready['gpu'].strip()) != (bool(mask) or mps)):
                 raise RuntimeError('本地 WeMM 设备握手无效')
         self.info = ready
 
@@ -336,10 +385,13 @@ class WeMMRuntime:
         if not isinstance(reply, dict):
             raise RuntimeError(f'本地 {self._name} 响应格式无效')
         if 'error' in reply:
-            if (request is None and self._wemm_device is not None and self._wemm_device.kind == 'cuda'
-                    and set(reply) == {'error', 'device_error'} and reply['device_error'] == 'cuda'
-                    and type(reply['error']) is str and reply['error']):
-                raise _CudaUnavailable(reply['error'])
+            if (self._wemm_device is not None and set(reply) == {'error', 'device_error'}
+                    and reply['device_error'] == self._wemm_device.kind and type(reply['error']) is str
+                    and reply['error'].strip()):
+                if request is None and reply['device_error'] == 'cuda':
+                    raise _CudaUnavailable(reply['error'])
+                if reply['device_error'] == 'mps' and _NATIVE and sys.platform == 'darwin':
+                    raise _MpsUnavailable(reply['error'])
             raise RuntimeError(reply['error'])
         if isinstance(request, dict) and request.get('op') == 'ask_batch':
             return reply  # ask_batch 按两行一起校验，整组合法才交付。
@@ -430,11 +482,19 @@ class WeMMRuntime:
                     return result
 
     def _wemm_request(self, request):
-        # 已送入媒体的请求（含片对）一律不重放，避免同一问题跨进程重复推理。
+        # 不重放断管、超时、输入或协议错误。唯有 MPS 明确报告硬件失败且未返回结果时，
+        # 自动模式可由独立 CPU 进程完成同一条请求；此前成功的请求不重复。
         cpu = self._wemm_device is not None and self._wemm_device.kind == 'cpu'
-        reply = self._exchange(request, _CPU_ASK_TIMEOUT if cpu else _ASK_TIMEOUT)
+        try:
+            reply = self._exchange(request, _CPU_ASK_TIMEOUT if cpu else _ASK_TIMEOUT)
+        except _MpsUnavailable as exc:
+            self._fallback_mps(exc)
+            reply = self._exchange(request, _CPU_ASK_TIMEOUT)
         if self._wemm_device is not None and request.get('op') != 'ask_batch':
             _device_stats(reply['stats'], self._wemm_device.kind)
+            if (self._wemm_device.kind == 'mps'
+                    and reply['stats']['mps_limit_bytes'] != self.info['mps_limit_bytes']):
+                raise RuntimeError('本地 WeMM MPS 任务内存预算发生变化')
         return reply
 
     def ask(self, prompt, *, video=None, start=None, end=None, audio=True,
@@ -525,9 +585,11 @@ class WeMMRuntime:
                         or type(reply['score']) is not float or not math.isfinite(reply['score'])):
                     raise RuntimeError('本地 WeMM 图片比较响应无效')
                 stats = reply['stats']
+                mps = self._wemm_device is not None and self._wemm_device.kind == 'mps'
                 if (not isinstance(stats, dict) or stats.get('mode') != 'image_pair'
                         or type(stats.get('input_tokens')) is not int or not 0 < stats['input_tokens'] < 4096
-                        or type(stats.get('peak_reserved_mib')) is not int or stats['peak_reserved_mib'] < 0
+                        or (not mps and (type(stats.get('peak_reserved_mib')) is not int
+                                         or stats['peak_reserved_mib'] < 0))
                         or not _valid_pair_grid(stats.get('grid'))):
                     raise RuntimeError('本地 WeMM 图片比较统计无效')
                 self.last_stats = stats
@@ -540,7 +602,7 @@ class WeMMRuntime:
         proc, self._proc = self._proc, None
         try:
             if proc is not None:
-                # 不依赖 Python GC 或 empty_cache：退出进程归还整个 CUDA context。
+                # 不依赖 Python GC 或 empty_cache：退出进程归还整个 GPU context。
                 try:
                     if self._win_worker is not None:
                         win, self._win_worker = self._win_worker, None

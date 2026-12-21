@@ -5,6 +5,7 @@ Popen and the actual interpreter. Hold kernel handles rather than polling PIDs.
 """
 import ctypes as ct
 import os
+import platform
 from pathlib import Path
 import sys
 import threading
@@ -130,3 +131,145 @@ def acquire_gpu(root, parent_pid, timeout=600):
     except BaseException:
         _win_api('CloseHandle', wt.BOOL, wt.HANDLE)(handle)
         raise
+
+
+# /tmp is a symlink on macOS. HOME, TMPDIR and even the data root vary by
+# worker. Use the real system sticky directory and one persistent inode per uid.
+_MPS_TMP = Path('/private/tmp')
+_MPS_RESERVE = 4 << 30
+_mps_limit = 0
+
+
+class MpsUnavailable(RuntimeError):
+    """Only a hardware failure; never an isolation, input or validation error."""
+
+
+def _arm_mac():
+    return sys.platform == 'darwin' and platform.machine().lower() == 'arm64'
+
+
+def acquire_mps(root, parent_pid, timeout=600):
+    """Return a non-inheritable fd. Do not unlink/unlock before worker exit."""
+    if not _arm_mac() or not _valid(parent_pid) or parent_pid != os.getppid():
+        raise RuntimeError('无法确认 Apple GPU 请求来源。')
+    if not Path(root).is_absolute() or '..' in Path(root).parts:
+        raise ValueError('运行目录无效。')
+    import fcntl
+    import stat
+    uid = os.geteuid()
+    path = _MPS_TMP / f'.highlight-agent-mps-{uid}.lock'
+    directory = _MPS_TMP.lstat()
+    if (_MPS_TMP.resolve(strict=True) != _MPS_TMP or not stat.S_ISDIR(directory.st_mode)
+            or directory.st_uid not in (0, uid)
+            or (stat.S_IMODE(directory.st_mode) & 0o022 and not directory.st_mode & stat.S_ISVTX)):
+        raise RuntimeError('显卡锁目录异常。')
+    # Don't open a pre-planted FIFO or device even momentarily. Recheck the
+    # actual fd and its path after acquiring the lease to catch replacement.
+    try:
+        existing = path.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(existing.st_mode) or existing.st_uid != uid:
+            raise RuntimeError('显卡锁文件不安全。')
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != 0o600):
+            raise RuntimeError('显卡锁文件不安全。')
+        deadline = time.monotonic() + timeout
+        while True:
+            if os.getppid() != parent_pid:
+                raise RuntimeError('编辑器进程已退出。')
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError('等待 Apple GPU 超时。')
+                time.sleep(min(.1, remaining))
+        current = path.lstat()
+        if (not os.path.samestat(info, current) or current.st_nlink != 1
+                or current.st_uid != uid or current.st_mode != info.st_mode
+                or os.getppid() != parent_pid):
+            raise RuntimeError('显卡锁或父进程已变更。')
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def is_mps_error(exc):
+    if isinstance(exc, MpsUnavailable):
+        return True
+    if not isinstance(exc, RuntimeError):
+        return False
+    text = str(exc).lower()
+    return (text.startswith(('mps backend out of memory', 'mps out of memory',
+                             'mps backend is not available', 'mps device not found',
+                             'mps backend is not supported', 'pytorch is not linked with support for mps'))
+            or 'not currently implemented for the mps device' in text
+            or 'not implemented for the mps backend' in text
+            or (text.startswith('could not run ') and "from the 'mps' backend" in text)
+            or (('not supported on mps' in text or 'not supported for mps' in text)
+                and any(op in text for op in ('aten::', 'operator', 'conv3d', 'pool3d'))))
+
+
+def _ram_for_mps():
+    try:
+        free = available_ram() - _MPS_RESERVE
+    except (InterruptedError, TimeoutError, PermissionError):
+        raise
+    except (ImportError, OSError, RuntimeError) as exc:
+        raise MpsUnavailable('无法确认可用统一内存。') from exc
+    if free <= 0:
+        raise MpsUnavailable('统一内存余量不足。')
+    return free
+
+
+def check_mps(torch):
+    if not _arm_mac() or not _mps_limit:
+        raise MpsUnavailable('Apple GPU 未就绪。')
+    torch.mps.synchronize()
+    _ram_for_mps()
+    allocated = torch.mps.current_allocated_memory()
+    driver = torch.mps.driver_allocated_memory()
+    if (type(allocated) is not int or type(driver) is not int
+            or not 0 < allocated < _mps_limit or not allocated <= driver < 9_000_000_000):
+        raise MpsUnavailable('Apple GPU 内存超出预算。')
+    return dict(mps_allocated_bytes=allocated, mps_driver_bytes=driver, mps_limit_bytes=_mps_limit)
+
+
+def configure_mps(torch):
+    """Called only after acquiring the lease. Probe before loading weights."""
+    global _mps_limit
+    _mps_limit = 0
+    if not _arm_mac():
+        raise MpsUnavailable('MPS 需要原生 Apple Silicon。')
+    if os.environ.get('PYTORCH_ENABLE_MPS_FALLBACK', '0') not in ('', '0'):
+        raise RuntimeError('禁止隐式 MPS 算子降级。')
+    free = _ram_for_mps()
+    try:
+        if not torch.backends.mps.is_available():
+            raise MpsUnavailable('PyTorch MPS 不可用。')
+        recommended = torch.mps.recommended_max_memory()
+        # Unified memory: leave room for the OS plus driver and video buffers.
+        limit = min(8_000_000_000, recommended * 4 // 5, free)
+        if type(limit) is not int or limit < 1 << 30:
+            raise MpsUnavailable('Apple GPU 可用内存不足。')
+        torch.mps.set_per_process_memory_fraction(limit / recommended)
+        test = torch.ones((1,), device='mps')
+        if test.device.type != 'mps' or test.add(1).item() != 2:
+            raise MpsUnavailable('Apple GPU 计算验证失败。')
+        _mps_limit = limit
+        return check_mps(torch)
+    except MpsUnavailable:
+        _mps_limit = 0
+        raise
+    except (AttributeError, RuntimeError, OSError) as exc:
+        _mps_limit = 0
+        if isinstance(exc, (InterruptedError, TimeoutError, PermissionError)):
+            raise
+        raise MpsUnavailable('Apple GPU 探测失败。') from exc

@@ -73,6 +73,7 @@ class Recovery(unittest.TestCase):
     def mac(self):
         enter = self.enterContext
         enter(patch.object(sys, 'platform', 'darwin'))
+        enter(patch('platform.machine', return_value='x86_64'))
         enter(patch.object(native, 'media_platform'))
         if os.name == 'nt':
             enter(patch.object(boot, '_safe', lambda path: path))

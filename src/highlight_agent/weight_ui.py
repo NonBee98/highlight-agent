@@ -388,7 +388,7 @@ def panel(local_editor):
             progress(None, desc='正在安装 AI 组件，请勿退出编辑器…')
             mode = bootstrap.install_ai()  # Also enforces the local-cache-only flags.
             return gr.update(visible=False), (
-                f'AI 组件已安装（{escape(mode.upper())}），请重启编辑器。'), gr.skip()
+                f'AI 组件已安装（{escape(bootstrap.runtime_label(mode))}），请重启编辑器。'), gr.skip()
         except Exception as exc:
             # Never reflect pip arguments, server paths or remote errors into the page.
             return runtime_view('failed', bootstrap.safe_error(exc))

@@ -2,6 +2,7 @@
 from pathlib import Path
 import tomllib
 import unittest
+from unittest.mock import patch
 
 from packaging.requirements import Requirement
 from packaging.utils import parse_wheel_filename
@@ -36,9 +37,10 @@ class EditorDependencies(unittest.TestCase):
         metadata = tomllib.loads((Path(__file__).resolve().parents[1] / 'pyproject.toml').read_text('utf-8'))
         self.assertEqual(metadata['project']['requires-python'], '>=3.12')
         for system, machine, lock in [('win32', 'AMD64', None), ('linux', 'x86_64', bootstrap._LINUX),
-                                      ('darwin', 'x86_64', bootstrap._MAC)]:
+                                      ('darwin', 'x86_64', bootstrap._MAC),
+                                      ('darwin', 'arm64', bootstrap._MAC)]:
             for minor in (12, 13, 14, 15):
-                with self.subTest(system=system, minor=minor):
+                with self.subTest(system=system, machine=machine, minor=minor), patch('platform.machine', return_value=machine):
                     self.check_versions(system, machine, lock, minor)
 
     def check_versions(self, system, machine, lock, minor):
@@ -48,7 +50,9 @@ class EditorDependencies(unittest.TestCase):
                         if not req.marker or req.marker.evaluate(env)}
         else:
             versions = {}
-            for record in (bootstrap._COMMON + editor_wheels.select(lock, minor)).splitlines():
+            with patch('sys.platform', system):
+                records = editor_wheels.select(lock, minor)
+            for record in (bootstrap._COMMON + records).splitlines():
                 if record:
                     digest, path = record.split()
                     self.assertRegex(digest, r'^[0-9a-f]{64}$')
@@ -66,9 +70,10 @@ class EditorDependencies(unittest.TestCase):
         self.assertIn('19.0.2', deps['av'])
         self.assertNotIn('19.0.1', deps['av'])
         self.assertNotIn('20', deps['av'])
-        self.assertEqual('2.2.6' in deps['numpy'], system == 'darwin' and minor < 14)
-        self.assertEqual('5.1.0.95' in deps['opencv-python-headless'], system != 'darwin')
-        if system == 'darwin' and minor >= 14:
+        intel_mac = system == 'darwin' and machine == 'x86_64'
+        self.assertEqual('2.2.6' in deps['numpy'], intel_mac and minor < 14)
+        self.assertEqual('5.1.0.95' in deps['opencv-python-headless'], not intel_mac)
+        if intel_mac and minor >= 14:
             self.assertEqual(deps['numpy'], Requirement('numpy>=2.4.6,<3').specifier)
             self.assertEqual(deps['opencv-python-headless'], Requirement('opencv-python-headless>=4.11.0.86,<4.14').specifier)
 

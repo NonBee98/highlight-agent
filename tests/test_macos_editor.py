@@ -129,7 +129,8 @@ class DesktopEditorTest(unittest.TestCase):
     def test_intel_videotoolbox_system_pool(self):
         report = {'SPDisplaysDataType': [{'sppci_model': 'Intel UHD Graphics 630'},
                                          {'_name': 'AMD Radeon Pro 5500M'}]}
-        with patch.object(sys, 'platform', 'darwin'), patch.object(accel, '_query', return_value=json.dumps(report)):
+        with patch.object(sys, 'platform', 'darwin'), patch('platform.machine', return_value='x86_64'), \
+                patch.object(accel, '_query', return_value=json.dumps(report)):
             pool, = accel._detect(None, None)
             self.assertEqual(pool.kind, 'videotoolbox')
             self.assertIn('Intel', pool.label)

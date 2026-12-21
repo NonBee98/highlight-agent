@@ -26,11 +26,17 @@ def _run(cmd, cancel, stdout=subprocess.DEVNULL, *, encoder=None):
     return hw.run(cmd, cancel, stdout, encoder=encoder)
 
 
-def _probe(video, cancel, *, dimensions=False):
-    data = json.loads(_run([
+def probe_streams(video, cancel):
+    return json.loads(_run([
         'ffprobe', '-v', 'error', *_INPUT, '-show_entries',
-        'format=start_time,duration:stream=codec_type,time_base,sample_rate,width,height',
+        'format=start_time,duration:stream=codec_type,time_base,sample_rate,width,height,'
+        'codec_name,pix_fmt,field_order,color_range,color_transfer:stream_side_data=rotation,side_data_type',
         '-of', 'json', video], cancel, subprocess.PIPE))
+
+
+def _probe(video, cancel, *, dimensions=False, data=None):
+    if data is None:
+        data = probe_streams(video, cancel)
     fmt = data['format']
     video_stream = next(s for s in data['streams'] if s['codec_type'] == 'video')
     rate = next((int(s['sample_rate']) for s in data['streams'] if s['codec_type'] == 'audio'), None)
@@ -182,7 +188,9 @@ def render_track(video, clips, output, cancel_event):
         if os.path.lexists(output):
             raise FileExistsError
         accel.bind(cancel_event)
-        (origin, duration, unit, rate), size = _probe(video, cancel_event, dimensions=True)
+        media = (probe_streams(video, cancel_event) if accel.apple_silicon()
+                 and accel.selected(cancel_event) != 'cpu' else None)
+        (origin, duration, unit, rate), size = _probe(video, cancel_event, dimensions=True, data=media)
         spans = _spans(clips, duration)
         tail_start = Fraction(str(clips[-1]['start'])) if spans[-1][1] > duration else None
         graph, anchors, length, min_last_pts = _video_filter(spans, origin, unit, duration, tail_start)
@@ -202,7 +210,7 @@ def render_track(video, clips, output, cancel_event):
                 _check(cancel_event)
                 os.link(result, output)
 
-        hw.render(cancel_event, size, attempt)
+        hw.render(cancel_event, size, attempt, decode=hw.can_decode(media))
     except FileExistsError:
         raise FileExistsError('视频导出目标已存在') from None
     except accel.DeviceError:

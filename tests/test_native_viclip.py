@@ -53,7 +53,7 @@ else:
     w.sys = SimpleNamespace(platform='darwin', flags=sys.flags, argv=sys.argv,
                             stdin=sys.stdin, addaudithook=sys.addaudithook)
     w.runpy = SimpleNamespace(run_path=lambda path: dict(
-        watch_parent=lambda pid: int(pid), available_ram=lambda: 4_000_000_000))
+        watch_parent=lambda pid: int(pid), available_ram=lambda: 4_000_000_000, _seatbelt=lambda: None))
     w._native_snapshot = lambda: b'snapshot'
     w._load = lambda code, data: model
     sys.exit(w._main())

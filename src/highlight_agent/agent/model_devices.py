@@ -75,7 +75,7 @@ def model_devices(cancel, *, cuda_only=None):
         raise accel.DeviceError('所选推理设备不可用，请重新选择')
     result = []
     for device in candidates:
-        if device.kind == 'cpu':
+        if device.kind == 'cpu' or (device.kind == 'mps' and accel.apple_silicon()):
             if not cuda_only:
                 result.append((device, ''))
             continue

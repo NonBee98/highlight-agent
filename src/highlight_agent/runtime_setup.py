@@ -76,7 +76,8 @@ class _Attempt:
             if state != 'ready':
                 raise bootstrap.InstallError('subprocess')
         if state == 'ready':
-            label = ' ' + mode.upper() if mode else ''
+            label = bootstrap.runtime_label(mode)
+            label = ' ' + label if label else ''
             self.publish('ready', f'独立 PyTorch{label} 运行库已就绪。')
         elif state == 'incomplete' or mode is not None:
             self.publish('failed', _runtime_note('incomplete'))

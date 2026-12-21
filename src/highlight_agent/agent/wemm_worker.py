@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import ctypes
 import errno
 from functools import cache
@@ -13,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import re
 import runpy
 import signal
@@ -286,7 +287,7 @@ def _yield_when_contended(lease):
 
 def _launch_device(lock_dir=None):
     global _native_lease, _win_guard
-    # -IBu 独立脚本，不能导入应用包。先验证租约再导入任何可能初始化 CUDA 的库。
+    # -IBu 独立脚本，不能导入应用包。先验证租约再导入任何可能初始化 GPU 的库。
     if not sys.flags.isolated or not sys.flags.dont_write_bytecode:
         raise RuntimeError('必须以 -IBu 启动独立进程')
     mask = os.environ.get('CUDA_VISIBLE_DEVICES')
@@ -295,6 +296,16 @@ def _launch_device(lock_dir=None):
             raise RuntimeError('本地 WeMM 原生进程未隔离或请求了预读')
         if sys.argv[2:] == ['cpu'] and mask == ('-1' if sys.platform == 'win32' else ''):
             return 'cpu'
+        if (sys.platform == 'darwin' and sys.argv[2:] == ['mps'] and mask == ''
+                and platform.machine().lower() == 'arm64' and os.environ.get('PYTORCH_ENABLE_MPS_FALLBACK', '0') == '0'):
+            # 和 ViCLIP 等使用同一个运行根。仅由操作系统在进程退出时释放描述符。
+            try:
+                _native_lease = _shared['acquire_mps'](Path(_ROOT), int(sys.argv[1]), timeout=600)
+            except TimeoutError as exc:
+                raise _shared['MpsUnavailable']('等待 MPS 设备超时') from exc
+            if type(_native_lease) is not int or _native_lease < 0:
+                raise RuntimeError('本地 WeMM MPS 租约无效')
+            return 'mps:0'
         if sys.platform != 'win32' or sys.argv[2:] != ['cuda'] or not _valid_mask(mask):
             raise RuntimeError('本地 WeMM 原生设备绑定无效')
         if _win_warm():
@@ -317,6 +328,65 @@ def _launch_device(lock_dir=None):
         raise RuntimeError('本地 WeMM 显卡锁文件不匹配')
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     return 'cuda:0'
+
+
+def _probe_mps(torch):
+    # WeMM 原生音频投影固定 BF16；只测 FP32 加法无法覆盖音频、视频和语言塔。
+    # 不改模型源码，不以 FP16 假冒 BF16，也不允许框架自动把缺失的算子发到 CPU。
+    ops = torch.nn.functional
+    device = torch.device('mps:0')
+
+    def ones(*shape):
+        return torch.ones(shape, dtype=torch.bfloat16, device=device)
+
+    with torch.inference_mode():
+        q = ones(1, 1, 4, 64)
+        outputs = (ops.conv3d(ones(1, 3, 2, 4, 4), ones(4, 3, 2, 2, 2), stride=2),
+                   ops.conv1d(ones(1, 4, 8), ones(4, 1, 4), groups=4),
+                   ops.unfold(ones(1, 4, 1, 8), (1, 2)),
+                   ops.scaled_dot_product_attention(q, q, q, is_causal=True))
+        torch.mps.synchronize()
+        if any(x.device != device or x.dtype != torch.bfloat16 or not torch.isfinite(x).all().item()
+               for x in outputs):
+            raise RuntimeError('MPS BF16 算子输出无效')
+        return q
+
+
+class _MpsBudget:
+    def __init__(self, torch):
+        self.torch = torch
+        _shared['configure_mps'](torch)
+        try:
+            # 共享检查要求有活跃的设备分配。保留一个探测张量直到权重加载前的准入复核。
+            self._probe = _probe_mps(torch)
+            self.gpu = torch.backends.mps.get_name()
+        except (RuntimeError, TypeError, AttributeError) as exc:
+            raise _shared['MpsUnavailable']('MPS 无法运行 WeMM BF16 算子或确认设备') from exc
+        if not isinstance(self.gpu, str) or not self.gpu.strip():
+            raise _shared['MpsUnavailable']('无法确认 MPS 设备')
+
+    def begin(self):
+        # 固定 BF16 权重约 6.56 GB，预算过低时不要尝试加载再等分配失败。
+        if self.stats()['mps_limit_bytes'] < 7_000_000_000:
+            raise _shared['MpsUnavailable']('WeMM 的 MPS 统一内存预算不足')
+        self._probe = None
+
+    def stats(self):
+        # 这是即时分配量与驱动用量，不是 CUDA 的专用显存或峰值。
+        with _model_ops('mps:0'):  # 同步也可能在此处报告异步算子故障。
+            return _shared['check_mps'](self.torch)
+
+
+@contextmanager
+def _model_ops(device):
+    # 仅在张量传输与模型调用范围内识别驱动/算子错误，不能把媒体、快照或协议错误当作回退依据。
+    try:
+        yield
+    except (RuntimeError, TypeError) as exc:
+        if (str(device) == 'mps:0' and not isinstance(exc, _shared['MpsUnavailable'])
+                and _shared['is_mps_error'](exc)):
+            raise _shared['MpsUnavailable']('MPS 无法完成 WeMM 推理，请检查统一内存和算子支持') from exc
+        raise
 
 
 def _cuda_budget(torch):
@@ -352,6 +422,8 @@ def _load(*, timings=None, snapshot=None, stamps=None):
         torch.set_num_threads(min(4, os.cpu_count() or 1))
         torch.set_num_interop_threads(1)
         budget = _native['CpuBudget'](_shared['available_ram']) if _NATIVE else _CpuBudget()
+    elif device == 'mps:0':
+        budget = _MpsBudget(torch)
     else:
         budget = _cuda_budget(torch)
     setup = time.monotonic()
@@ -372,23 +444,25 @@ def _load(*, timings=None, snapshot=None, stamps=None):
         try:
             budget.begin()
         except RuntimeError as exc:
-            if device == 'cpu':
+            if device != 'cuda:0':
                 raise
             reason = str(exc) if str(exc).startswith('可用显存不足') else '所选显卡无法建立显存预算'
             raise _CudaUnavailable(reason) from exc
         # 原生音频塔的 Q-Former 和投影显式使用 BF16。CPU 版 torch 2.10 也支持
         # BF16 卷积、unfold 和 SDPA；不创建第二份 FP32 权重或混用两种精度。
         try:
-            model = AutoModelForImageTextToText.from_pretrained(
-                str(path), **local, dtype=torch.bfloat16, device_map={'': device},
-                attn_implementation='sdpa', use_safetensors=True,
-            ).eval()
+            with _model_ops(device):
+                model = AutoModelForImageTextToText.from_pretrained(
+                    str(path), **local, dtype=torch.bfloat16, device_map={'': device},
+                    attn_implementation='sdpa', use_safetensors=True,
+                ).eval()
         except RuntimeError as exc:
             if device == 'cuda:0' and ('CUDA out of memory' in str(exc) or 'CUDA error:' in str(exc)):
                 raise _CudaUnavailable('所选显卡加载失败，请检查可用显存与驱动') from exc
             raise
         if (model.device != torch.device(device) or model.dtype != torch.bfloat16
-                or any(p.device != model.device for p in model.parameters())):
+                or any(p.device != model.device or (device == 'mps:0' and p.dtype != torch.bfloat16)
+                       for p in model.parameters())):
             raise RuntimeError('本地 WeMM 实际模型设备或精度不匹配')
         if timings is not None:
             timings.update(processor_s=round(processor_ready - verified, 3),
@@ -643,10 +717,15 @@ def _ask(torch, processor, model, budget, req, *, media_cache=None):
         if length + req['max_new_tokens'] > 16384:
             raise ValueError('本地 WeMM 单次上下文过长，请缩短提示词或预切片')
         budget.begin()
-        inputs = inputs.to(device=model.device, dtype=model.dtype)
-        output = model.generate(**inputs, max_new_tokens=req['max_new_tokens'], do_sample=False,
-                                use_cache=True, disable_compile=True)
-        ids = output[0, length:]
+        with _model_ops(model.device):
+            inputs = inputs.to(device=model.device, dtype=model.dtype)
+            output = model.generate(**inputs, max_new_tokens=req['max_new_tokens'], do_sample=False,
+                                    use_cache=True, disable_compile=True)
+            ids = output[0, length:]
+            if str(model.device) == 'mps:0':
+                if output.device != model.device:
+                    raise RuntimeError('本地 WeMM 生成结果设备不匹配')
+                ids = ids.cpu()  # 显式完成 GPU 计算后才交给 CPU tokenizer。
         text = processor.tokenizer.decode(ids, skip_special_tokens=True)
     stats.update(input_tokens=length, output_tokens=len(ids), elapsed_s=round(time.monotonic() - started, 3),
                  **budget.stats())
@@ -754,9 +833,12 @@ def _compare_pair(torch, processor, model, budget, req):
                 or not 0 < shape[1] < 4096 or type(size) is not int or size <= 0 or not _valid_pair_grid(grid)):
             raise RuntimeError('本地 WeMM 图片比较上下文或图片网格无效')
         budget.begin()
-        inputs = inputs.to(device=model.device, dtype=model.dtype)
-        logits = model(**inputs, use_cache=False, logits_to_keep=1).logits
-        a, b = logits[0, -1, labels].float().tolist()
+        with _model_ops(model.device):
+            inputs = inputs.to(device=model.device, dtype=model.dtype)
+            logits = model(**inputs, use_cache=False, logits_to_keep=1).logits
+            if str(model.device) == 'mps:0' and logits.device != model.device:
+                raise RuntimeError('本地 WeMM 比较结果设备不匹配')
+            a, b = logits[0, -1, labels].float().tolist()
         if type(a) is not float or type(b) is not float or not math.isfinite(a - b):
             raise RuntimeError('本地 WeMM 图片比较返回非有限或无效分数')
     stats = dict(mode='image_pair', input_tokens=shape[1], grid=grid,
@@ -873,7 +955,8 @@ def _main():
         print(json.dumps(payload, ensure_ascii=False, allow_nan=False), file=pipe, flush=True)
 
     if _NATIVE:
-        if sys.argv[2:] not in (['cpu'], ['cuda']):
+        gpu = 'mps' if sys.platform == 'darwin' else 'cuda'
+        if sys.argv[2:] not in (['cpu'], [gpu]):
             raise RuntimeError('原生 WeMM 不使用 fork 预读')
         if sys.platform == 'win32':
             # 只有父进程取得真实解释器终止句柄后才允许占用模型或显卡。
@@ -918,7 +1001,8 @@ def _serve(send, *, snapshot=None, timings=None):
         else:
             torch, processor, model, budget = _load(timings=timings, snapshot=snapshot)
         device = str(model.device)
-        ready = dict(pid=os.getpid(), gpu=torch.cuda.get_device_name(0) if device == 'cuda:0' else '',
+        gpu = torch.cuda.get_device_name(0) if device == 'cuda:0' else budget.gpu if device == 'mps:0' else ''
+        ready = dict(pid=os.getpid(), gpu=gpu,
                      device=device, dtype=str(model.dtype), manifest_sha256=_MANIFEST,
                      prefetched=snapshot is not None, model_cache_hit=False, dependencies_pid=os.getpid(),
                      dependencies_cache_hit=False,
@@ -964,7 +1048,7 @@ def _serve(send, *, snapshot=None, timings=None):
                 if not active:
                     guard.release()
                 continue
-            if _NATIVE and device == 'cpu':
+            if _NATIVE and device in ('cpu', 'mps:0'):
                 budget.begin()  # 在解码和处理器分配工作区前也复核物理内存。
             if snapshot is not None and req == {'op': 'end'}:
                 return 0  # os._exit；只有父进程 waitpid 后才会发 reaped。
@@ -990,6 +1074,10 @@ def _serve(send, *, snapshot=None, timings=None):
         # 图片解码器和处理器的异常可能包含请求原文，不回传或写入任务日志。
         if stage == '批量生成':
             send({'error': f'本地 WeMM 批量生成失败：{type(exc).__name__}'})
+            return 1
+        if (_NATIVE and sys.argv[2:] == ['mps'] and _shared
+                and isinstance(exc, _shared['MpsUnavailable'])):
+            send({'error': str(exc), 'device_error': 'mps'})
             return 1
         if isinstance(exc, _CudaUnavailable):
             send({'error': str(exc), 'device_error': 'cuda'})
