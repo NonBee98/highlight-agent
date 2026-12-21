@@ -2,11 +2,11 @@
 
 [返回首页](../README.md) · [时间轴](editing.md) · [命令行](cli.md)
 
-编辑器需要 64 位 CPython 3.12 或更高版本。Windows 和 Linux 支持 x86-64。Intel Mac 需 macOS 13+；[M 系列 Mac（含 M5）](apple-silicon.md)需 macOS 15+ 和原生 arm64 Python。已用 M5 验证 VideoToolbox 和 WeMM 的 MPS 推理；其他芯片及配置需本机确认。
+编辑器需要 64 位 CPython 3.12 或更高版本。Windows 和 Linux 支持 x86-64。Intel Mac 需要 macOS 13 或更高版本；[Apple Silicon Mac](apple-silicon.md) 需要 macOS 15 或更高版本及原生 arm64 Python。
 
 ## 用 pip 安装或升级
 
-M5 请先按 [Mac 指南](apple-silicon.md)创建或检查独立的 Python 3.12 环境。其他平台在要使用的 Python 环境中运行。pip 从 GitHub 获取 `main` 源码，只安装编辑器和 FFmpeg，不需要 Git 或手动解压。更新前先保存项目，回到终端按 `Ctrl+C` 停止编辑器，在原环境重跑同一条命令：
+首次安装时，先[创建并激活独立环境](#还没有独立环境)。更新时，保存项目，在启动编辑器的终端按 `Ctrl+C` 停止服务，激活原来的环境。两种情况都用下面的命令安装编辑器和 FFmpeg，无需 Git 或手动解压：
 
 ```sh
 python -m pip install --upgrade --only-binary=:all: https://github.com/NonBee98/highlight-agent/archive/refs/heads/main.zip
@@ -20,13 +20,13 @@ python -m highlight_agent
 
 打开 <http://127.0.0.1:7860/>。端口被占用时，在启动命令末尾加 `--port 7861`，改用 <http://127.0.0.1:7861/>。ViCLIP 和 WeMM 还需要[本地 AI 运行库](#pytorch-和显卡)。
 
-**M5**：使用 Mac 指南创建的环境时，下文的 `python` 用 `~/.highlight-m5/bin/python -I` 替代，启动用 `~/.highlight-m5/bin/python -I -m highlight_agent`，避免 PATH 指向旧的 Intel 版。沿用原生 `~/.highlight-mac` 时，将上述路径中的 `.highlight-m5` 换成 `.highlight-mac`。已有 1.4.1 或预览版请看 [Mac 升级步骤](apple-silicon.md#安装或升级并启动)。
+如果没有激活虚拟环境，请用该环境中的 Python 完整路径替换下文的 `python`。
 
 如果用过 `install.py`，先按下表激活原 `.venv`，再执行上面的更新命令。不要从 PyPI 按同名项目安装。
 
 ### 还没有独立环境
 
-Windows、Linux 和 Intel Mac 建议使用 64 位 CPython 3.12，方便后续安装本地 AI。选一个空的工作目录，确认没有名为 `.venv` 的文件或目录，再运行 `python -m venv .venv`（也可用 `py -3.12` 或 `python3.12` 替代 `python`）。按下表激活后回到上面的安装步骤。已有兼容的虚拟环境或 Conda 环境可直接激活使用，无需删除旧环境。
+建议使用 64 位 CPython 3.12，方便后续安装本地 AI。选一个空的工作目录，确认没有名为 `.venv` 的文件或目录，再运行 `python -m venv .venv`（也可用 `py -3.12` 或 `python3.12` 替代 `python`）。按下表激活后回到上面的安装步骤。已有兼容的虚拟环境或 Conda 环境可直接激活使用，无需删除旧环境。
 
 | 系统 | 激活环境 | 不激活，直接启动 |
 | --- | --- | --- |
@@ -69,7 +69,7 @@ SYSTEM_VERSION_COMPAT=0 python -m pip --isolated install --upgrade --index-url h
 
 ## PyTorch 和显卡
 
-通过 pip 安装的编辑器不含 PyTorch 或模型权重。关闭编辑器后按平台操作。M5 用 `~/.highlight-m5/bin/python -I -m highlight_agent.bootstrap --auto`，详见 [Mac 自检步骤](apple-silicon.md#另装本地-ai可选)。
+通过 pip 安装的编辑器不含 PyTorch 或模型权重。先关闭编辑器，再按平台和 Python 版本选择安装方式。Apple Silicon 用户也可以参考[本地 AI 安装与自检](apple-silicon.md#另装本地-ai可选)。
 
 - **Windows / Linux / Apple Silicon，编辑器使用 CPython 3.12**，或 **Intel Mac，编辑器使用任意受支持版本**：在编辑器环境运行 `python -m highlight_agent.bootstrap --auto`。
 - **Windows / Linux / Apple Silicon，编辑器使用 Python 3.13 或更新版本**：受管 AI 依赖使用 `cp312-cp312` 二进制包。已有通过校验的运行库可直接复用。需要新建时，另建并激活一个 64 位 CPython 3.12 虚拟环境，依次执行以下两行。不要替换原编辑器的 Python。
