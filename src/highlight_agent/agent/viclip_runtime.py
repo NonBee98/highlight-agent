@@ -343,8 +343,8 @@ def _native_exchange(pool, proc, batch, check, worker_pid, *, sequence=None, cud
 @contextmanager
 def _prefetch(path, spans, check):
     """CPU 顺序抽取原来的八帧，和子进程的冷启动、推理重叠。只缓存已缩小的图。"""
-    # 最多 64 组 8×224×224 RGB，不增加显存，不改变分批和样本顺序。
-    slots = Queue(maxsize=64)
+    # 一组约 1.15 MiB。只预取两个窗口；传输层仍按原顺序组成四片批次。
+    slots = Queue(maxsize=2)
     stop = threading.Event()
     decode_error = None
 
@@ -651,7 +651,7 @@ def extract_centers(cleaned_path, clips, *, cancel_event=None, indices=None) -> 
                 guard = nullcontext()
                 if mask and sys.platform == 'linux':
                     guard = _lease(mask)
-                elif mask and sys.platform == 'win32' and getattr(cancel_event, 'before_viclip', None):
+                elif ((mask and sys.platform == 'win32') or mps) and getattr(cancel_event, 'before_viclip', None):
                     guard = _windows_handoff(cancel_event)
                 with guard as lease:
                     check()

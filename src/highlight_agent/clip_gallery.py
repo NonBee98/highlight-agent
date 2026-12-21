@@ -75,18 +75,25 @@ GALLERY_JS = r"""
       if (src && v.currentSrc && v.currentSrc !== src) return '';
       return src || v.currentSrc || '';
     }
+    window.NLE.matchesMedia = function (w, url) {
+      var key = w?.dataset.mediaKey;
+      if (!key) return true;
+      try { return decodeURIComponent(url).replace(/\\/g, '/').includes('/' + key + '/'); }
+      catch (_) { return false; }
+    };
     function aligned(w, v, url) {
-      if (!url || !v.readyState || v.error || v.currentSrc !== url || !w.dataset.taskId) return false;
+      if (!url || !v.readyState || v.error || v.currentSrc !== url || !w.dataset.taskId
+          || !window.NLE.matchesMedia(w, url)) return false;
       var task = w.dataset.taskId, expected = media.get(task), prior = mounted.get(w);
       if (lastTask === task && url === expected && prior === url) return true;
       // Gradio 分别替换监视器和时间轴。已知项目不能拿前一个项目尚未换掉的源来命中缓存，
       // 反向也不能把先到的新监视器画到仍挂着的旧时间轴上。
-      if (task !== lastTask && url === media.get(lastTask) && url !== expected) {
-        // 新建项目可沿用同一素材。首次遇到该项目，至少等一轮，时长冲突则继续等换源。
+      if (!w.dataset.mediaKey && task !== lastTask && url === media.get(lastTask) && url !== expected) {
+        // 无内容标识的旧页面先等一轮，时长冲突则继续等换源。
         if (expected || Math.abs(v.duration - Number(w.dataset.duration)) > .25) return false;
         if (prior !== url) { mounted.set(w, url); return false; }
       }
-      if (expected && prior === expected && expected !== url && Array.from(media.values()).includes(url)) return false;
+      if (!w.dataset.mediaKey && expected && prior === expected && expected !== url && Array.from(media.values()).includes(url)) return false;
       media.delete(task); media.set(task, url);
       if (media.size > cacheLimit) media.delete(media.keys().next().value);
       lastTask = task; mounted.set(w, url);

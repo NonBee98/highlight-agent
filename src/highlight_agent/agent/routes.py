@@ -705,6 +705,7 @@ def run_route_d(video_path, interval=0, target_clips=4, target_duration=30,
 
     agent = HighlightAgent(
         auto=auto, cancel_event=cancel_event,
+        runs_dir=getattr(cancel_event, 'runs_dir', RUNS_DIR),
         run_id=run_id or f"d_{datetime.now():%Y%m%d_%H%M%S}")
     yield from agent.run(video_path, interval=interval,
                          target_clips=target_clips,

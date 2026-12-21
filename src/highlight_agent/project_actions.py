@@ -6,10 +6,13 @@ import tempfile
 import uuid
 from urllib.parse import quote
 import gradio as gr
+from .workspace_sessions import current_page, runs_dir
+from .workspace_store import check_user_folder
+from .workspace_drafts import content_stamp
 from .agent import config, device_ui
 from .editor_sessions import _local_editor
 from .export_actions import _download_snapshot
-from .timeline_state import _active, _cur_task
+from .timeline_state import _active, _cur_task, _local_stamp
 from .timeline_view import _tracksel_upd
 
 
@@ -22,19 +25,32 @@ def _restored_workspace(ui, document, media):
     from .agent.project_state import unpack
     st, view = unpack(document, media, ui._new_task_id)
     task = _cur_task(st)
-    cached = ui.video.move_resource_to_block_cache(media["source"])
-    st["_source"].update(video=cached, restore_echo=cached, restored=True)
-    thumbnails = {}
+    st["_source"]["restored"] = True
+    thumbnails, cache = {}, {}
     for tab in st["tasks"]:
         path = tab["video_path"]
+        if not path:
+            continue
         if path not in thumbnails:
-            # 素材父目录是已校验的内容摘要，同一项目反复打开不重新抽帧。
-            cache = os.path.join(ui.RUNS_DIR, 'thumb_cache', 'saved-' + os.path.basename(os.path.dirname(path)))
-            thumbnails[path] = ui._ensure_thumb_strip(path, cache, n=30)
+            # 素材父目录是校验过的内容摘要。同名但不同内容不能复用缩略图。
+            folder = os.path.join(runs_dir(ui), 'thumb_cache', 'saved-' + os.path.basename(os.path.dirname(path)))
+            thumbnails[path] = ui._ensure_thumb_strip(path, folder, n=30)
         tab["thumbs"] = thumbnails[path]
-    timeline, movie = ui._render_task(task, st)
-    movie = cached if movie == media['source'] else ui.monitor.move_resource_to_block_cache(movie)
-    movie = ui.monitor.move_resource_to_block_cache(ui.monitor.postprocess(movie).path)
+        for key in ("input_path", "video_path", "_scene_input"):
+            original = tab.get(key)
+            if not original:
+                continue
+            if original not in cache:
+                cache[original] = ui.video.move_resource_to_block_cache(original)
+                if not _local_stamp(cache[original]):
+                    raise ValueError("项目素材缺失")
+            tab[key] = cache[original]
+        tab["_input_stamp"] = _local_stamp(tab["input_path"])
+    movie = task["video_path"]
+    if movie:
+        movie = ui.monitor.move_resource_to_block_cache(ui.monitor.postprocess(movie).path)
+        task['_preview_cache'] = (task['video_path'], movie)
+    timeline, _ = ui._render_task(task, st)
     return view, dict(state=st, timeline=timeline, movie=movie, tabs=ui._task_tabs_html(st),
                       selection=_tracksel_upd(task), info=ui._selected_info(task))
 
@@ -81,16 +97,25 @@ def commit_project(ui, text, state, stage, request: gr.Request):
                 return reply(error='工作区已变化或打开请求已过期，请重新打开。')
             ready = pending['ready']
             st = ready['state']
-            if not all(os.path.isfile(path) for path in pending['files']):
+            if not all(stamp and _local_stamp(path) == stamp for path, stamp in pending['files'].items()):
                 return reply(error='项目素材已失效，请重新打开。')
-            result = {**reply(ticket=pending['ticket']), ui.video: st['_source']['video'],
+            result = {**reply(ticket=pending['ticket']), ui.video: _cur_task(st)['input_path'],
                       ui.monitor: ready['movie'], ui.tl_state: st, ui.tl_html: ready['timeline'],
                       ui.track_sel: ready['selection'], ui.task_tabs: ready['tabs'],
                       ui.render_btn: ui._render_btn_upd(st), ui.export_btn: ui._export_btn_upd(st),
                       ui.clip_info: ready['info'], ui.agent_state: None, ui.p_state: None,
                       ui.prep_state: None, ui.assess_cursor: {}, ui.undo_push: '', ui.agent_prog: ''}
+            page = current_page()
+            if page and page.closing:
+                return reply(error='页面已关闭。')
+            if pending.get('recovery'):
+                if not page or not page.draft or not page.draft.valid(pending['recovery']):
+                    return reply(error='临时项目已失效，请重新打开。')
+                page.draft.commit(pending['recovery'], seq)
             ui._retire_source(state)
-            return result
+        if not pending.get('recovery'):
+            _clear_snapshot(seq, pending.get('baseline'))
+        return result
     except Exception:
         return reply(error='无法提交项目，请检查素材后重试。')
 
@@ -137,6 +162,7 @@ def project_action(ui, text, state, stage, request: gr.Request):
             if location is None:
                 return reply(cancelled=True)
             selected = project_folder.resolve(location, location['token'], root)
+            check_user_folder(root, selected)
             names = store.list_projects(selected)
             with ui._job_lock:
                 if stage.get('n') != seq:
@@ -147,12 +173,21 @@ def project_action(ui, text, state, stage, request: gr.Request):
         if any(key in cmd for key in ('root', 'path', 'directory')):
             return reply(error='请从系统窗口选择文件夹。')
         token = cmd.pop('folder', '')
-        root = project_folder.resolve(chosen, token, root)
+        # Recovery uses only the page ticket. A preceding picker grant neither
+        # authorizes it nor requires the picker directory to still exist.
+        root = project_folder.resolve(None if action == 'recover' else chosen, token, root)
+        check_user_folder(config.ROOT_DIR, root)
         name = cmd.get('name')
         if not isinstance(name, str) or not name.strip() or len(name) > 180:
             return reply(error="请填写有效文件名。")
         if any(ui._busy(t) for t in (state or {}).get('tasks', [])):
             return reply(error="还有处理任务未结束，请稍后再试。")
+        if action == 'recover':
+            page = current_page()
+            ticket = cmd.pop('recovery', None)
+            if (token or name != '临时项目' or not page or not page.draft or not page.draft.valid(ticket)):
+                return reply(error='临时项目已失效，请重新打开。')
+            return _prepare_project_open(ui, cmd, state, stage, root, name, seq, reply, ticket)
         if action == 'open':
             return _prepare_project_open(ui, cmd, state, stage, root, name, seq, reply)
         return _save_project_or_export(ui, cmd, state, stage, root, name, chosen, token, reply)
@@ -169,7 +204,7 @@ def project_action(ui, text, state, stage, request: gr.Request):
         return reply(error="操作失败，请检查素材是否完整、磁盘空间和目录权限。")
 
 
-def _prepare_project_open(ui, cmd, state, stage, root, name, seq, reply):
+def _prepare_project_open(ui, cmd, state, stage, root, name, seq, reply, recovery=None):
     from .agent import project_store as store
 
     if (set(cmd) != {'n', 'action', 'name', 'task_id', 'track_id', 'edl', 'kf'}
@@ -181,23 +216,49 @@ def _prepare_project_open(ui, cmd, state, stage, root, name, seq, reply):
         return reply(error='最后一次剪辑仍在同步，请稍后重新打开。')
     source = (state or {}).get('_source')
     snapshot = copy.deepcopy(state)
-    if name not in store.list_projects(root):
-        return reply(error="未找到选中的项目。")
-    document, media = store.load_project(root, name)
+    if recovery:
+        document, media = current_page().draft.load(recovery)
+    else:
+        if name not in store.list_projects(root):
+            return reply(error="未找到选中的项目。")
+        document, media = store.load_project(root, name)
     if stage.get('n') != seq:
         return {ui.project_reply: gr.skip()}
     view, ready = ui._restored_workspace(document, media)
+    baseline = None
+    if current_page() and not recovery:
+        from .agent.project_state import pack
+        baseline = content_stamp(pack(ready['state'], view)[0])
     ticket = uuid.uuid4().hex
     result = reply(view=view, saved=name, ticket=ticket,
                    duration=_cur_task(ready['state'])['duration'],
-                   url='/gradio_api/file=' + quote(ready['movie']))
+                   url='/gradio_api/file=' + quote(ready['movie']) if ready['movie'] else '')
+    files = set(media.values())
+    for tab in ready['state']['tasks']:
+        if tab['video_path']:
+            files.update((tab['input_path'], tab['video_path']))
+    if ready['movie']:
+        files.add(ready['movie'])
     with ui._job_lock:
         if stage['n'] != seq:
             return {ui.project_reply: gr.skip()}
-        stage['pending'] = dict(ticket=ticket, origin=state, source=source, snapshot=snapshot, ready=ready,
-                                files={*media.values(), ready['movie'], ready['state']['_source']['video']},
+        if recovery:
+            stage.pop('folder', None)
+        stage['pending'] = dict(ticket=ticket, recovery=recovery, baseline=baseline, origin=state, source=source,
+                                snapshot=snapshot, ready=ready,
+                                files={path: _local_stamp(path) for path in files},
                                 expires=ui.time.monotonic() + 120)
     return {**result, ui.project_stage: stage}
+
+
+def _clear_snapshot(seq, baseline):
+    page = current_page()
+    if page and page.draft:
+        try:
+            page.draft.clear(seq, baseline=baseline)
+        except (OSError, ValueError):
+            # Publishing succeeded. Do not report a failed save or retry the export.
+            gr.Warning('项目已保存或打开，但临时副本清理失败。')
 
 
 def _save_project_or_export(ui, cmd, state, stage, root, name, chosen, token, reply):
@@ -215,6 +276,7 @@ def _save_project_or_export(ui, cmd, state, stage, root, name, chosen, token, re
             return reply(error="最后一次剪辑仍在同步，请稍后重新保存。")
         document, sources = pack(state, cmd['view'])
         saved = store.save_project(root, name, document, sources)
+        _clear_snapshot(seq, content_stamp(document))
     elif action in ('edl', 'video'):
         data = {k: cmd[k] for k in ('task_id', 'track_id', 'bounds', 'n')}
         tid, path, clips, _ = _download_snapshot(json.dumps(data), state)
@@ -227,7 +289,7 @@ def _save_project_or_export(ui, cmd, state, stage, root, name, chosen, token, re
             if cancel is None:
                 return reply(error="当前项目正在处理，请稍后重试。")
             try:
-                with tempfile.TemporaryDirectory(prefix='track-export-', dir=ui.RUNS_DIR) as folder:
+                with tempfile.TemporaryDirectory(prefix='track-export-', dir=runs_dir(ui)) as folder:
                     output = os.path.join(folder, 'track.mp4')
                     ui._render_track(path, clips, output, cancel)
                     if cancel.is_set():
@@ -243,7 +305,7 @@ def _save_project_or_export(ui, cmd, state, stage, root, name, chosen, token, re
                         ui._job_finish(tid)
     elif action == 'monitor':
         path = task['video_path']
-        if not path.lower().endswith('.mp4'):
+        if not path or not path.lower().endswith('.mp4'):
             return reply(error="原视频不是 MP4，请使用「另存到其他位置」。")
         saved = store.write_export(root, name, '.mp4', path)
     else:

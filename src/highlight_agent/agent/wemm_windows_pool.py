@@ -1,10 +1,11 @@
-"""Windows UI 的单个可驱逐 CUDA 进程。只在两次已确认的任务边界之间开放推理。"""
+"""原生编辑器的单个可回收推理进程。只在两次已确认的任务边界之间开放推理。"""
 from __future__ import annotations
 
 import atexit
 from contextlib import contextmanager, nullcontext
 import json
 import os
+import sys
 from pathlib import Path
 import threading
 import time
@@ -19,12 +20,16 @@ _BOUNDARY_TIMEOUT = 15.
 
 
 def _enabled():
-    return rt._WINDOWS and os.environ.get('HIGHLIGHT_WIN_WARM') == '1'
+    if rt._WINDOWS:
+        return os.environ.get('HIGHLIGHT_WIN_WARM') == '1'
+    return (sys.platform == 'darwin' and os.environ.get('HIGHLIGHT_MAC_WARM') == '1'
+            and os.environ.get('HIGHLIGHT_LOCAL_REUSE') == '1')
 
 
 def _candidate(event):
     choice = accel.selected(event)
-    if (not _enabled() or choice == 'cpu' or not rt._ROOT
+    local = os.environ.get('HIGHLIGHT_LOCAL_REUSE') == '1'
+    if (not _enabled() or (choice == 'cpu' and not local) or not rt._ROOT
             or not rt._PYTHON.is_file() or not rt._WORKER.is_file()):
         return None
     with open_local(Path(rt._ROOT) / 'models/WeMM-Video-2B/SHA256SUMS'):
@@ -33,6 +38,14 @@ def _candidate(event):
     if not devices:
         return None
     device = devices[0]
+    if local and choice in ('auto', device.key):
+        if device.kind == 'cpu' and device.key == 'cpu':
+            return device
+        if (device.kind == 'mps' and sys.platform == 'darwin' and accel.apple_silicon()
+                and device.index == 0 and not device.uuid):
+            return device
+    if device.kind != 'cuda' or not rt._WINDOWS:
+        return None
     mask = accel.cuda_mask(device)
     if (device.kind == 'cuda' and choice in ('auto', device.key) and worker._valid_mask(mask)
             and mask.lower() == device.uuid.lower()):
@@ -84,6 +97,8 @@ class _Slot(_ManagedRuntime):
     def prepare(self):
         if self._wemm_device is None:
             self._wemm_device = _candidate(self.probe)
+            if self._wemm_device is None or self._wemm_device.kind != 'cuda':
+                return False  # CPU 和 Apple 统一内存只在用户提交任务后加载。
         with self._lock:
             self._check()
             if (self._wemm_device is None or self.choice != accel.preference()
@@ -91,7 +106,10 @@ class _Slot(_ManagedRuntime):
                 return False
             self.installation = _installation()
             # 预读绝不自动换卡或启动 CPU 模型。失败后只有真实任务能走原设备策略。
-            self._start(accel.cuda_mask(self._wemm_device))
+            if self._wemm_device.kind == 'mps' and self.choice == 'auto':
+                self._mps_cpu = next((d for d in accel.candidates(self.probe, model=True)
+                                      if d.kind == d.key == 'cpu'), None)
+            self._start(accel.cuda_mask(self._wemm_device) if self._wemm_device.kind == 'cuda' else '')
             return True
 
     def boundary(self, op):
@@ -103,7 +121,11 @@ class _Slot(_ManagedRuntime):
                 self.generation += 1
             response = self._exchange(dict(op=op, generation=self.generation), _BOUNDARY_TIMEOUT)
             stats = response['stats']
-            rt._device_stats(stats, 'cuda')
+            rt._device_stats(stats, self._wemm_device.kind)
+            if (self._wemm_device.kind == 'mps'
+                    and stats['mps_limit_bytes'] != self.info.get('mps_limit_bytes')):
+                raise RuntimeError('MPS 跨项目复用时预算发生变化')
+            self.last_stats = {}
             if (response['text'] != op or set(response) != {'text', 'stats'}
                     or any(type(stats.get(k)) is not int or stats[k] != v
                            for k, v in (('pid', self.pid), ('generation', self.generation), ('cache_size', 0)))):
@@ -123,7 +145,7 @@ class _Client:
         self.last_stats = {}
         hit = slot.generation > 1
         self.info = dict(slot.info, prefetched=slot.prefetched or hit, warm_generation=slot.generation,
-                         snapshot_pid=slot.pid, load_peak_reserved_mib=slot.info['peak_reserved_mib'],
+                         snapshot_pid=slot.pid, load_peak_reserved_mib=slot.info.get('peak_reserved_mib', 0),
                          cache_hit=hit, model_cache_hit=hit, dependencies_cache_hit=hit,
                          queue_s=round(waiting - queued, 3), prefetch_wait_s=round(activating - waiting, 3),
                          activation_s=round(time.monotonic() - activating, 3))
@@ -142,7 +164,10 @@ class _Client:
                 raise RuntimeError('本地 WeMM 运行时已关闭')
             try:
                 value = getattr(slot, method)(*args, **kwargs)
-                self.last_stats, slot.last_stats = slot.last_stats, {}
+                self.last_stats = slot.last_stats
+                # MPS 的同任务内存恢复取决于上一次成功回执。只在借用期内保留。
+                if slot._wemm_device.kind != 'mps':
+                    slot.last_stats = {}
                 if self.last_stats:  # 批量结果的统计由场景后端分别记录，不在此缓存整组。
                     self._record(self.last_stats)
                 return value
@@ -203,8 +228,12 @@ class _Pool:
         # UI 回调只登记意图，设备枚举、磁盘访问、管道 I/O 和回收均在锁外。
         with self.cv:
             choice = accel.preference()
-            if not _enabled() or choice == 'cpu':
+            if not _enabled():
                 self.discard()
+                return
+            if choice == 'cpu' or not rt._WINDOWS:
+                if self.slot is not None and self.slot.choice != choice:
+                    self.discard()
                 return
             if self.stopping or self.failed or self.handoffs or self.active is not None:
                 return
@@ -271,7 +300,7 @@ class _Pool:
                 self.cv.notify_all()
                 while not self.stopping and not slot._closed.is_set():
                     proc = slot._proc
-                    if proc is None or proc.poll() is not None:
+                    if (proc is None or proc.poll() is not None) and not slot.borrowed:
                         break
                     if slot.borrowed:
                         if slot._cancel.is_set():  # 包括调用方暂停在两次提问之间的情形。
@@ -336,6 +365,7 @@ class _Pool:
                     raise RuntimeError('本地 WeMM 预读排队超时')
                 if (not _enabled() or slot.choice != accel.selected(event)
                         or slot.ready and (time.monotonic() >= slot.expires or slot._wemm_device.key != device.key
+                                           or slot._wemm_device.kind != device.kind
                                            or slot._wemm_device.uuid.lower() != device.uuid.lower())):
                     self.discard()
                     return None

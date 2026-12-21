@@ -11,4 +11,5 @@ _PREP_SLIDERS = {
     'blur_th': (.05, .4, .01, .15), 'motion_sensitivity': (0, 1, .05, .5),
     'repeat_strength': (0, 1, .05, 0.), 'merge_threshold': (0, 1, .01, _MERGE_DEFAULT),
 }
-_PREP_CHECKS = {'use_black': True, 'use_freeze': True, 'use_blur': True, 'use_motion': False}
+_PREP_CHECKS = {'use_black': True, 'use_freeze': True, 'use_blur': True, 'use_motion': False,
+                'merge_continuity': False}

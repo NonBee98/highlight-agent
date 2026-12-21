@@ -46,10 +46,59 @@ def _validate_centers(centers, count):
     return matrix / norms
 
 
-def _links(cuts, features, seams, cap, threshold, centers, candidate_centers=None):
+def _sample_distances(rows):
+    samples = np.asarray(rows, dtype=np.float64)
+    lengths = np.linalg.norm(samples, axis=1, keepdims=True)
+    if not np.isfinite(lengths).all() or not (lengths > 0).all():
+        return None
+    samples = samples / lengths
+    distances = 1. - samples @ samples.T
+    np.fill_diagonal(distances, np.inf)  # Never count a frame as its own neighbor.
+    return samples, distances
+
+
+def _supports_continuity(left, right, edge, threshold):
+    """Recheck a weak endpoint pair using only the existing sidecar samples."""
+    if not 0 < threshold < 1 or edge < 0:
+        return False
+    # At most three frames per side. Averaging n independent noisy samples
+    # can reduce squared distance by n; don't extrapolate beyond that range.
+    budget = 1. - threshold
+    if not (2 <= len(left) <= 3 and 2 <= len(right) <= 3):
+        return False
+    if 1. - edge > min(len(left), len(right)) * budget:
+        return False
+    a, b = _sample_distances(left), _sample_distances(right)
+    if a is None or b is None:
+        return False
+    x, within_x = a
+    y, within_y = b
+    # Only the two steps touching the boundary can explain its jump. Allow
+    # half a budget for sampling jitter, never the entire threshold again.
+    if 1. - edge > max(within_x[-2, -1], within_y[0, 1]) + budget / 2:
+        return False
+    across = 1. - x @ y.T
+    # Subtract the two clips' own scatter before testing for a sustained
+    # shift. Each within-clip distance includes noise from two samples.
+    scatter_x = within_x[np.isfinite(within_x)].mean()
+    scatter_y = within_y[np.isfinite(within_y)].mean()
+    if across.mean() > (scatter_x + scatter_y) / 2 + budget:
+        return False
+    # Require a majority in BOTH directions. A single shared frame on
+    # either side must not bridge a cut. Each frame gets at most one extra
+    # budget, and only for variation supported by its own nearest neighbor.
+    limit_x = budget + np.minimum(budget, within_x.min(axis=1))
+    limit_y = budget + np.minimum(budget, within_y.min(axis=1))
+    matches = across <= np.minimum(limit_x[:, None], limit_y[None, :])
+    return (np.count_nonzero(matches.any(axis=1)) >= 2 and
+            np.count_nonzero(matches.any(axis=0)) >= 2)
+
+
+def _links(cuts, features, seams, cap, threshold, centers, candidate_centers=None, *,
+           merge_continuity=False):
     """For each end j, find the earliest start of a mergeable suffix [i, j).
 
-    Adjacent endpoints must match AND every pair of clip centers must match.
+    Adjacent edges must be supported AND every pair of clip centers must match.
     A failing pair excludes the older member and all earlier starts. Keep only
     the local window of centers, not a video-wide pairwise similarity matrix.
     """
@@ -61,7 +110,7 @@ def _links(cuts, features, seams, cap, threshold, centers, candidate_centers=Non
     window = deque()
     external = centers is not None or candidate_centers is not None
     pairs = []
-    previous = None
+    previous = previous_rows = None
     remaining = iter(sorted(seams))
     seam = next(remaining, None)
     for i, rows in enumerate(features):
@@ -76,9 +125,14 @@ def _links(cuts, features, seams, cap, threshold, centers, candidate_centers=Non
             # repair. This average is never used to admit a visual merge.
             if previous[2] is not None and current[2] is not None:
                 affinity[i] = (edge + float(previous[2] @ current[2])) / 2
-        previous = current
-        if edge is None or edge < threshold or start in seams:
+        if edge is None or start in seams:
             window.clear()
+        elif window and edge < threshold:
+            if (merge_continuity is not True or not 0 < threshold < 1 or
+                    previous[2] is None or current[2] is None or
+                    not _supports_continuity(previous_rows, rows, edge, threshold)):
+                window.clear()
+        previous, previous_rows = current, rows
         if current is None or end - start > cap or (seam is not None and seam < end):
             window.clear()
             continue
@@ -176,7 +230,7 @@ def _anchors(cuts, lower, upper, seams, affinity):
 
 
 def partition(clips, features, minimum, maximum, *, seams=(), threshold=0.93,
-              centers=None, candidate_centers=None) -> list[dict]:
+              centers=None, candidate_centers=None, merge_continuity=False) -> list[dict]:
     """Return contiguous cleaned-time clips, with 0 meaning no duration limit.
 
     Repair lengths first, then remove only visually supported cuts. The visual
@@ -184,6 +238,8 @@ def partition(clips, features, minimum, maximum, *, seams=(), threshold=0.93,
     Optional centers are a float32 (N, 512) matrix or its zero-argument loader.
     Alternatively candidate_centers(indices) returns just the requested rows
     in order. Both replace group evidence only, never first/last rows.
+    With merge_continuity, existing samples can support a weak endpoint pair;
+    the group center threshold still applies to every pair.
     """
     if candidate_centers is not None and centers is not None:
         raise ValueError('不能同时指定两组中心特征')
@@ -201,8 +257,9 @@ def partition(clips, features, minimum, maximum, *, seams=(), threshold=0.93,
     upper = _ms(maximum) if maximum > 0 else total
     upper = max(upper, _parts(total, total // lower))
     joins = {_ms(t) for t in seams}
+    review = {"merge_continuity": True} if merge_continuity is True else {}
     affinity, earliest = _links(cuts, features, joins, min(upper, _VISUAL_SPAN_MS), threshold,
-                                centers, candidate_centers)
+                                centers, candidate_centers, **review)
     anchors = _anchors(cuts, lower, upper, joins, affinity)
 
     merged = [0]

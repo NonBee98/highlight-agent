@@ -59,9 +59,15 @@ class Track:
     clips: list = field(default_factory=list)
     sel: int = -1
     undo_stack: list = field(default_factory=list)
+    frame_pins: list | None = None
+    selSet: list | None = None
+    history_limit: int | None = None
 
     def to_dict(self):
         d = asdict(self)
+        for key in ('frame_pins', 'selSet', 'history_limit'):
+            if d[key] is None:
+                del d[key]
         d["clips"] = [c.to_dict() if isinstance(c, Clip) else c
                       for c in self.clips]
         return d
@@ -72,7 +78,10 @@ class Track:
         return Track(id=d["id"], name=d["name"], kind=d["kind"],
                      clips=[Clip.from_dict(c) for c in d.get("clips", [])],
                      sel=d.get("sel", -1),
-                     undo_stack=list(d.get("undo_stack", [])))
+                     undo_stack=list(d.get("undo_stack", [])),
+                     frame_pins=list(d["frame_pins"]) if "frame_pins" in d else None,
+                     selSet=list(d["selSet"]) if "selSet" in d else None,
+                     history_limit=d.get("history_limit"))
 
 
 @dataclass
@@ -80,7 +89,7 @@ class Task:
     """一个剪辑任务 = 一组轨道 + 视频源（标签页）。"""
     id: str
     name: str
-    video_path: str
+    video_path: str | None
     tracks: list = field(default_factory=list)
     active_track: str = "source"
     track_seq: int = 0
@@ -91,9 +100,12 @@ class Task:
     compilation: "str | None" = None
     run_dir: "str | None" = None
     clips: list = field(default_factory=list)   # 最近渲染片段文件（兼容旧键）
+    input_path: str | None = None
 
     def to_dict(self):
         d = asdict(self)
+        if self.input_path is None and self.video_path:
+            d.pop("input_path")  # 旧格式 Task 不声明原片身份。
         d["tracks"] = [t.to_dict() if isinstance(t, Track) else t
                        for t in self.tracks]
         return d
@@ -101,8 +113,14 @@ class Task:
     @staticmethod
     def from_dict(d):
         d = dict(d or {})
+        tracks = [Track.from_dict(t) for t in d.get("tracks", [])]
+        if "frame_pins" in d:
+            for track in tracks:
+                if track.id == d.get("active_track", "source") and track.frame_pins is None:
+                    track.frame_pins = list(d["frame_pins"])
         return Task(id=d["id"], name=d["name"], video_path=d["video_path"],
-                    tracks=[Track.from_dict(t) for t in d.get("tracks", [])],
+                    input_path=d.get("input_path"),
+                    tracks=tracks,
                     active_track=d.get("active_track", "source"),
                     track_seq=d.get("track_seq", 0),
                     duration=d.get("duration", 0.0), fps=d.get("fps", 25.0),
@@ -113,59 +131,44 @@ class Task:
                     clips=d.get("clips") or [])
 
 
-def _sanitize_user_edl(ui, text, duration, prev=None):
+def _sanitize_user_edl(ui, text, duration, prev=None, *, fps=25.0):
+    """整轨更新：空数组表示主动清空，任何非法成员都必须拒绝整次写入。"""
     try:
         data = json.loads(text)
-    except (TypeError, json.JSONDecodeError):
+        if (not isinstance(data, list) or len(data) > max(500, len(prev or []))
+                or type(duration) not in (int, float) or not math.isfinite(duration)
+                or type(fps) not in (int, float) or not math.isfinite(fps) or fps <= 0):
+            return None
+    except (TypeError, ValueError, OverflowError, RecursionError):
         return None
-    if not isinstance(data, list) or len(data) > max(500, len(prev or [])):
-        return None
-    # 增删相邻片会改变下标。舍入前按原始剪点找服务端切片，不能从浏览器
-    # 回填评分、来源等元数据，也不能把已有的高帧率短片当成新片过滤掉。
+    # 仅从服务端按原始剪点复用元数据，保留已有短片和工程允许的精确尾点。
     originals = {(c["start"], c["end"]): c for c in prev or []}
-    # 合并、拆片和单边修剪不能把原始帧界重新舍入至毫秒。
-    edges = {t for pair in originals for t in pair}
-    frame = 1 / 24.0
-    out = []
+    tails = {end for _, end in originals if duration < end <= duration + .001}
+    clean = []
+    last = 0.
     for item in data:
         if not isinstance(item, dict):
+            return None
+        s, e = item.get('start'), item.get('end')
+        if (type(s) not in (float, int) or type(e) not in (float, int)
+                or not last <= s < e or s >= duration or not (e <= duration or e in tails)):
+            return None
+        last = e
+        if (s, e) in originals:
+            clean.append(dict(originals[s, e]))
             continue
-        try:
-            s, e = float(item["start"]), float(item["end"])
-        except (KeyError, TypeError, ValueError, OverflowError):
-            continue
-        if not math.isfinite(s) or not math.isfinite(e):
-            continue
-        if (s, e) in originals and 0 <= s < e <= duration + .001:
-            out.append((s, True, originals[s, e]))
-            continue
-        s, e = max(0., s), min(e, duration)
-        if e - s < frame:
-            continue
+        # 与菜单一致按当前素材的一帧校验；容差仅用于浮点相减，绝不重写端点。
+        if e - s < 1 / fps - 1e-9:
+            return None
         scores = None if item.get("scores", {}) is None else {d: 0 for d in DIMENSIONS}
         if ui.SCENE_LAB and prev:
             notes = [_manual_note(old) for old in prev if old['start'] < e and s < old['end']]
             if notes:
                 item = dict(item, reason='\n'.join(dict.fromkeys(n for n in notes if n)))
-        out.append((s, False, {
-            "start": s if s in edges else round(s, 3), "end": e if e in edges else round(e, 3),
-            "title": str(item.get("title") or f"镜头{len(out) + 1}"),
-            "reason": str(item.get("reason") or ""), "scores": scores}))
-    clean = []
-    for _, unchanged, c in sorted(out, key=lambda row: row[0]):
-        if unchanged:
-            if clean and clean[-1]["end"] > c["start"]:
-                if (clean[-1]["start"], clean[-1]["end"]) in originals:
-                    return None
-                clean[-1]["end"] = c["start"]
-                if clean[-1]["end"] - clean[-1]["start"] < frame:
-                    clean.pop()
-            clean.append(dict(c))
-            continue
-        if clean and c["start"] < clean[-1]["end"]:
-            c["start"] = clean[-1]["end"]
-        if c["end"] - c["start"] >= frame:
-            clean.append(Clip.from_dict(c).to_dict())
+        clean.append(Clip.from_dict({
+            "start": s, "end": e,
+            "title": str(item.get("title") or f"镜头{len(clean) + 1}"),
+            "reason": str(item.get("reason") or ""), "scores": scores}).to_dict())
     return clean
 
 
@@ -231,8 +234,18 @@ def _cur_task(state):
     return tasks[0] if tasks else None
 
 
+def _input_path(task):
+    if not task:
+        return None
+    if 'input_path' in task:
+        return task['input_path']
+    return task.get('_scene_input') or task.get('video_path')
+
+
 def _edit_state(ui, state):
-    if state.get("_source", {}).get("uploading") or any(ui._busy(t) for t in state.get("tasks", [])):
+    # 多源工作区只有一个活对象。后台写入的是发起页，不以当时的整棵快照替换前台。
+    source = state.get("_source", {})
+    if source.get("workspace") or source.get("uploading") or any(ui._busy(t) for t in state.get("tasks", [])):
         return state
     return dict(state)
 
@@ -263,7 +276,7 @@ def _set_selection(track, payload):
 def _matches_track(task, payload, assess_cursor=None):
     # 兼容无标识的旧版桥；新桥必须同时匹配项目和轨道，不能把迟到事件写进当前轨。
     if "task_id" not in payload and "track_id" not in payload:
-        return True
+        return "input_path" not in task
     # 评估、手编、撤销和时间轴写入共享轨道水位，较早发出的事件不能覆盖新内容。
     if assess_cursor and type(payload.get("n")) is int:
         committed = assess_cursor.get((task["id"], _active(task)["id"]))
@@ -283,22 +296,27 @@ def _tracks_undo_msg(ui, before_task, after_task):
     before = before_task["tracks"]
     after = after_task["tracks"]
     changed, = {t["id"] for t in before} ^ {t["id"] for t in after}
-    # 撤销必须从 after 所在轨发起；恢复必须从 before 所在轨发起。
+    # 只保留可恢复的轨道信息，不能把旧 Python 栈递归塞到浏览器双栈中。
+    def rows(task):
+        return [{k: v for k, v in t.items() if k != "undo_stack"} for t in task["tracks"]]
+
     def snapshot(target, origin):
+        # 删除前置条件由回放端从另一侧取，双栈不再复制一整条轨。
         return {"task_id": target["id"], "track_id": origin["active_track"],
-                "changed_id": changed, "tracks": target["tracks"],
+                "changed_id": changed, "tracks": rows(target),
                 "active_track": target["active_track"]}
 
     snap = {"kind": "tracks", "task_id": after_task["id"],
             "track_id": after_task["active_track"],
             "before": snapshot(before_task, after_task),
             "after": snapshot(after_task, before_task)}
-    return json.dumps({"nonce": ui.time.time_ns(), "snap": snap}, ensure_ascii=False)
+    return json.dumps({"nonce": ui.time.time_ns(), "snap": snap}, ensure_ascii=False, separators=(",", ":"))
 
 
 def _edl_undo_msg(ui, task, clips, previous=None, *, kept_pts=None):
     previous = previous or {}
     snap = {"task_id": task["id"], "track_id": task["active_track"],
+            "restore_kf": kept_pts is not None,
             "edl": clips, "kf": (task.get("kept_pts") or []) if kept_pts is None else kept_pts,
             "sel": _selection(previous) if previous else -1, "selSet": previous.get("selSet") or []}
     return json.dumps({"nonce": ui.time.time_ns(), "snap": snap}, ensure_ascii=False)
@@ -355,6 +373,8 @@ def _scene_basis(task):
     if not timing and (prior or '_scene_input' in task):
         return None
     orig = task.get('_scene_input') if timing else video
+    if 'input_path' in task and orig != task['input_path']:
+        return None
     if not orig or (timing and orig == video and (
             timing['seams'] or timing['good_intervals'] != [[0, timing['orig_duration']]])):
         return None
@@ -374,7 +394,7 @@ def _scene_basis(task):
 def _scene_can_recut(task, media, timing):
     prior = task.get('_scene_timing')
     if not (prior or task.get('track_seq') or task.get('kept_pts') or 'frame_pins' in task or any(
-            t['kind'] != 'source' or t['clips'] or t.get('undo_stack') or t.get('history_limit')
+            t['kind'] != 'source' or t['clips'] or 'frame_pins' in t or t.get('undo_stack') or t.get('history_limit')
             for t in task['tracks'])):
         return True
     if task['duration'] != media['duration'] or task['fps'] != media['fps']:

@@ -22,18 +22,39 @@ class _CpuBudget:
         import resource
         # 原始 BF16 分片约 6.12 GiB；封存的 memfd 写入本身不计入地址空间。
         # 先为它和运行库留足可用内存，再限制映射、临时张量和缓存，不抬高已有上限。
-        self._require_ram(8)
+        free = self._require_ram(8)
         base = int(Path('/proc/self/statm').read_text().split()[0]) * os.sysconf('SC_PAGE_SIZE')
         soft, hard = resource.getrlimit(resource.RLIMIT_AS)
-        cap = base + 16 * _GIB
+        # RLIMIT_AS 包括权重映射和线程栈；不要把地址空间当成 RSS。
+        # 按当前可用量和映射开销收紧，保留外部更严格的资源限制。
+        cap = base + free - max(_GIB, free // 8) + 7 * _GIB
         if soft == resource.RLIM_INFINITY or soft > cap:
             resource.setrlimit(resource.RLIMIT_AS, (cap, hard))
 
     @staticmethod
     def _require_ram(gib):
-        for line in Path('/proc/meminfo').read_text().splitlines():
-            if line.startswith('MemAvailable:') and int(line.split()[1]) * 1024 < gib * _GIB:
-                raise RuntimeError(f'本地 WeMM CPU 此阶段至少需要 {gib} GiB 可用内存，请释放内存后重试')
+        info = Path('/proc/meminfo').read_text().splitlines()
+        free = next((int(line.split()[1]) * 1024 for line in info if line.startswith('MemAvailable:')), 0)
+        # 容器中 /proc/meminfo 可能显示宿主数据；只读本进程所属层级的上限。
+        root = Path('/sys/fs/cgroup')
+        try:
+            entry = next((s[3:] for s in Path('/proc/self/cgroup').read_text().splitlines()
+                          if s.startswith('0::/')), '/')
+            folder = root if '..' in Path(entry).parts else root / entry.lstrip('/')
+            while folder.is_relative_to(root):
+                try:
+                    limit = (folder / 'memory.max').read_text().strip()
+                    if limit != 'max':
+                        used = int((folder / 'memory.current').read_text())
+                        free = min(free, max(0, int(limit) - used))
+                except FileNotFoundError:
+                    pass
+                folder = folder.parent
+        except (OSError, ValueError) as exc:
+            raise RuntimeError('无法核对容器内存预算') from exc
+        if free < gib * _GIB:
+            raise RuntimeError(f'本地 WeMM CPU 此阶段至少需要 {gib} GiB 可用内存，请释放内存后重试')
+        return free
 
     def begin(self):
         self._require_ram(1)  # 快照已在内存中；每次前向前复核临时张量余量。

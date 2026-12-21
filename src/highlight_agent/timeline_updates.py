@@ -9,6 +9,7 @@ from .timeline_state import (
     Task,
     _active,
     _cur_task,
+    _input_path,
     _mark_track_write,
     _matches_track,
     _new_edit_track,
@@ -29,6 +30,7 @@ def _tl_update(ui, edl, clips, src, run_dir=None, kept_pts=None,
     edl = _norm_clips(edl, default_source=default_source)
     history = {}
     if strict_target or (state and state.get("tasks")):
+        # 长任务提交前必须保留独立候选，不能提前改掉资源锁持有者核对的原轨。
         state = dict(state or {})
         # target_task_id（异步落点锁）：结果写进指定标签，不改激活态，
         task = None
@@ -36,6 +38,8 @@ def _tl_update(ui, edl, clips, src, run_dir=None, kept_pts=None,
             task = next((t for t in state.get("tasks", [])
                          if t.get("id") == target_task_id), None)
         # 探测和缩略图都可能耗时。严格落点在最后一次耗时操作后检查，不回退到当前轨。
+        if target_task_id and not task:
+            raise RuntimeError("原项目已失效，未写入处理结果")
         if strict_target and (not task or not any(
                 t["id"] == target_track_id for t in task["tracks"])):
             raise RuntimeError("原项目或轨道已失效，未写入处理结果")
@@ -43,6 +47,8 @@ def _tl_update(ui, edl, clips, src, run_dir=None, kept_pts=None,
                                        or not scene_ui.matches(task, _active(task), scene_prep)):
             raise ValueError(scene_ui.PREP_REQUIRED)
         task = dict(task or _cur_task(state))
+        if "input_path" in task and (not src or src not in (task["video_path"], _input_path(task))):
+            raise RuntimeError("项目素材已变化，未写入处理结果")
         tracks = [dict(t) for t in task["tracks"]]
         if target_track_id in [t.get("id") for t in tracks]:
             task["active_track"] = target_track_id
@@ -66,7 +72,9 @@ def _tl_update(ui, edl, clips, src, run_dir=None, kept_pts=None,
                 tracks = [act if t["id"] == act["id"] else t for t in tracks]
             task["active_track"] = act["id"]
             if previous["clips"] != edl or (task.get("kept_pts") or []) != kept_pts:
-                history["undo_push"] = ui._edl_undo_msg(task, previous["clips"], previous)
+                history["undo_push"] = ui._edl_undo_msg(
+                    task, previous["clips"], previous,
+                    kept_pts=(task.get("kept_pts") or []) if (task.get("kept_pts") or []) != kept_pts else None)
                 act["history_limit"] = max(previous.get("history_limit", 0), len(previous["clips"]), len(edl))
                 task["compilation"] = None
         task.update({"tracks": tracks, "duration": duration, "fps": fps,
@@ -79,7 +87,7 @@ def _tl_update(ui, edl, clips, src, run_dir=None, kept_pts=None,
         state = _replace_task(state, task)
     else:
         state = dict(state or {})
-        task = Task(id=ui._new_task_id(state), name="项目1", video_path=src,
+        task = Task(id=ui._new_task_id(state), name="项目1", video_path=src, input_path=src,
                     tracks=[_source_track()], duration=duration, fps=fps,
                     kept_pts=kept_pts, thumbs=thumbs, compilation=compilation,
                     run_dir=run_dir, clips=clips or []).to_dict()
@@ -121,19 +129,34 @@ def _timeline_media(ui, state, target_task_id, scene_prep, edl, src, run_dir, ke
     return duration, fps, kept_pts, thumbs
 
 
-def on_kf_edit(ui, text, state):
+def _edit_matches(task, payload, cursor):
+    if (not _matches_track(task, payload, cursor)
+            or ('n' in payload and (type(payload['n']) is not int or not 0 < payload['n'] < 2**53))):
+        return False
+    if 'base' not in payload:
+        return True
+    base = payload['base']
+    return (base == [[c['start'], c['end']] for c in _active(task)['clips']]
+            and all(type(t) in (int, float) for pair in base for t in pair))
+
+
+def on_kf_edit(ui, text, state, assess_cursor=None):
     task = _cur_task(state)
     if not task or ui._busy(task):
         return {"tl_state": gr.update(), "tl_html": gr.update(),
                 "clip_info": gr.update()}
     dur = task.get("duration") or 0.0
     fps = task.get("fps") or 25.0
+    request = {}
     try:
         payload = json.loads(text)
         if isinstance(payload, dict):
-            if not _matches_track(task, payload):
+            request = payload
+            if not _edit_matches(task, payload, assess_cursor):
                 return {"tl_state": gr.update(), "tl_html": gr.update()}
             payload = payload.get("kf")
+        elif "input_path" in task:
+            return {"tl_state": gr.skip(), "tl_html": gr.skip()}
         pts = [float(x) for x in payload]
     except (TypeError, json.JSONDecodeError, ValueError):
         return {"clip_info": gr.update(value="⚠️ 关键帧数据无效，已忽略",
@@ -144,6 +167,7 @@ def on_kf_edit(ui, text, state):
             value="⚠️ 关键帧至少保留 2 个，已忽略本次删除", visible=True)}
     state = ui._edit_state(state)
     task = dict(task)
+    _mark_track_write(request, assess_cursor)
     task["kept_pts"] = pts
     act = _active(task)
     if act["kind"] == "edit":
@@ -194,9 +218,11 @@ def on_tl_sync(ui, text, state, assess_cursor=None):
     act = _active(task)
     try:
         payload = json.loads(text)
-        if not isinstance(payload, dict) or not _matches_track(task, payload, assess_cursor):
+        if not isinstance(payload, dict) or not _edit_matches(task, payload, assess_cursor):
             return {"tl_state": gr.update(), "tl_html": gr.update()}
         new_edl = _history_clips(payload["edl"], dur, max(500, act.get("history_limit", 0)))
+        if type(payload.get('restore_kf', True)) is not bool:
+            raise ValueError("非法关键帧操作")
         pts = payload.get("kf", task.get("kept_pts") or [])
         if not isinstance(pts, list) or not all(type(p) in (int, float) and math.isfinite(p)
                                                and 0 <= p <= dur + .001 for p in pts):
@@ -205,7 +231,7 @@ def on_tl_sync(ui, text, state, assess_cursor=None):
         return {"tl_state": gr.skip(), "tl_html": gr.skip(),
                 "clip_info": gr.update(value="⚠️ 撤销数据无效，已忽略", visible=True)}
     state = ui._edit_state(state)
-    task = dict(task, kept_pts=pts)
+    task = dict(task, kept_pts=pts) if payload.get("restore_kf", True) else dict(task)
     if act["kind"] == "edit":
         tracks = [dict(t) for t in task["tracks"]]
         for t in tracks:
@@ -236,18 +262,20 @@ def on_tl_edit(ui, text, state, assess_cursor=None):
     act = _active(task)
     try:
         payload = json.loads(text)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         payload = None
     if isinstance(payload, dict):
-        if not _matches_track(task, payload, assess_cursor):
+        if not _edit_matches(task, payload, assess_cursor):
             return {"tl_state": gr.update(), "tl_html": gr.update()}
         text = json.dumps(payload.get("edl"), ensure_ascii=False)
     else:
+        if "input_path" in task:
+            return {"tl_state": gr.skip(), "tl_html": gr.skip()}
         payload = {}
-    new = ui._sanitize_user_edl(text, dur, act["clips"])
+    new = ui._sanitize_user_edl(text, dur, act["clips"], fps=task.get("fps", 25.0))
     if new is None:
         return {"clip_info": "⚠️ 时间轴数据无效，已忽略本次编辑",
-                "tl_state": state, "render_btn": gr.update(),
+                "tl_state": gr.skip(), "render_btn": gr.update(),
                 "export_btn": gr.update()}
 
     sel_new = -1
@@ -261,13 +289,14 @@ def on_tl_edit(ui, text, state, assess_cursor=None):
     task = dict(task)
     tracks = [dict(t) for t in task["tracks"]]
     if act["kind"] == "source":
-        if not new:
+        if not new or len(tracks) >= 256:
             return {"tl_state": gr.update(), "tl_html": gr.update(),
                     "clip_info": gr.update(), "track_sel": gr.update(),
                     "render_btn": gr.update(), "export_btn": gr.update()}
         new_track = _new_edit_track(task, new)
         _set_selection(new_track, {"sel": sel_new, **payload})
         tracks.append(new_track)
+        _mark_track_write(payload, assess_cursor)
         task.update({"tracks": tracks,
                      "active_track": tracks[-1]["id"]})
         state = _replace_task(state, task)
@@ -278,8 +307,9 @@ def on_tl_edit(ui, text, state, assess_cursor=None):
                 "undo_push": ui._edl_undo_msg(task, []), **ui._btns_upd(state)}
     for t in tracks:
         if t["id"] == act["id"]:
-            t["undo_stack"] = t.get("undo_stack", [])[-49:] + [
-                json.dumps(t["clips"], ensure_ascii=False)]
+            if new != t["clips"]:
+                t["undo_stack"] = t.get("undo_stack", [])[-49:] + [
+                    json.dumps(t["clips"], ensure_ascii=False)]
             t["clips"] = new
             _set_selection(t, {"sel": sel_new, **payload})
     task["tracks"] = tracks
@@ -288,6 +318,9 @@ def on_tl_edit(ui, text, state, assess_cursor=None):
     _mark_track_write(payload, assess_cursor)
     state = _replace_task(state, task)
     tl_html, _ = ui._render_task(task, state)
+    # 回执和时间轴可分批到达。只在本次编辑的 HTML 上标识序号，不写入工程或历史。
+    if 'n' in payload:
+        tl_html = tl_html.replace('data-render=', f"data-edit-n='{payload['n']}' data-render=", 1)
     return {"tl_state": state, "tl_html": tl_html,
             "clip_info": ui._selected_info(task), **ui._btns_upd(state)}
 

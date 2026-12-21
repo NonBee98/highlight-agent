@@ -82,11 +82,13 @@ def make_overview(video, clips, output, *, cancel_event=None):
         if not src.streams.video:
             raise ValueError('净片缺少视频轨道')
         stream = src.streams.video[0]
+        stream.codec_context.thread_count = 2
         origin = Fraction(src.start_time or 0, av.time_base)
         with Path(output).open('xb') as dest, av.open(dest, 'w', format='mp4') as out:
             # 从像素重建，不携带文件名、字幕、元数据或其它流；避免二次有损压缩。
             preview = out.add_stream('libx264rgb', rate=2, options={'crf': '0', 'preset': 'ultrafast'})
             codec = preview.codec_context
+            codec.thread_count = 2
             codec.pix_fmt = 'rgb24'
             for i, clip in enumerate(clips):
                 _check(cancel_event)
@@ -125,6 +127,8 @@ def _prompt(prompt, ids, stage, mode):
 
 # 只取 worker 的媒体和运行指标，不序列化客户端、请求头、响应对象或异常正文。
 _METRICS = frozenset('''start end has_audio pts audio_samples decoded_samples audio_rms audio_tokens
+    source_has_audio outside_audio_stream sampled_windows media_windows evidence_seconds
+    audio_window_samples audio_ranges audio_valid_bits
     grid pixel_range input_tokens output_tokens elapsed_s total_mib budget_mib allocator_fraction
     free_before_mib free_after_mib peak_allocated_mib peak_reserved_mib'''.split())
 _THOUGHT_TAG = r'(?:think(?:ing)?|thoughts?|analysis|reasoning)'
@@ -233,6 +237,9 @@ def _validate_media(row):
             raise RuntimeError('总览未按每片两帧送入模型')
     else:
         row['source_pts'] = [pts]
+        if row['mode'] == 'wemm':
+            from .wemm_inputs import evidence_prompt
+            row['prompt'] = evidence_prompt(row['prompt'], row['stats'])
         start, end = row['ranges'][0]
         if (not isinstance(pts, list) or not 4 <= len(pts) <= _CLIP_FRAMES
                 or not all(type(t) in (int, float) and start <= t < end for t in pts)
@@ -379,7 +386,9 @@ def _invoke(client, video, selected, row, folder, tag, cancel):
         row['stats'] = _stats(client)
     else:
         if selected:
+            from .wemm_inputs import evidence_prompt
             images = _cloud_images(request, row, folder, cancel)
+            row['prompt'] = prompt = evidence_prompt(prompt, row['stats'])
             _check(cancel)
             raw = client._chat_vision(prompt, images, tag=tag, max_tokens=tokens)
         else:
@@ -538,7 +547,8 @@ def _run_logged_scene(clips, by_id, video, root, client, compare, log, mode, wem
     if compare is not None:
         options['compare'] = compare
     count = 0
-    failed = False
+    failed = sampled = False
+    recent = {}
     batch_method = _batch_method(client) if mode == 'wemm' and wemm_batch is True else None
 
     def request_row(prompt, ids, stage, max_new_tokens):
@@ -555,6 +565,22 @@ def _run_logged_scene(clips, by_id, video, root, client, compare, log, mode, wem
                     prompt=_prompt(prompt, ids, stage, mode), max_new_tokens=max_new_tokens,
                     source_pts=[], answer='', stats={})
 
+    def verify_evidence(row):
+        nonlocal sampled
+        if row['stage'] != 2:
+            return
+        idx, = row['ids']
+        stats = row['stats']
+        sampled = sampled or stats.get('sampled_windows') is True
+        # 每次只交错处理同一对片。包括合批预检后转逐条、单独补问和缓存未命中。
+        fingerprint = tuple(stats.get(k) for k in ('pts', 'media_windows', 'has_audio', 'audio_window_samples',
+                                                    'audio_ranges', 'audio_valid_bits', 'audio_rms'))
+        if idx in recent and recent[idx] != fingerprint:
+            raise RuntimeError('同一切片两次问答的媒体证据不一致，保留原轨道')
+        if idx not in recent and len(recent) == 2:
+            del recent[next(iter(recent))]
+        recent[idx] = fingerprint
+
     def invoke(rows):
         nonlocal count, failed
         started = time.monotonic()
@@ -564,12 +590,17 @@ def _run_logged_scene(clips, by_id, video, root, client, compare, log, mode, wem
             if len(rows) == 2:
                 answers = _invoke_batch(batch_method, video, rows, cancel_event)
                 declined = answers is None
+                if not declined:
+                    for row in rows:
+                        verify_evidence(row)
                 return answers
             row, = rows
             selected = [by_id[i] for i in row['ids']]
             with tempfile.TemporaryDirectory(dir=root) as tmp:
-                return _invoke(client, video, selected, row, Path(tmp),
-                               f"scene_{row['stage']}_{count+1:04d}", cancel_event)
+                answer = _invoke(client, video, selected, row, Path(tmp),
+                                 f"scene_{row['stage']}_{count+1:04d}", cancel_event)
+            verify_evidence(row)
+            return answer
         except BaseException as exc:
             failed = True
             for row in rows:
@@ -600,6 +631,9 @@ def _run_logged_scene(clips, by_id, video, root, client, compare, log, mode, wem
     result = run_scene(clips, ask, **options)
     if failed or (compare is not None and compare.failed):
         raise RuntimeError('存在失败的场景模型调用，不能提交结果')
+    if sampled:
+        note = '画面及可用原声' if mode == 'wemm' else '画面'
+        result.setdefault('warnings', []).append(f'长切片按分散时间窗抽取{note}，未连续分析整段，保留原剪点。')
     return result
 
 

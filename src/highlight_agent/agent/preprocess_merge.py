@@ -3,7 +3,7 @@ import os
 import time
 
 from . import acceleration as accel
-from .preprocess_media import DEFAULTS, _RAW_FRAME_BYTES, _RAW_LIMIT, _check_cancel
+from .preprocess_media import DEFAULTS, _RAW_FRAME_BYTES, _check_cancel
 
 
 class ModelPreparationError(RuntimeError):
@@ -19,13 +19,23 @@ def _prepare_model(cancel_event, key):
         _check_cancel(cancel_event)
 
 
+def _continuity_options(enabled, encoder, target, threshold):
+    # 只有显式启用的阈值合并才传新参数；其余调用保留原接口和统计字段。
+    if enabled is True and encoder != "none" and target == 0 and 0 < threshold < 1:
+        return {"merge_continuity": True}
+    return {}
+
+
 def _partition(clips, features, minimum, maximum, seams, *,
-               merge_threshold=DEFAULTS["merge_threshold"], centers=None, candidate_centers=None):
+               merge_threshold=DEFAULTS["merge_threshold"], centers=None, candidate_centers=None,
+               merge_continuity=False):
     from .shot_merge import partition
 
     options = {} if centers is None else {"centers": centers}
     if candidate_centers is not None:
         options["candidate_centers"] = candidate_centers
+    if merge_continuity is True:
+        options["merge_continuity"] = True
     result = partition([dict(c) for c in clips], features, minimum, maximum,
                        seams=seams, threshold=merge_threshold, **options)
     return _checked_partition(clips, result)
@@ -86,7 +96,7 @@ class VisualMerge:
     """一次合并的状态。失败阶段取决于实际执行到的模型，而非请求的编码器。"""
 
     def __init__(self, cleaned_path, seams, minimum, maximum, *, merge_threshold,
-                 merge_encoder, target_clips, report, cancel_event):
+                 merge_encoder, target_clips, report, cancel_event, merge_continuity=False):
         self.path = cleaned_path
         self.seams = seams
         self.minimum = minimum
@@ -94,6 +104,7 @@ class VisualMerge:
         self.threshold = merge_threshold
         self.requested = merge_encoder
         self.target = target_clips
+        self.continuity = _continuity_options(merge_continuity, merge_encoder, target_clips, merge_threshold)
         self.report = report
         self.cancel_event = cancel_event
         self.reporting = False
@@ -112,8 +123,6 @@ class VisualMerge:
             size = os.path.getsize(raw_path) if os.path.isfile(raw_path) else 0
             if not size or size % _RAW_FRAME_BYTES:
                 raise ValueError("旁路无完整样帧")
-            if size // _RAW_FRAME_BYTES >= _RAW_LIMIT // _RAW_FRAME_BYTES:
-                raise ValueError("旁路抽帧达到上限")
             self.stage = 'mobile'
             from .shot_features import extract
             _prepare_model(self.cancel_event, 'mobile')
@@ -174,7 +183,7 @@ class VisualMerge:
 
         return _partition(clips, features, self.minimum, self.maximum, self.seams,
                           merge_threshold=self.threshold,
-                          candidate_centers=load_centers if use_centers else None)
+                          candidate_centers=load_centers if use_centers else None, **self.continuity)
 
     def apply(self, clips, features, native_issue):
         _check_cancel(self.cancel_event)

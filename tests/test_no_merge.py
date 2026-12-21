@@ -50,7 +50,11 @@ class NoMerge(unittest.TestCase):
         enter(patch('builtins.__import__', guarded))
         self.addCleanup(self.assertEqual, self.forbidden_imports, [])
 
-    def media(self, cmd):
+    def media(self, cmd, cancel_event=None):
+        if accel.apple_silicon():
+            # CLI 作业有自己的取消事件，不是 setUp 中的 self.event。
+            self.assertIsNotNone(cancel_event)
+            self.assertIs(cancel_event, prep._DEVICE_EVENT.get())
         if cmd[0] == 'ffprobe':
             self.assertTrue(Path(cmd[-1]).is_file())
             self.assertEqual(Path(cmd[-1]).name, 'cleaned.mp4')
@@ -140,9 +144,11 @@ class NoMerge(unittest.TestCase):
         self.assertEqual([m['t0'] for m in read(stats['motion_path'])], [0, .2, 1, 1.2, 2, 2.8])
 
     def test_cancel_during_transcode_does_not_probe_or_publish(self):
-        def cancel(cmd):
+        def cancel(cmd, cancel_event=None):
+            if accel.apple_silicon():
+                self.assertIs(cancel_event, self.event)
             self.event.set()
-            return self.media(cmd)
+            return self.media(cmd, cancel_event=cancel_event)
 
         self.run.side_effect = cancel
         with self.assertRaises(InterruptedError):

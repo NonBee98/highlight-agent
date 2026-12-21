@@ -214,7 +214,7 @@ from .config import RUNS_DIR
 from .model_devices import check_visible as _check_visible, model_devices, native_ai_issue
 from ..bootstrap import transnet_python
 from .preprocess_media import (
-    DEFAULTS, _DEVICE_EVENT, _RAW_FRAME_BYTES, _RAW_LIMIT, _check_cancel,
+    DEFAULTS, _DEVICE_EVENT, _RAW_FRAME_BYTES, _check_cancel,
     _complement, _merge_fragments, _merge_intervals, _quality_pass, _render_cleaned,
     cleaned_time, extract_iframes, extract_scene_frames, save_outputs,
     load_mapping, map_edl, map_time,
@@ -222,7 +222,7 @@ from .preprocess_media import (
     _keyframe_pts, _media_run, _pair_intervals,
 )
 from .preprocess_merge import (
-    ModelPreparationError, VisualMerge, _needs_visual_merge,
+    ModelPreparationError, VisualMerge, _continuity_options, _needs_visual_merge,
     _checked_partition, _partition, _prepare_model, _repair_target_lengths,
 )
 
@@ -438,7 +438,7 @@ def _initial_pieces(cut_pts, duration, good, min_clip_d, max_clip_d):
 def _render_samples(stack, video, cleaned_path, good, has_audio, end):
     out_dir = os.path.dirname(cleaned_path)
     size = math.ceil(end * 4) * _RAW_FRAME_BYTES
-    if size >= min(_RAW_LIMIT, shutil.disk_usage(out_dir).free // 4):
+    if size >= shutil.disk_usage(out_dir).free // 4:
         raise RuntimeError("旁路抽帧超出临时空间预算")
     tmp = stack.enter_context(tempfile.TemporaryDirectory(dir=out_dir, prefix=".shots-"))
     raw_path = os.path.join(tmp, "samples.rgb")
@@ -460,7 +460,8 @@ def _keyframe_clips(cleaned_path, seams, end, minimum, maximum, report, cancel_e
 
 def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimum, maximum,
                       *, report, merge_threshold=DEFAULTS["merge_threshold"],
-                      merge_encoder=DEFAULTS["merge_encoder"], target_clips=0, cancel_event=None):
+                      merge_encoder=DEFAULTS["merge_encoder"], target_clips=0, cancel_event=None,
+                      merge_continuity=False):
     """clips 为 None 时等净片编码完成后按关键帧初切。只有旁路编码失败才重试主路。"""
     _check_cancel(cancel_event)
     disabled = merge_encoder == "none"
@@ -474,9 +475,10 @@ def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimu
         end = clips[-1]["end"]
         sample = not disabled and _needs_visual_merge(clips, seams, maximum, target_clips, minimum=minimum)
     features = None
+    review = _continuity_options(merge_continuity, merge_encoder, target_clips, merge_threshold)
     merge = VisualMerge(cleaned_path, seams, minimum, maximum, merge_threshold=merge_threshold,
                         merge_encoder=merge_encoder, target_clips=target_clips, report=report,
-                        cancel_event=cancel_event)
+                        cancel_event=cancel_event, **review)
     render_started = time.perf_counter()
     with ExitStack() as stack:
         raw_path = None
@@ -533,7 +535,7 @@ def _validate_options(strategy, merge_encoder, target_clips, repeat_strength, me
 
 
 def _motion_intervals(video, duration, strategy, use_motion, motion_sensitivity, repeat_strength,
-                      report, cancel_event):
+                      report, cancel_event, storage=None):
     motion_result = None
     motion_iv = []
     repeat_iv = []
@@ -548,6 +550,8 @@ def _motion_intervals(video, duration, strategy, use_motion, motion_sensitivity,
         def motion_progress(f, d):
             report(.55 + .1 * f, f"{repeat_step} ｜ {d}" if repeat_step else d)
 
+        if storage is not None:
+            motion_kwargs['_samples'] = M._SampleLog(storage)
         motion_result = M.analyze(video, progress=motion_progress, **motion_kwargs)
         _check_cancel(cancel_event)
         if use_motion:
@@ -564,7 +568,7 @@ def _motion_intervals(video, duration, strategy, use_motion, motion_sensitivity,
 
 def _filter_intervals(video, duration, strategy, report, cancel_event, *, use_black, black_pix_th,
                       use_freeze, freeze_min_d, use_blur, blur_th, use_motion, motion_sensitivity,
-                      repeat_strength):
+                      repeat_strength, storage=None):
     enabled = [(label, frac) for on, label, frac in (
         (use_black, "黑屏", .2), (use_freeze, "静止", .4), (use_blur, "模糊", .55)) if on]
     if enabled:
@@ -576,7 +580,7 @@ def _filter_intervals(video, duration, strategy, report, cancel_event, *, use_bl
     for label, frac in enabled:
         report(frac, f"{label}检测完成")
     motion_result, motion_iv, repeat_iv = _motion_intervals(
-        video, duration, strategy, use_motion, motion_sensitivity, repeat_strength, report, cancel_event)
+        video, duration, strategy, use_motion, motion_sensitivity, repeat_strength, report, cancel_event, storage)
     bad = _merge_intervals(black_iv + freeze_iv + blur_iv + motion_iv + repeat_iv)
     good = _complement(bad, duration)
     if not good:
@@ -660,7 +664,7 @@ def preprocess_video(video, run_dir=None, strategy="scene_cut",
                      progress=None, *, repeat_strength=DEFAULTS["repeat_strength"],
                      merge_threshold=DEFAULTS["merge_threshold"],
                      merge_encoder=DEFAULTS["merge_encoder"], target_clips=DEFAULTS["target_clips"],
-                     cancel_event=None):
+                     cancel_event=None, merge_continuity=False):
     """质量过滤 + 预切片。产物：cleaned.mp4 / clips.json / mapping.json /
     stats.json，返回 stats dict（兼容键 proxy/proxy_duration/removed 等）。"""
     min_clip_d, target_clips, merge_threshold = _validate_options(
@@ -682,43 +686,51 @@ def preprocess_video(video, run_dir=None, strategy="scene_cut",
     probe = T.probe_video(video)
     _check_cancel(cancel_event)
     duration = probe["duration"]
-    bad, good, motion_result, removed_sec = _filter_intervals(
-        video, duration, strategy, report, cancel_event, use_black=use_black, black_pix_th=black_pix_th,
-        use_freeze=use_freeze, freeze_min_d=freeze_min_d, use_blur=use_blur, blur_th=blur_th,
-        use_motion=use_motion, motion_sensitivity=motion_sensitivity, repeat_strength=repeat_strength)
-    initial = _source_clips(
-        video, out_dir, strategy, duration, good, report, cancel_event, scene_threshold=scene_threshold,
-        smart_threshold=smart_threshold, motion_result=motion_result, merge_encoder=merge_encoder,
-        min_clip_d=min_clip_d, max_clip_d=max_clip_d)
-    report(.65 if initial is None else .85,
-           "正在转码完整视频" if good == [(0, duration)] else "正在拼接转码保留片段")
-    cleaned_path = os.path.join(out_dir, "cleaned.mp4")
-    seams = [round(t, 3) for t in accumulate(e - s for s, e in good[:-1])]
-    initial, clips, merge, note = _render_and_merge(
-        video, cleaned_path, good, probe["has_audio"], initial, seams, min_clip_d, max_clip_d,
-        report=report, merge_threshold=merge_threshold, merge_encoder=merge_encoder,
-        target_clips=target_clips, cancel_event=device_event)
-    _check_cancel(cancel_event)
-    _report_merge(initial, clips, merge, note, target_clips, report)
-    params = {
-        "scene_threshold": scene_threshold,
-        "use_black": use_black,
-        "black_pix_th": black_pix_th,
-        "use_freeze": use_freeze,
-        "freeze_min_d": freeze_min_d,
-        "use_blur": use_blur,
-        "blur_th": blur_th,
-        "use_motion": use_motion,
-        "motion_sensitivity": motion_sensitivity,
-        "repeat_strength": repeat_strength,
-        "merge_threshold": merge_threshold,
-        "merge_encoder": merge_encoder,
-        "target_clips": target_clips,
-        "min_clip_d": min_clip_d,
-        "max_clip_d": max_clip_d,
-    }
-    return save_outputs(
-        video, out_dir, strategy=strategy, strategy_label=STRATEGY_LABELS[strategy], probe=probe,
-        good=good, bad=bad, removed_sec=removed_sec, motion_result=motion_result, cleaned_path=cleaned_path,
-        initial=initial, clips=clips, seams=seams, merge=merge, note=note, params=params,
-        report=report, cancel_event=cancel_event)
+    with ExitStack() as stack:
+        storage = None
+        if strategy == 'motion_cut' or use_motion or repeat_strength > 0:
+            storage = stack.enter_context(tempfile.SpooledTemporaryFile(
+                max_size=256 * 1024, mode='w+t', encoding='utf-8', dir=out_dir))
+        bad, good, motion_result, removed_sec = _filter_intervals(
+            video, duration, strategy, report, cancel_event, use_black=use_black, black_pix_th=black_pix_th,
+            use_freeze=use_freeze, freeze_min_d=freeze_min_d, use_blur=use_blur, blur_th=blur_th,
+            use_motion=use_motion, motion_sensitivity=motion_sensitivity, repeat_strength=repeat_strength,
+            storage=storage)
+        initial = _source_clips(
+            video, out_dir, strategy, duration, good, report, cancel_event, scene_threshold=scene_threshold,
+            smart_threshold=smart_threshold, motion_result=motion_result, merge_encoder=merge_encoder,
+            min_clip_d=min_clip_d, max_clip_d=max_clip_d)
+        report(.65 if initial is None else .85,
+               "正在转码完整视频" if good == [(0, duration)] else "正在拼接转码保留片段")
+        cleaned_path = os.path.join(out_dir, "cleaned.mp4")
+        seams = [round(t, 3) for t in accumulate(e - s for s, e in good[:-1])]
+        review = _continuity_options(merge_continuity, merge_encoder, target_clips, merge_threshold)
+        initial, clips, merge, note = _render_and_merge(
+            video, cleaned_path, good, probe["has_audio"], initial, seams, min_clip_d, max_clip_d,
+            report=report, merge_threshold=merge_threshold, merge_encoder=merge_encoder,
+            target_clips=target_clips, cancel_event=device_event, **review)
+        _check_cancel(cancel_event)
+        _report_merge(initial, clips, merge, note, target_clips, report)
+        params = {
+            "scene_threshold": scene_threshold,
+            "use_black": use_black,
+            "black_pix_th": black_pix_th,
+            "use_freeze": use_freeze,
+            "freeze_min_d": freeze_min_d,
+            "use_blur": use_blur,
+            "blur_th": blur_th,
+            "use_motion": use_motion,
+            "motion_sensitivity": motion_sensitivity,
+            "repeat_strength": repeat_strength,
+            "merge_threshold": merge_threshold,
+            "merge_encoder": merge_encoder,
+            "target_clips": target_clips,
+            **review,
+            "min_clip_d": min_clip_d,
+            "max_clip_d": max_clip_d,
+        }
+        return save_outputs(
+            video, out_dir, strategy=strategy, strategy_label=STRATEGY_LABELS[strategy], probe=probe,
+            good=good, bad=bad, removed_sec=removed_sec, motion_result=motion_result, cleaned_path=cleaned_path,
+            initial=initial, clips=clips, seams=seams, merge=merge, note=note, params=params,
+            report=report, cancel_event=cancel_event)

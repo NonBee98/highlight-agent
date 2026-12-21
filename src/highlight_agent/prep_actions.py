@@ -2,17 +2,19 @@ import filecmp
 import json
 import os
 import queue
-import tempfile
-import threading
+import sys
+from contextlib import nullcontext
 import gradio as gr
 from . import scene_ui
 from .agent import acceleration as accel, device_ui, tools as T
+from .agent.preprocess_merge import _continuity_options
 from .editor_preferences import (
     _merge_value,
     _prep_target_value,
     _repeat_value,
     _validate_merge_encoder,
 )
+from .job_cancellation import job_folder, start_worker
 from .prep_defaults import _MERGE_DEFAULT, _MERGE_LABELS
 from .processing_jobs import _SCENE_TIME_WARNING, _cancel_drained, _model_update, _prog_html
 from .source_actions import _proxy_echo
@@ -80,7 +82,6 @@ def _preprocess_events(ui, video, strategy, scene_sens, smart_th, min_clip_d,
     if not video:
         yield {"p_log": "❌ 请先导入视频"}
         return
-    yield {"p_run": gr.update(value="⏳ 预处理中…", interactive=False)}
     if progress is None:
         progress = gr.Progress()
     if merge_encoder is _DEFAULT_ENCODER:
@@ -92,7 +93,7 @@ def _preprocess_events(ui, video, strategy, scene_sens, smart_th, min_clip_d,
     if target_clips:
         start += f" · 目标 {target_clips} 段"
     progress(0, start)
-    yield {"p_log": "", "agent_prog": _prog_html(0, start), "p_state": None}
+    yield {"p_log": "", "agent_prog": _prog_html(0, start)}
     stages = []
     events = getattr(cancel_ev, 'model_events', None) or queue.Queue()
     state = {"stats": None, "err": None}
@@ -113,23 +114,24 @@ def _preprocess_events(ui, video, strategy, scene_sens, smart_th, min_clip_d,
         try:
             device_ui.check_device(cancel_ev, model=strategy == "smart_cut" or merge_encoder == "viclip")
             extra = {"repeat_strength": repeat_strength} if repeat_strength else {}
-            if ui.SCENE_LAB:
-                extra["run_dir"] = tempfile.mkdtemp(dir=ui.RUNS_DIR, prefix="scene-prep-")
-                if ui._WIN_WARM and merge_encoder == "viclip" and accel.selected(cancel_ev) != "cpu":
-                    from .agent.wemm_windows_pool import pool
-                    cancel_ev.before_viclip = pool.gpu_handoff
-            state["stats"] = ui.preprocess_video(
-                video, strategy=strategy,
-                scene_threshold=round(1.0 - float(scene_sens), 3),
-                smart_threshold=float(smart_th),
-                use_black=bool(use_black), black_pix_th=float(black_th),
-                use_freeze=bool(use_freeze), freeze_min_d=float(freeze_d),
-                use_blur=bool(use_blur), blur_th=float(blur_th),
-                use_motion=bool(use_motion),
-                motion_sensitivity=float(motion_sensitivity),
-                min_clip_d=float(min_clip_d), max_clip_d=float(max_clip_d),
-                merge_threshold=merge_threshold, merge_encoder=merge_encoder, target_clips=target_clips,
-                cancel_event=cancel_ev, progress=prep_progress, **extra)
+            extra.update(_continuity_options(getattr(cancel_ev, "merge_continuity", False),
+                                             merge_encoder, target_clips, merge_threshold))
+            if ui.SCENE_LAB or hasattr(cancel_ev, 'runs_dir'):
+                root = getattr(cancel_ev, 'runs_dir', ui.RUNS_DIR)
+                extra["run_dir"] = job_folder(cancel_ev, root, 'scene-prep-')
+            with _prep_handoff(ui, strategy, merge_encoder, cancel_ev):
+                state["stats"] = ui.preprocess_video(
+                    video, strategy=strategy,
+                    scene_threshold=round(1.0 - float(scene_sens), 3),
+                    smart_threshold=float(smart_th),
+                    use_black=bool(use_black), black_pix_th=float(black_th),
+                    use_freeze=bool(use_freeze), freeze_min_d=float(freeze_d),
+                    use_blur=bool(use_blur), blur_th=float(blur_th),
+                    use_motion=bool(use_motion),
+                    motion_sensitivity=float(motion_sensitivity),
+                    min_clip_d=float(min_clip_d), max_clip_d=float(max_clip_d),
+                    merge_threshold=merge_threshold, merge_encoder=merge_encoder, target_clips=target_clips,
+                    cancel_event=cancel_ev, progress=prep_progress, **extra)
             if cancel_ev.is_set():
                 raise InterruptedError
             if ui.SCENE_LAB:
@@ -139,7 +141,7 @@ def _preprocess_events(ui, video, strategy, scene_sens, smart_th, min_clip_d,
         finally:
             events.put(('done', None))
 
-    threading.Thread(target=preprocess_and_measure, daemon=True).start()
+    start_worker(cancel_ev, preprocess_and_measure)
     # 进度和结束共用一条 FIFO：快速完成的下载也不能被下一阶段覆盖。
     while True:
         try:
@@ -153,7 +155,7 @@ def _preprocess_events(ui, video, strategy, scene_sens, smart_th, min_clip_d,
             break
         if kind == 'model':
             yield _model_update(value, stages, progress, log_key='p_log')
-        else:
+        elif not cancel_ev.is_set():
             yield _report_prep_stage(*value, stages, progress, target_clips, target_suffix)
     if not state["err"] and not cancel_ev.is_set():
         progress(.99, "正在写入切片")
@@ -164,6 +166,20 @@ def _preprocess_events(ui, video, strategy, scene_sens, smart_th, min_clip_d,
     log_text, summary = _prep_summary(ui, state, stages, model_label, merge_encoder, target_clips, repeat_strength)
     yield from _publish_prep_result(ui,
         state, stages, video, start_video, start_task_id, start_track_id, tl_state, progress, cancel_ev, log_text, summary)
+
+
+def _prep_handoff(ui, strategy, merge_encoder, cancel):
+    mac_warm = sys.platform == 'darwin' and os.environ.get('HIGHLIGHT_MAC_WARM') == '1'
+    if (not ui.SCENE_LAB or not (ui._WIN_WARM or mac_warm) or accel.selected(cancel) == 'cpu'
+            or (merge_encoder != 'viclip' and not (mac_warm and strategy == 'smart_cut'))):
+        return nullcontext()
+    from .agent.wemm_windows_pool import pool
+    if merge_encoder == 'viclip':
+        cancel.before_viclip = pool.gpu_handoff
+    # TransNet 在预处理内部启动。先等旧 MPS 进程退出，并防止切换项目重新占槽。
+    if mac_warm and strategy == 'smart_cut':
+        return pool.gpu_handoff(cancel)
+    return nullcontext()
 
 
 def _report_prep_stage(f, d, stages, progress, target_clips, target_suffix):
@@ -189,8 +205,7 @@ def _prep_failure(ui, state, cancel_ev, progress, stages):
     if cancel_ev.is_set() or isinstance(state['err'], InterruptedError):
         progress(1.0, "已取消")
         yield {"p_log": "\n".join(stages + ["🛑 预处理已取消，未修改轨道。"]),
-               "agent_prog": _prog_html(0, "预处理已取消"),
-               "p_state": None}
+               "agent_prog": _prog_html(0, "预处理已取消")}
         return
     failure = "预处理失败"
     progress(1.0, failure)
@@ -283,6 +298,9 @@ def _publish_prep_result(ui, state, stages, video, start_video, start_task_id, s
                            target_task_id=start_task_id,
                            target_track_id=start_track_id)
     # 缩略图可能耗时数秒，落点和当前视图必须在最后一次耗时操作后判断。
+    if cancel_ev.is_set():
+        yield from _prep_failure(ui, state, cancel_ev, progress, stages)
+        return
     committed = send.get(ui.tl_state)
     if start_task_id and not committed:
         progress(1.0, "未写入预处理结果")
@@ -352,7 +370,8 @@ def send_to_editing(ui, p_state, cur_video, tl_state_v=None,
     if target_task_id or (tl_state_v and tl_state_v.get("tasks")):
         stats = p_state.get("stats") or {}
         media, tail_job = _probe_prepared_media(ui, new_src, init_edl, target_task_id, prepared, stats)
-        state = ui._edit_state(tl_state_v or {})
+        # 此处仅构建候选；最终核实取消票之前不能原地改写 Gradio 持有的轨道。
+        state = dict(tl_state_v or {})
         task = (next((t for t in state.get("tasks", []) if t["id"] == target_task_id), None)
                 if target_task_id else _cur_task(state))
         if not task:
@@ -375,6 +394,8 @@ def send_to_editing(ui, p_state, cur_video, tl_state_v=None,
         refresh_monitor = _monitor_path(task) != (orig if preview_original else new_src)
         task = {**task, **media, "active_track": track_id}
         if act["kind"] == "edit":
+            if not init_edl:
+                return {ui.prep_state: gr.update()}
             updated = dict(act, clips=init_edl, sel=-1)
             updated.pop("selSet", None)
             task["tracks"] = [updated if t["id"] == track_id else t for t in task["tracks"]]

@@ -439,7 +439,7 @@ def assess_clip(video, start, end, *, mode, local_model, provider, model, cancel
             return _cloud(settings, model, *media, cancel, notify)
 
         failure = '本地评估失败，请检查所选模型、显存和视频是否可用'
-        root = Path(config.RUNS_DIR)
+        root = Path(getattr(cancel, 'runs_dir', config.RUNS_DIR))
         root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=root, prefix='.assess-') as run_dir:
             if native:

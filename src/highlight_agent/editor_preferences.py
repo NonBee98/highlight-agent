@@ -7,6 +7,7 @@ import gradio as gr
 from .agent import config, device_ui
 from .agent.local_models import WEMM
 from .editor_sessions import _local_editor
+from .nle_shortcuts import restore_shortcuts
 from .prep_defaults import (
     _MERGE_DEFAULT,
     _MERGE_LABELS,
@@ -67,11 +68,35 @@ def _select_prep_target(ui, value):
     return gr.update(interactive=count == 0)
 
 
+def migrate_settings(runs, destination):
+    """One-way, no-clobber copy. Never alter old runs or follow links into other folders."""
+    from .agent import project_store as store
+    name = os.path.basename(destination)
+    try:
+        with store._directory(os.path.dirname(destination), 'write') as root:
+            if name in os.listdir(root):
+                return
+            with store._directory(runs) as old, store._reader(old, name, links=1) as (stream, size):
+                if size > 1024 * 1024:
+                    return
+                data = stream.read(size + 1)
+                if len(data) != size or not isinstance(json.loads(data.decode('utf-8')), dict):
+                    return
+            with store._staged(root, lambda out: out.write(data)) as install:
+                install(root, name)
+    except (OSError, ValueError, RecursionError):
+        pass
+
+
 def _read_settings(ui):
     """仅文件不存在表示首次使用；损坏或暂时不可读的文件不能当空配置覆盖。"""
     try:
-        with open(ui._SETTINGS_FILE, encoding="utf-8") as f:
-            data = json.load(f)
+        from .agent import project_store as store
+        parent, name = os.path.split(ui._SETTINGS_FILE)
+        with store._directory(parent) as root, store._reader(root, name, links=1) as (stream, size):
+            if size > 1024 * 1024:
+                raise ValueError('设置文件过大')
+            data = json.loads(stream.read(size + 1).decode('utf-8'))
     except FileNotFoundError:
         return {}
     if not isinstance(data, dict):
@@ -421,6 +446,8 @@ def _restore_route(ui):
     count = _saved_prep_target(settings)
     updates[ui.prep_target_clips] = gr.update(value=count)
     updates[ui.merge_threshold]['interactive'] = count == 0
+    updates[ui.merge_continuity]['interactive'] = count == 0
+    updates[ui.shortcut_value] = restore_shortcuts(settings)
     updates.update(ui._restore_undo_limit(settings))
     updates.update(ui._restore_assessment(settings))
     return updates

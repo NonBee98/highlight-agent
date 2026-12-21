@@ -1,11 +1,12 @@
 import copy
 import json
 import os
+import shutil
 import tempfile
 import uuid
 from contextlib import contextmanager
-from datetime import datetime
 import gradio as gr
+from .workspace_sessions import runs_dir
 from . import scene_ui
 from .agent import acceleration as accel, device_ui, tools as T
 from .clip_details import _clip_tags
@@ -15,8 +16,8 @@ from .timeline_state import (
     Task,
     _active,
     _cur_task,
+    _local_stamp,
     _matches_track,
-    _replace_task,
     _source_track,
 )
 from .timeline_view import _clip_info_reset, _tracksel_upd
@@ -151,7 +152,7 @@ def download_track(ui, text, state):
     start = f"正在合成 MP4 · {len(clips)} 段"
     try:
         yield {ui.track_out: None, ui.file_notice: _file_notice(start), ui.agent_prog: _prog_html(None, start)}
-        with tempfile.TemporaryDirectory(prefix="track-export-", dir=ui.RUNS_DIR) as folder:
+        with tempfile.TemporaryDirectory(prefix="track-export-", dir=runs_dir(ui)) as folder:
             output = os.path.join(folder, f"track-{seq}.mp4")
             ui._render_track(video, clips, output, cancel)
             if not cancel.is_set() and not cancel.source.get("expired"):
@@ -175,74 +176,107 @@ def render_edited(ui, state):
     if ui._busy(_cur_task(state)):
         yield {"render_btn": gr.skip()}
         return
+    latest = state
     try:
-        yield from ui._render_edited_impl(state)
+        for update in ui._render_edited_impl(state):
+            latest = update.get("tl_state", latest)
+            yield update
     except accel.DeviceError:
-        yield {"log": "❌ " + device_ui.NOT_READY, "agent_prog": "", **ui._btns_upd(state)}
-    yield {"render_btn": gr.update(value=ui._RENDER_LABEL)}
+        yield {"log": "❌ " + device_ui.NOT_READY, "agent_prog": ""}
+    # 末帧可能被 Gradio 重放；不重发含项目、监视器和切片的那一帧。
+    yield {"render_btn": ui._render_btn_upd(latest)}
 
 
 def _render_edited_impl(ui, state):
     task = _cur_task(state)
-    act = _active(task) if task else None
-    if not act or act["kind"] != "edit" or not act["clips"]:
+    track = _active(task) if task else None
+    if not track or track["kind"] != "edit" or not track["clips"]:
         yield {"log": "⚠️ " + scene_ui.PREP_REQUIRED, "agent_prog": ""}
         return
-    edl = act["clips"]
-    run_dir = task.get("run_dir") or os.path.join(
-        ui.RUNS_DIR, f"m_{datetime.now():%Y%m%d_%H%M%S}")
-    cancel = ui._job_register(None)
-    yield {"render_btn": gr.update(value="⏳ 正在生成…", interactive=False)}
-    yield {"log": f"正在合成视频 · {len(edl)} 段", "agent_prog": _prog_html(None, "正在生成成片…")}
-    try:
-        if ui.SCENE_LAB or any(scene_ui.annotated(c) for c in edl):
-            run_dir = tempfile.mkdtemp(dir=ui.RUNS_DIR, prefix="scene-render-")
-            r = {"compilation": os.path.join(run_dir, "compilation.mp4"), "clips": []}
-            ui._render_track(task["video_path"], edl, r["compilation"], cancel)
-        else:
-            r = T.render_clips(task["video_path"], edl,
-                               os.path.join(run_dir, "clips"), cancel_event=cancel)
-        T.export_edl(edl, os.path.join(run_dir, "edl.json"))
-    except InterruptedError:
-        yield {"log": "已取消生成成片。", "agent_prog": "", **ui._btns_upd(state)}
+    tid, video, track_id = task["id"], task["video_path"], track["id"]
+    stamp = _local_stamp(video)
+    if stamp is None or state.get("active_task") != tid:
+        yield {"log": "⚠️ 当前项目素材不可用，请检查视频。", "agent_prog": ""}
         return
+    edl = copy.deepcopy(track["clips"])
+    cancel = ui._job_register(tid, state.setdefault("_source", {}))
+    if cancel is None:
+        yield {"log": "⚠️ 已有项目正在处理，请稍后重试。"}
+        return
+    run_dir = created = None
+    committed = False
+    try:
+        cancel.rendering = True
+        yield {"render_btn": gr.update(value="⏳ 正在生成…", interactive=False)}
+        yield {"log": f"正在合成视频 · {len(edl)} 段", "agent_prog": _prog_html(None, "正在生成成片…")}
+        if cancel.is_set() or _local_stamp(video) != stamp:
+            raise InterruptedError
+        # 每次生成都有自己的目录。不能覆盖原页、上一份成片或它的缩略图。
+        run_dir = tempfile.mkdtemp(dir=runs_dir(ui), prefix="scene-render-")
+        created = os.lstat(run_dir)
+        if ui.SCENE_LAB or any(scene_ui.annotated(c) for c in edl):
+            comp = os.path.join(run_dir, "compilation.mp4")
+            ui._render_track(video, edl, comp, cancel)
+        else:
+            comp = T.render_clips(video, edl, os.path.join(run_dir, "clips"),
+                                  cancel_event=cancel)["compilation"]
+        if cancel.is_set():
+            raise InterruptedError
+        T.export_edl(edl, os.path.join(run_dir, "edl.json"))
+        probe = T.probe_video(comp)
+        if not probe["duration"] > 0:
+            raise ValueError("成片时长无效")
+        thumbs = ui._ensure_thumb_strip(comp, run_dir)
+        cached = ui.video.move_resource_to_block_cache(comp)
+        with ui._job_lock:
+            live = next((t for t in state["tasks"] if t["id"] == tid), None)
+            if (not live or ui._TASK_JOBS.get(tid) is not cancel or cancel.is_set()
+                    or state.get("_source") is not cancel.source or cancel.source.get("expired")
+                    or live["video_path"] != video or _local_stamp(video) != stamp
+                    or live["active_track"] != track_id or _active(live)["clips"] != edl):
+                raise InterruptedError
+            result = _render_page(ui, state, tid, cached, run_dir, probe, thumbs, len(edl))
+            committed = True
+        result["log"] += device_ui.usage(cancel)
+        yield result
+    except InterruptedError:
+        yield {"log": "已取消生成成片。", "agent_prog": ""}
     except Exception as e:
         message = device_ui.device_message(e) or "成片生成失败，请检查视频和切片范围。"
-        yield {"log": "❌ " + message, "agent_prog": _prog_html(0, "成片生成失败"),
-               **ui._btns_upd(state)}
-        return
-    comp = r["compilation"]
-    state = ui._edit_state(state)
-    old = dict(task)
-    old["compilation"] = comp
-    old["clips"] = r["clips"]
-    state = _replace_task(state, old)
-    try:
-        p = T.probe_video(comp)
-        dur2, fps2 = p["duration"], p["fps"] or 25.0
-    except Exception:
-        dur2, fps2 = task.get("duration", 0), task.get("fps", 25)
-    new_id = ui._new_task_id(state)
-    n_render = sum(1 for t in state["tasks"]
-                   if str(t.get("name", "")).startswith(("成片", "渲染")))
-    rname = "成片" if n_render == 0 else f"成片{n_render + 1}"
-    new_task = Task(id=new_id, name=rname, video_path=comp,
-                    tracks=[_source_track()], active_track="source",
-                    duration=dur2, fps=fps2, kept_pts=[],
-                    thumbs=ui._ensure_thumb_strip(comp, run_dir),
-                    compilation=None, run_dir=run_dir, clips=[]).to_dict()
-    state["tasks"].append(new_task)
-    state["active_task"] = new_task["id"]
-    tl_html, mon = ui._render_task(new_task, state)
-    yield {"monitor": comp,
-           "tl_state": state,
-           "tl_html": tl_html,
-           "track_sel": _tracksel_upd(new_task),
-           "task_tabs": ui._task_tabs_html(state),
-           **ui._btns_upd(state),
-           "agent_prog": _prog_html(1, "成片已生成"),
-           "log": f"成片已生成 · {len(edl)} 个切片 · {dur2:.2f} 秒 · 已打开「{rname}」" + device_ui.usage(cancel),
-           "clip_info": _clip_info_reset()}
+        yield {"log": "❌ " + message, "agent_prog": _prog_html(0, "成片生成失败")}
+    finally:
+        cancel.set()
+        try:
+            if created and not committed and os.path.samestat(created, os.lstat(run_dir)):
+                shutil.rmtree(run_dir, ignore_errors=True)
+        except OSError:
+            pass
+        finally:
+            with ui._job_lock:
+                if ui._TASK_JOBS.get(tid) is cancel:
+                    ui._job_finish(tid)
+
+
+def _render_page(ui, state, tid, video, run_dir, probe, thumbs, count):
+    state = state if state["_source"].get("workspace") else dict(state)
+    names = {t["name"] for t in state["tasks"]}
+    number, name = 1, "成片"
+    while name in names:
+        number += 1
+        name = f"成片{number}"
+    task = Task(id=ui._new_task_id(state), name=name, video_path=video, input_path=video,
+                tracks=[_source_track()], duration=probe["duration"], fps=probe["fps"] or 25.0,
+                thumbs=thumbs, run_dir=run_dir).to_dict()
+    task["_input_stamp"] = _local_stamp(video)
+    state["tasks"] = [*state["tasks"], task]
+    result = {"tl_state": state, "agent_prog": _prog_html(1, "成片已生成"),
+              "log": f"成片已生成 · {count} 个切片 · {task['duration']:.2f} 秒 · 「{name}」"}
+    if state.get("active_task") == tid:
+        state["active_task"] = task["id"]
+        result.update(tl_html=ui._render_task(task, state, sync_input=True)[0], monitor=video,
+                      track_sel=_tracksel_upd(task), clip_info=_clip_info_reset(), **ui._btns_upd(state))
+    result["task_tabs"] = ui._task_tabs_html(state)
+    return result
 
 
 def confirm_render(ui, agent_state, tl_state):

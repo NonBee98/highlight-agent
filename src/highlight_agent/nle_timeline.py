@@ -205,21 +205,21 @@ TIMELINE_JS = r"""
   window.addEventListener('blur', function () { timelineClick = timelineHover = ''; });
   document.addEventListener('mousemove', function (e) {
     timelineHover = timelineZone(e.target);
-    if ((drag && ['range', 'marquee', 'pin'].includes(drag.kind)) || q('.tl-menu')) {
-      hideHover(); return;
-    }
-    // 包括切片、边缘和空白。用整条实际轨道的坐标，缩放、滚动后仍和刻度同源。
-    var zone = drag ? drag.track : e.target.closest && e.target.closest('.tl-track, .tl-ruler');
-    var w = drag ? drag.w : e.target.closest && e.target.closest('.tl-wrap');
+    if (drag?.kind === 'trim') return;  // 预览实际移动的剪点，而不是精调时的原始鼠标位置。
+    if (drag || q('.tl-menu')) { hideHover(); return; }
+    var zone = e.target.closest && e.target.closest('.tl-track, .tl-ruler');
+    var w = e.target.closest && e.target.closest('.tl-wrap');
     if (!zone || !w || !(dur(w) > 0)) { hideHover(); return; }
-    var thumbs = thumbsOf(w);
-    var t = x2t(e, w, zone), best = thumbs[0], bd = 1e18;
+    previewTime(e, w, x2t(e, w, zone));
+  });
+  function previewTime(e, w, t) {
+    var thumbs = thumbsOf(w), best = thumbs[0], bd = 1e18;
     for (var i = 0; i < thumbs.length; i++) {
       var dd = Math.abs(thumbs[i][0] - t);
       if (dd < bd) { bd = dd; best = thumbs[i]; }
     }
     if (best || vid()) showHover(e.clientX, e.clientY, best && best[1], tc(t, fps(w)), t, w);
-  });
+  }
   document.addEventListener('mouseleave', hideHover, true);
   document.addEventListener('contextmenu', hideHover, true);
   document.addEventListener('wheel', hideHover, true);
@@ -277,11 +277,11 @@ TIMELINE_JS = r"""
   }
 
   function attachTrackDeleteButtons() {
-    // 在添加 × 前缓存原轨名，右键菜单不能读到装饰文本。
+    // 删掉中间轨后 Gradio 会复用原 label；不能让 × 和右键菜单继续命中旧轨名。
     qa('.tl-tracksel label').forEach(function (lb) {
-      if (!lb.dataset.trackName)
-        lb.dataset.trackName = (lb.textContent || '').trim();
-      var nm = lb.dataset.trackName;
+      var nm = lb.querySelector('input')?.value, prior = lb.querySelector('.tl-track-x');
+      if (prior && lb.dataset.trackName !== nm) prior.remove();
+      lb.dataset.trackName = nm || '';
       if (!nm || nm === '默认' || lb.querySelector('.tl-track-x')) return;
       var x = document.createElement('span');
       x.className = 'tl-track-x';
@@ -291,7 +291,7 @@ TIMELINE_JS = r"""
       x.addEventListener('click', function (ev) {
         ev.preventDefault(); ev.stopPropagation();
         if (editingLocked()) return;
-        push('track_del', nm + '|' + Date.now());
+        if (lb.querySelector('input')?.value === nm) deleteTrack(wrap(), nm);
       });
       lb.appendChild(x);
     });
@@ -341,17 +341,38 @@ TIMELINE_JS = r"""
 DRAG_JS = r"""
   var drag = null;
 
+  function liveGesture(g) {
+    return g.render === g.w.dataset.render && g.key === g.w.dataset.taskId + '|' + g.w.dataset.trackId;
+  }
+
+  // 锚定抓取点而非鼠标绝对坐标。只缩放本次位移，不在切换 Shift 时重算过去的路程。
+  function dragMotion(e, track, ratio) {
+    var r = track.getBoundingClientRect();
+    return {x:e.clientX, offset:e.clientX - r.left - ratio * r.width};
+  }
+  function dragRatio(g, x, shift) {
+    var r = g.track.getBoundingClientRect(), motion = g.motion;
+    if (!(r.width > 0) || !Number.isFinite(r.width) || !Number.isFinite(r.left)) return NaN;
+    if (shift && x !== motion.x) {
+      motion.fine = true;
+      motion.offset += (x - motion.x) * .8;
+    }
+    motion.x = x;
+    return Math.max(0, Math.min(1, (x - motion.offset - r.left) / r.width));
+  }
+
   function beginClipGesture(e, w, clip) {
-    // 窄片缩小边缘热区，中间至少留 6px 可点击。
-    var bounds = clip.getBoundingClientRect();
-    var edge = bounds.width < 14 ? Math.max(0, (bounds.width - 6) / 2) : 4;
-    var x = e.clientX - bounds.left;
     var index = parseInt(clip.dataset.idx, 10);
-    if ((x <= edge || x >= bounds.width - edge) && !editingLocked()) {
-      snapshot(w);
-      drag = {kind: x <= edge ? 'l' : 'r', w: w, i: index,
-              clip: clip, edl: edlOf(w), track: q('.tl-edit', w)};
-      select(w, index);
+    // 以手柄自身的命中为准，让实际热区与缩放后的光标、短片主体一致。
+    var grip = e.target.closest('.tl-handle');
+    if (grip && !editingLocked()) {
+      var edge = grip.classList.contains('tl-l') ? 'start' : 'end';
+      var track = q('.tl-edit', w), edl = edlOf(w), c = edl[index];
+      if (!track || !c || !(dur(w) > 0)) return;
+      drag = {kind:'trim', w:w, i:index, edge:edge, clip:clip, edl:edl, track:track,
+              key:window.NLE.curTrack, render:w.dataset.render,
+              at:c[edge], x0:e.clientX, motion:dragMotion(e, track, c[edge] / dur(w)),
+              left:clip.style.left, width:clip.style.width};
       e.preventDefault();
       return;
     }
@@ -366,7 +387,7 @@ DRAG_JS = r"""
     ghost.className = 'tl-ghost';
     track.appendChild(ghost);
     drag = {kind: 'range', w: w, t0: x2t(e, w, track), ghost: ghost,
-            track: track, edl: edlOf(w)};
+            key: window.NLE.curTrack, render: w.dataset.render, track: track, edl: edlOf(w)};
     e.preventDefault();
   }
 
@@ -384,7 +405,7 @@ DRAG_JS = r"""
     pushIdx(-1);
     // 松开后才区分点击和框选；拖动时不移动播放头。
     drag = {kind: 'marquee', w: w, t0: x2t(e, w, zone), x0: e.clientX, y0: e.clientY,
-            track: target, ghost: null, moved: false};
+            key: window.NLE.curTrack, render: w.dataset.render, track: target, ghost: null, moved: false};
     e.preventDefault();
   }
 
@@ -435,33 +456,75 @@ DRAG_JS = r"""
     drag.ghost.style.height = Math.max(mH, 6) + 'px';
   }
 
-  function updateClipEdge(w, t, f) {
-    var c = drag.edl[drag.i], d = dur(w);
-    // 边界约束：左缘 ≥ 前一切片 end，右缘 ≤ 后一切片 start（保 ≥1 帧）
-    var prevEnd = drag.i > 0 ? drag.edl[drag.i - 1].end : 0;
-    var nextStart = drag.i < drag.edl.length - 1
-        ? drag.edl[drag.i + 1].start : d;
-    if (drag.kind === 'l') c.start = Math.min(
-        Math.max(snap(t, f), prevEnd), c.end - 1 / f);
-    else c.end = Math.max(Math.min(snap(t, f), nextStart),
-                          c.start + 1 / f);
-    c.start = Math.max(0, c.start);
-    c.end = Math.min(d, c.end);
-    drag.clip.style.left = (c.start / d * 100) + '%';
-    drag.clip.style.width = ((c.end - c.start) / d * 100) + '%';
-    drag.clip.dataset.start = c.start;
-    drag.clip.dataset.end = c.end;
+  function cancelTrim() {
+    if (drag?.kind !== 'trim') return;
+    // Gradio 可能原位复用节点；切轨后不能把上一个手势的预览写到另一轨。
+    if (liveGesture(drag) && drag.clip.isConnected) {
+      drag.clip.style.left = drag.left;
+      drag.clip.style.width = drag.width;
+      drag.clip.dataset[drag.edge] = drag.at;
+    }
+    drag = null;
+    hideHover();
+  }
+  window.addEventListener('blur', cancelTrim);
+  document.addEventListener('pointercancel', cancelTrim, true);
+  document.addEventListener('keydown', function (e) {
+    if (drag?.kind !== 'trim' || e.key !== 'Escape') return;
+    cancelTrim(); e.preventDefault(); e.stopImmediatePropagation();
+  }, true);
+
+  function updateClipEdge(e, w, f) {
+    var g = drag, c = g.edl[g.i], d = dur(w);
+    if (!liveGesture(g) || !Number.isFinite(e.clientX) || w !== q('.tl-wrap') || !g.clip.isConnected || editingLocked())
+      return cancelTrim();
+    var t = dragRatio(g, e.clientX, e.shiftKey) * d;
+    if (!Number.isFinite(t)) return cancelTrim();
+    if (!g.moved && Math.abs(e.clientX - g.x0) < 3) return g.at;
+    g.moved = true;
+    // 与服务端共用素材的一帧下限，保留未拖动一端的精确 PTS。
+    var minimum = 1 / f;
+    var lo = g.edge === 'start' ? (g.edl[g.i - 1]?.end ?? 0) : c.start + minimum;
+    var hi = g.edge === 'start' ? c.end - minimum : (g.edl[g.i + 1]?.start ?? d);
+    var value = Math.max(lo, Math.min(hi, snap(t, f)));
+    var reversed = (t - g.at) * (value - g.at) < 0;  // 已有超短片向内拖时不能反向加长。
+    c[g.edge] = lo > hi || reversed || Math.abs(t - g.at) < .5 / f ? g.at : value;
+    g.clip.style.left = (c.start / d * 100) + '%';
+    g.clip.style.width = ((c.end - c.start) / d * 100) + '%';
+    g.clip.dataset[g.edge] = c[g.edge];
+    return c[g.edge];
+  }
+
+  function finishTrim(e, w, f) {
+    var g = drag;
+    if (e.button !== 0) return cancelTrim();
+    var value = updateClipEdge(e, w, f);
+    if (!drag) return;
+    if (value === g.at) {
+      cancelTrim();
+      if (!g.moved) select(w, g.i, e.shiftKey);
+      return;
+    }
+    drag = null;
+    snapshot(w);
+    pushEdl(w, g.edl, {sel:g.i, selSet:[g.i]});
   }
 
   document.addEventListener('mousemove', function (e) {
     if (!drag) return;
     if (drag.kind === 'pin') return updatePinDrag(e, false);
-    var w = drag.w, f = fps(w), t = x2t(e, w, drag.track);
+    if (!liveGesture(drag)) { if (drag.kind === 'trim') cancelTrim(); return; }
+    var w = drag.w, f = fps(w), t;
+    if (drag.kind === 'trim') {
+      if (e.buttons != null && !(e.buttons & 1)) return cancelTrim();
+      t = updateClipEdge(e, w, f);
+      if (!drag) return;
+      previewTime(e, w, t);
+    } else t = x2t(e, w, drag.track);
     var st = q('.tl-status .nle-tc2', w);
     if (st) st.textContent = tc(t, f);
     if (drag.kind === 'range') paintDragSpan(w, t);
     else if (drag.kind === 'marquee') updateMarquee(e, w, t);
-    else updateClipEdge(w, t, f);
   });
 
   function finishMarquee(w) {
@@ -480,6 +543,7 @@ DRAG_JS = r"""
       });
       window.NLE.sel = -1;
       paintSel(w);
+      pushIdx(-1);
     }
   }
 
@@ -492,18 +556,19 @@ DRAG_JS = r"""
     if (end - start >= 1 / f) insertClip(w, drag.edl, start, end);
   }
 
-  document.addEventListener('mouseup', function () {
+  document.addEventListener('mouseup', function (e) {
     if (!drag) return;
     hideHover();
     var w = drag.w, f = fps(w);
-    if (w !== wrap() || (editingLocked() && drag.kind !== 'marquee')) {
+    if (!liveGesture(drag) || w !== wrap() || (editingLocked() && drag.kind !== 'marquee')) {
+      if (drag.kind === 'trim') return cancelTrim();
       if (drag.ghost) drag.ghost.remove();
       drag = null;
       return;
     }
     if (drag.kind === 'marquee') finishMarquee(w);
     else if (drag.kind === 'range') finishRange(w, f);
-    else pushEdl(w, drag.edl);
+    else if (drag.kind === 'trim') return finishTrim(e, w, f);
     drag = null;
   });
 """

@@ -6,6 +6,9 @@ import os
 import re
 import subprocess
 import threading
+import tempfile
+from contextlib import contextmanager
+from contextvars import ContextVar
 from concurrent.futures import ThreadPoolExecutor
 
 from openai import OpenAI
@@ -62,6 +65,52 @@ def _client():
                       timeout=180.0)
 
 
+# 只重定向当前同步调用。评分/兼容工具仍拿到原有 CompletedProcess 文本接口。
+_LOG_TARGET = ContextVar('media_log_target', default=None)
+
+
+@contextmanager
+def _media_logs(cmd, runner, cancel_event=None):
+    """两个独立文件避免双管道死锁、communicate 一次性读入和管道线程泄漏。"""
+    options = dict(mode='w+', encoding='utf-8', errors='replace')
+    with tempfile.TemporaryFile(**options) as out, tempfile.TemporaryFile(**options) as err:
+        token = _LOG_TARGET.set((cmd, out, err, cancel_event))
+        try:
+            result = runner(cmd)
+        finally:
+            _LOG_TARGET.reset(token)
+        # 硬解等其他执行器可能直接返回文本。
+        if getattr(result, 'stdout', None):
+            out.write(result.stdout)
+        if getattr(result, 'stderr', None):
+            err.write(result.stderr)
+        out.seek(0)
+        err.seek(0)
+        yield result.returncode, out, err
+
+
+def _run_logged(cmd, out, err, cancel):
+    if cancel is not None:
+        hw.check(cancel)
+    with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=err) as proc:
+        try:
+            if cancel is None:
+                proc.wait()
+            else:
+                while proc.poll() is None:
+                    hw.check(cancel)
+                    try:
+                        proc.wait(timeout=.1)
+                    except subprocess.TimeoutExpired:
+                        pass
+                hw.check(cancel)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    return subprocess.CompletedProcess(cmd, proc.returncode)
+
+
 def _run(cmd, cancel_event=None):
     if cancel_event is not None:
         hw.check(cancel_event)
@@ -69,13 +118,16 @@ def _run(cmd, cancel_event=None):
             accelerated = hw.preprocess(cmd, cancel_event)
             if accelerated is not None:
                 return accelerated
+    target = _LOG_TARGET.get()
+    if target is not None and target[0] is cmd:
+        return _run_logged(*target)
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
 def probe_video(path):
     """ffprobe 拿时长/分辨率/帧率/有无音轨。"""
     r = _run(["ffprobe", "-v", "error", "-print_format", "json",
-              "-show_format", "-show_streams", path])
+              "-show_entries", "format=duration:stream=codec_type,r_frame_rate,width,height", path])
     if r.returncode != 0:
         raise RuntimeError(f"ffprobe 失败: {r.stderr[:300]}")
     info = json.loads(r.stdout)
@@ -102,8 +154,9 @@ def sample_frames(path, interval=0, max_frames=48, out_dir="frames"):
         interval = round(interval, 2)
     pattern = os.path.join(out_dir, "frame_%03d.jpg")
     # showinfo 让 ffmpeg 在 stderr 打印每帧 pts_time，保证时间戳精确
-    r = _run(["ffmpeg", "-y", "-i", path,
-              "-vf", f"fps=1/{interval},showinfo", "-q:v", "3", pattern])
+    limit = ["-frames:v", str(max_frames)] if type(max_frames) is int and max_frames > 0 else []
+    r = _run(["ffmpeg", "-y", "-nostats", "-i", path,
+              "-vf", f"fps=1/{interval},showinfo", *limit, "-q:v", "3", pattern])
     if r.returncode != 0:
         raise RuntimeError(f"ffmpeg 抽帧失败: {r.stderr[-300:]}")
     pts = [float(m) for m in re.findall(r"pts_time:([\d.]+)", r.stderr)]

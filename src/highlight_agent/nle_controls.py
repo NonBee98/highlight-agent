@@ -56,17 +56,24 @@ PROJECT_TABS_JS = r"""
       var vSw = vid();
       if (vSw && !vSw.paused) vSw.pause();
       // 不用旧 innerHTML 预填新轨：内容和外层的 task/track ID 必须同时更新。
-      push('task_idx', tb.dataset.task);
+      push('task_idx', tb.dataset.task + '|' + Date.now());
     }
     var addTab = e.target.closest && e.target.closest('.task-add');
-    if (addTab) { push('task_add', String(Date.now())); return; }
+    if (addTab) {
+      var player = vid();
+      if (player) player.pause();
+      push('task_add', String(Date.now()));
+    }
   });
 """
 
 TOOLBAR_JS = r"""
-  function cyclePlaybackRate(b, v) {
+  function cyclePlaybackRate(b, v, act) {
     var cur = window.NLE.rate || (v ? v.playbackRate : 1) || 1;
     var next = cur < 1.5 ? 2 : (cur < 2.5 ? 3 : 1);
+    if (act === 'normal') next = 1;
+    else if (act === 'faster') next = Math.min(3, cur + 1);
+    else if (act === 'slower') next = Math.max(1, cur - 1);
     window.NLE.rate = next;
     if (v) v.playbackRate = next;
     setSpeedLabel(b, next);
@@ -76,20 +83,24 @@ TOOLBAR_JS = r"""
   document.addEventListener('click', function (e) {
     var b = e.target.closest && e.target.closest('[data-act]');
     if (!b) return;
-    var act = b.dataset.act, w = wrap(), v = vid();
+    runToolbar(b.dataset.act, b, e.clientX);
+  });
+
+  function runToolbar(act, b, clientX) {
+    var w = wrap(), v = vid();
     if (act === 'undo') doUndo();
     else if (act === 'redo') doRedo();
     else if (act === 'select-all' && !b.disabled) selectAllClips(w);
     else if (act === 'add' && w && !editingLocked()) {
       createClipAtPlayhead(w);          // ＋：在播放头位置建最小切片
     }
-    else if (act === 'speed') {
-      cyclePlaybackRate(b, v);
+    else if (['speed','faster','slower','normal'].includes(act)) {
+      cyclePlaybackRate(b, v, act);
     } else if (act === 'del' || act === 'del-row') {
       var dw2 = wrap(); if (dw2) delSet(dw2);
     }
     else if (act === 'zoom-in' || act === 'zoom-out') {
-      if (w) zoomAt(w, window.NLE.zoom * (act === 'zoom-in' ? 1.5 : 1 / 1.5), e.clientX);
+      if (w) zoomAt(w, window.NLE.zoom * (act === 'zoom-in' ? 1.5 : 1 / 1.5), clientX);
     }
     else if (act === 'zoom-reset') {          // 重置时间轴：zoom 回 1
       if (w) zoomAt(w, 1);
@@ -103,7 +114,7 @@ TOOLBAR_JS = r"""
       window.NLE.loop = !window.NLE.loop;
       b.classList.toggle('on', window.NLE.loop);
     }
-  });
+  }
 
   function syncToolbar(v, busyNow) {
     if (window.NLE.rate) {
@@ -116,8 +127,9 @@ TOOLBAR_JS = r"""
     if (delBtn) delBtn.disabled = busyNow || !!frameWritePending() || (!window.NLE.selSet.size && window.NLE.kfSel < 0);
     var undoBtn = q(".tl-btn[data-act='undo']");
     var redoBtn = q(".tl-btn[data-act='redo']");
-    var canUndo = !busyNow && !framePending && window.NLE.undo.length > 0;
-    var canRedo = !busyNow && !framePending && window.NLE.redo.length > 0;
+    var canUndo = !busyNow && !framePending && (historyPending
+      ? canQueueUndo(historyPending) && !historyPending.edit.undo : window.NLE.undo.length > 0);
+    var canRedo = !busyNow && !framePending && !historyPending && window.NLE.redo.length > 0;
     if (undoBtn && undoBtn.disabled === canUndo) undoBtn.disabled = !canUndo;
     if (redoBtn && redoBtn.disabled === canRedo) redoBtn.disabled = !canRedo;
   }
@@ -133,86 +145,134 @@ TOOLBAR_JS = r"""
 
 EDITOR_EVENTS_JS = r"""
   function textTarget(t, selectingClips) {
-    // 切轨后 radio 仍可持有焦点；它没有待全选的文本。其他快捷键仍按原规则避开表单。
-    if (selectingClips && t && t.type === 'radio' && t.closest && t.closest('.tl-tracksel')) return false;
-    return t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT'
-              || t.tagName === 'OPTION' || t.isContentEditable);
+    // 切轨后的 radio 不包含文本；仅允许在鼠标所在的时间轴上全选。
+    if (selectingClips && t?.type === 'radio' && t.closest?.('.tl-tracksel')) return false;
+    return t && (['INPUT','TEXTAREA','SELECT','OPTION'].includes(t.tagName) || t.isContentEditable ||
+      t.closest?.('[role=textbox], [role=searchbox], [role=combobox], [role=listbox], [role=slider], [role=spinbutton]'));
   }
 
-  function handleSelectionKey(e, t) {
+  function consumeKey(e) {
+    e.preventDefault();
+    e.stopImmediatePropagation?.();
+  }
+
+  function selectByKey(e, t) {
     var w = q('.tl-wrap');
-    if (!w || menuEl || textTarget(t, true) || textTarget(document.activeElement, true)) return;
+    if (!w) return;
     var key = w.dataset.taskId + '|' + w.dataset.trackId;
     if ((timelineHover === key || timelineClick === key || timelineZone(t) === key)
-        && selectAllClips(w, e.repeat)) { e.preventDefault(); e.stopImmediatePropagation(); }
+        && selectAllClips(w, e.repeat)) consumeKey(e);
   }
 
-  function handleTimelineKey(e, t) {
-    if (e.code === 'Space' && t && (['prep_cfg_btn', 'route_cfg_btn', 'assess_cfg_btn'].includes(t.id)
-        || (t.closest && t.closest('.tl-clip-remove')))) return;
-    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && !e.isComposing && !e.defaultPrevented
-        && (e.code === 'KeyA' || (e.key || '').toLowerCase() === 'a')) {
-      handleSelectionKey(e, t);
+  function canImport(task) {
+    return currentTaskId() === task && !drag && !editingLocked() && !window.NLE.replacingSource &&
+      !projectOp && !restorePending && !editorDialog && !menuEl && !q('.pop-wrap:not(.pop-hidden), dialog[open]') &&
+      !pendingUploads.some(item => item.task === task);
+  }
+
+  function openVideo() {
+    const task = currentTaskId(), input = q('#video_src input[type=file]');
+    if (!canImport(task)) return;
+    if (input) {
+      if (!input.disabled && !input.closest('[inert], [aria-disabled=true]')) input.click();
       return;
     }
-    if (textTarget(t)) return;
-    var editingKey = ((e.ctrlKey || e.metaKey) && (e.code === 'KeyZ' || e.code === 'KeyY'))
-                  || e.code === 'Delete' || e.code === 'Backspace';
-    if (editingKey && editingLocked()) {
-      e.preventDefault(); e.stopImmediatePropagation(); return;
+    // Gradio 卸载了有片源的选择器。先选文件、再确认；取消不清空当前片源。
+    if (!task || !q('#video_src .filename')) return;
+    const picker = document.createElement('input');
+    picker.type = 'file'; picker.accept = 'video/*'; picker.hidden = true;
+    picker.oncancel = () => picker.remove();
+    picker.onchange = () => {
+      const file = picker.files[0];
+      picker.remove();
+      if (!file || !canImport(task)) return;
+      showEditorDialog({title:'更换当前项目的视频？', detail:file.name, accept:'导入视频',
+        message:'原有轨道、切片与编辑记录将被替换。'}, ok => {
+        if (ok && canImport(task)) window.NLE.importVideo(file);
+      });
+    };
+    document.body.appendChild(picker);
+    picker.click();
+  }
+
+  function handleTimelineKey(e, t, saveKey) {
+    const active = document.activeElement;
+    const editing = textTarget(t) || textTarget(active);
+    // 保留在描述框直接保存工作区的入口；自定义单键绝不能截走文字。
+    const saveDescription = saveKey && t === active && t?.id === 'ci_desc';
+    if (editing && !saveDescription && (textTarget(t, true) || textTarget(active, true))) return;
+    if ((e.code === 'Space' || e.key === ' ') && [t, active].some(el =>
+      el?.closest?.('button, a[href], summary, [role=button], [role=checkbox], [role=switch], [role=menuitem]'))) return;
+    const act = shortcuts.action(e);
+    if (!act || (editing && act !== (saveDescription ? 'save' : 'select-all'))) return;
+    if (act === 'select-all') {
+      if (!window.NLE.replacingSource) selectByKey(e, t);
+      return;
     }
-    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.code === 'KeyZ') {
-      doUndo(); e.preventDefault();
-    } else if (((e.ctrlKey || e.metaKey) && e.shiftKey && e.code === 'KeyZ')
-               || ((e.ctrlKey || e.metaKey) && e.code === 'KeyY')) {
-      doRedo(); e.preventDefault();
-    } else if (e.code === 'Space') {
-      var v = vid(); if (v) { togglePlayback(v); e.preventDefault(); }
-    } else if (e.code === 'ArrowLeft') { secStep(-1); e.preventDefault(); }
-    else if (e.code === 'ArrowRight') { secStep(1); e.preventDefault(); }
-    else if (e.code === 'Delete' || e.code === 'Backspace') {
-      var dw3 = wrap(); if (dw3) delSet(dw3);
+    const project = act === 'save' || act === 'open';
+    if (!project && act !== 'import' && !q('.tl-wrap')) return;
+    consumeKey(e);
+    if (e.repeat || drag || window.NLE.replacingSource) return;
+    // 撤销自己检查写锁：普通编辑在途时只登记意图，不读取上一条历史。
+    if (act === 'undo') return doUndo();
+    if (editingLocked()) return;
+    if (project) {
+      const button = q('#' + act + '_project');
+      if (button && !button.disabled && !processing()) button.click();
+      return;
     }
+    if (act === 'import') return openVideo();
+    const w = wrap();
+    if (!w || !dur(w)) return;
+    const key = ['slower','faster','normal'].includes(act) ? 'speed' : act;
+    const b = q('.tl-btn[data-act="' + key + '"]');
+    if (b?.disabled || (key === 'speed' && !b)) return;
+    runToolbar(act, b);
   }
 
   function handleEditorKey(e) {
-    var t = e.target;
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.getModifierState?.('AltGraph')) return;
+    const t = e.composedPath?.()[0] || e.target;
     if (drag && drag.kind === 'pin' && (e.key === 'Escape' || e.code === 'Escape')) {
-      cancelPinDrag(); e.preventDefault(); e.stopImmediatePropagation(); return;
+      cancelPinDrag(); consumeKey(e); return;
     }
+    const saveKey = (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey &&
+      (e.code === 'KeyS' || (!e.code && /^s$/i.test(e.key)));
     if (editorDialog) {
-      // Tab、Esc 和按钮的 Enter / 空格交还原生 dialog；不让快捷键穿透或触发浏览器保存。
+      // 不妨碍原生 dialog 的 Tab、Esc、Enter 与空格。
       e.stopImmediatePropagation();
-      if (((e.ctrlKey || e.metaKey) && (['KeyS','KeyZ','KeyY'].includes(e.code) || /^[szy]$/i.test(e.key))) ||
-          (e.code === 'Space' && (!t || t.tagName !== 'BUTTON'))) e.preventDefault();
+      if (saveKey || (e.code === 'Space' && t?.tagName !== 'BUTTON')) e.preventDefault();
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && !e.isComposing &&
-        (e.code === 'KeyS' || (e.key || '').toLowerCase() === 's')) {
-      e.preventDefault(); e.stopImmediatePropagation();
-      if (!e.repeat && !projectOp && !q('.pop-wrap:not(.pop-hidden)')) showFileDialog('save', q('#save_project'));
+    if (projectOp || restorePending || q('dialog[open]')) {
+      if (saveKey) consumeKey(e);
       return;
     }
-    if (projectOp || restorePending) return;
-    // 遮罩激活时，焦点即使还在齿轮按钮或落到 body，也不操作背后的时间轴。
     var popup = q('.pop-wrap:not(.pop-hidden)');
+    if (shortcuts.capture(e, popup)) return;
     if (popup) {
+      if (saveKey) return consumeKey(e);
       if (settingsHub.key(e, popup)) return;
-      if (e.key === 'Escape' && !e.isComposing) {
-        // 展开的下拉先自行关闭；质量筛选的折叠栏也有 aria-expanded，但不应拦截 Esc。
+      if (e.key === 'Escape') {
         if (!q('[role="combobox"][aria-expanded="true"], [aria-haspopup="listbox"][aria-expanded="true"]', popup)) {
-          if (settingsOrigin) { e.preventDefault(); e.stopImmediatePropagation(); }
+          if (settingsOrigin) consumeKey(e);
           popSet(popup.id, false, true);
         }
       } else stepSettingRadio(e, popup);
       return;
     }
-    handleTimelineKey(e, t);
+    if (menuEl || q('[role="combobox"][aria-expanded="true"]')) {
+      if (menuEl && e.key === 'Escape') { hideMenu(); consumeKey(e); }
+      if (saveKey) consumeKey(e);
+      return;
+    }
+    handleTimelineKey(e, t, saveKey);
   }
 
   document.addEventListener('keydown', handleEditorKey, true);
 
   function editorTick() {
+    shortcuts.sync();
     projectTick();
     receiveFileNotice();
     followTraceTail();
@@ -220,6 +280,13 @@ EDITOR_EVENTS_JS = r"""
     var running = processing(), busyNow = running && ownsProcessing();
     setEditBusy(busyNow);
     var w = wrap(), v = vid();
+    if (!w || !dur(w)) {
+      var newTrack = q('#new_edit_track');
+      if (newTrack) newTrack.disabled = true;
+      updTc(0, 0, 25);
+      v = null;
+    }
+    syncPageClock(w, v);
     receiveHistory();
     frameTick(w,v,busyNow);
     var allBtn = q(".tl-btn[data-act='select-all']"), edl = w && edlOf(w);

@@ -1,13 +1,12 @@
 import copy
 import os
 import queue
-import tempfile
-import threading
 import gradio as gr
 from . import scene_ui
 from .agent import device_ui
 from .agent.local_models import WEMM
 from .clip_notes import _line_id, _with_physical
+from .job_cancellation import job_folder, start_worker
 from .processing_jobs import _cancel_drained, _job_log, _model_update, _prog_html
 from .timeline_state import _active
 
@@ -128,11 +127,13 @@ def _scene_events(ui, key, local_model, prepared, state, tid, track_id, cancel, 
                 if not current():
                     raise InterruptedError
                 events.put(('progress', (0., '准备 WeMM 场景总览', None)))
-            folder = tempfile.mkdtemp(dir=ui.RUNS_DIR, prefix="scene-")
+            folder = job_folder(cancel, getattr(cancel, 'runs_dir', ui.RUNS_DIR), "scene-")
             if mode == "wemm":
                 events.put(("record", f"运行记录：runs/{os.path.basename(folder)}/"))
             result = _analyze_scene_clips(ui, mode, folder, prepared, measured, manual, cancel, report,
                                           current, wemm_batch, cloud)
+            if not current():
+                raise InterruptedError
             error = "选片结果与原切片不符，未修改轨道。"
             edl = _annotate_selected_clips(result, measured, manual, cancel)
             if mode == "wemm" and "anchors" in result:
@@ -154,7 +155,7 @@ def _scene_events(ui, key, local_model, prepared, state, tid, track_id, cancel, 
         except Exception as exc:
             events.put(("error", device_ui.device_message(exc) or error))
 
-    threading.Thread(target=analyze_scene_selection, daemon=True).start()
+    start_worker(cancel, analyze_scene_selection)
     yield {"agent_state": None, "agent_prog": _prog_html(0, "准备场景总览")}
     value = yield from _drain_scene_progress(events, cancel, logs, progress, completed, failure)
     if value is not None:
@@ -191,7 +192,7 @@ def _analyze_scene_clips(ui, mode, folder, prepared, measured, manual, cancel, r
         except ImportError:
             pass
     if session is None:
-        if ui._WIN_WARM and mode == "wemm" and not current():
+        if not current():
             raise InterruptedError
         result = analyze(video, clips, **options)
     else:
@@ -261,7 +262,7 @@ def _drain_scene_progress(events, cancel, logs, progress, completed, failure):
             yield update
             continue
         return value
-    yield failure("场景高光已取消。")
+    yield failure("高级处理已取消，未修改轨道。")
 
 
 def _commit_scene_selection(ui, value, current, failure, mode, manual, origin, prepared, state, tid, track_id,

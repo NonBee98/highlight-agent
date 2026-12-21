@@ -50,11 +50,12 @@ class DesktopStyles(unittest.TestCase):
                 strip = length('var(--ha-timeline-size, ', 'dvh', height)
                 edge = length('--ha-edge: ', 'dvh', height)
                 gutter = length('--ha-gutter: ', 'vw', width)
+                row_gap = length('--ha-row-gap: ', 'vw', width)
                 inset = length('--ha-inset: ', 'vw', width)
                 column = height - 2 * edge - 2 * (inset + 1)
                 card = length('flex-basis: ', '%', column)
                 center = width - 2 * (edge + gutter) - left - right
-                preview = height - 2 * edge - strip - gutter - 12
+                preview = height - 2 * edge - strip - row_gap - 12
                 self.assertGreaterEqual(center, 440)
                 self.assertTrue(205 <= left <= 288 and 242 <= right <= 338)
                 self.assertGreaterEqual(strip - 114, 32 + 72 + 16)  # ruler, track, scrollbar

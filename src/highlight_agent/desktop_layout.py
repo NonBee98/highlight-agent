@@ -6,7 +6,8 @@ DESKTOP_CSS = """
 #nle-tab {
   --ha-mark-scale: var(--nle-ui, 1);
   --ha-edge: clamp(6px, 1.3dvh, 14px);
-  --ha-gutter: clamp(7px, .6vw, 12px);
+  --ha-gutter: clamp(14px, 1vw, 18px);
+  --ha-row-gap: clamp(7px, .6vw, 12px);
   padding: var(--ha-edge); min-width: 0 !important;
 }
 #nle-tab #main_row {
@@ -89,7 +90,7 @@ DESKTOP_CSS = """
 /* Size only the outer Group (Gradio can repeat the id). The inner viewport
    gets what remains after frame 10, tabs 34, tools 36, panel 22 and wrap 12.
    At 240px this leaves room for ruler, pins, clip and horizontal scrollbar. */
-#nle-tab #main_row .nle-center { min-width: 0 !important; gap: var(--ha-gutter) !important; }
+#nle-tab #main_row .nle-center { min-width: 0 !important; gap: var(--ha-row-gap) !important; }
 #main_row .nle-center > #tl_container {
   --ha-strip: var(--ha-timeline-size, clamp(244px, 34dvh, 328px));
   flex: none !important; height: var(--ha-strip) !important; padding: 4px !important;

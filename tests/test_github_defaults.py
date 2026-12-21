@@ -27,7 +27,9 @@ class Isolated(unittest.TestCase):
         enter(patch.dict(os.environ, HIGHLIGHT_HOME=str(self.root), HIGHLIGHT_RUNTIME_ROOT=str(self.root),
                          HIGHLIGHT_PORTABLE='0', HF_HUB_OFFLINE='1', GRADIO_ANALYTICS_ENABLED='False',
                          GRADIO_TEMP_DIR=str(self.root / 'gradio')))
-        enter(patch.object(config, 'RUNS_DIR', str(self.root)))
+        enter(patch.object(config, 'ROOT_DIR', str(self.root)))
+        (self.root / 'runs').mkdir()
+        enter(patch.object(config, 'RUNS_DIR', str(self.root / 'runs')))
         enter(patch.object(accel, 'inventory', return_value=()))
         enter(patch.object(accel, '_default', 'cpu'))
         enter(patch.object(entrypoints, '_prepare_data', return_value=self.root))

@@ -204,18 +204,25 @@ class CpuBudget:
 
     def __init__(self, available_ram):
         self.available_ram = available_ram
-        self.require(8)  # 约 6.12 GiB BF16 权重，磁盘快照不再占一份匿名内存。
+        # 预算相对进程启动时计算。可用量已经扣除了已驻留的解释器和运行库。
+        free = self.require(8)
+        self.rss_limit = _peak_rss() + free - max(_GIB, free // 8)
 
     def require(self, gib):
-        if self.available_ram() < gib * _GIB:
+        free = self.available_ram()
+        if type(free) is not int or not 0 <= free < 1 << 63:
+            raise RuntimeError('无法确认可用系统内存')
+        if free < gib * _GIB:
             raise RuntimeError(f'本地 WeMM CPU 此阶段至少需要 {gib} GiB 可用内存，请释放内存后重试')
+        return free
 
     def begin(self):
         self.require(1)
 
     def stats(self):
         rss = _peak_rss()
-        if not 0 < rss <= 16 * _GIB:
-            raise RuntimeError('本地 WeMM CPU 驻留内存峰值异常或超过 16 GiB')
+        if type(rss) is not int or not 0 < rss <= self.rss_limit:
+            raise RuntimeError('本地 WeMM CPU 驻留内存超过本次可用预算')
         return dict(total_mib=0, budget_mib=0, allocator_fraction=0., free_before_mib=0, free_after_mib=0,
-                    peak_allocated_mib=0, peak_reserved_mib=0, peak_rss_mib=math.ceil(rss / _MIB))
+                    peak_allocated_mib=0, peak_reserved_mib=0, peak_rss_mib=math.ceil(rss / _MIB),
+                    rss_limit_mib=math.ceil(self.rss_limit / _MIB))

@@ -1,5 +1,10 @@
 """净片上的物理量，不评分、不切片。只使用片内 [start, end) 的视频 PTS。"""
 import math
+import struct
+import tempfile
+from contextlib import ExitStack, closing
+from heapq import merge
+from itertools import islice
 from bisect import bisect_right
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -154,17 +159,90 @@ def _observe(prev, gray, last, t, edge):
     return sample, pair
 
 
+_BLOCK = 512
+_WEIGHT = struct.Struct('=dd')
+
+
+def _read_rows(source, fmt, first, stop, cancel):
+    # 归并的多个游标共享同一个临时文件，读下一小批时各自恢复偏移。
+    while first < stop:
+        _check(cancel)
+        count = min(128, stop - first)
+        source.seek(first * fmt.size)
+        block = source.read(count * fmt.size)
+        if len(block) != count * fmt.size:
+            raise OSError('物理测量记录不完整')
+        yield from fmt.iter_unpack(block)
+        first += count
+
+
+class _Rows:
+    """短片只用内存。长片保留全精度观测，按原顺序重放，无需保留 Python 元组。"""
+    def __init__(self, stack, width, cancel):
+        self.fmt = struct.Struct('=' + 'd' * width)
+        self.file = stack.enter_context(tempfile.SpooledTemporaryFile(max_size=self.fmt.size * _BLOCK))
+        self.cancel = cancel
+        self.count = 0
+
+    def append(self, row):
+        self.file.write(self.fmt.pack(*row))
+        self.count += 1
+
+    def __len__(self):
+        return self.count
+
+    def __iter__(self):
+        return _read_rows(self.file, self.fmt, 0, self.count, self.cancel)
+
+    def quantile(self, column, q=.65):
+        # 与 _quantile 相同的求和顺序、(值, 权重) 顺序和逐项减法，不能换成分块分位数。
+        if self.count <= _BLOCK:
+            return _quantile([(row[column], row[0]) for row in self], q)
+        remaining = q * sum(row[0] for row in self)
+        with closing(self._sorted(column)) as ordered:
+            for value, weight in ordered:
+                remaining -= weight
+                if remaining <= 0:
+                    return value
+        return None
+
+    def _sorted(self, column):
+        with ExitStack() as stack:
+            source = stack.enter_context(tempfile.TemporaryFile())
+            rows = ((row[column], row[0]) for row in self)
+            while batch := list(islice(rows, _BLOCK)):
+                batch.sort()
+                for row in batch:
+                    source.write(_WEIGHT.pack(*row))
+            width = _BLOCK
+            # 每轮至多打开两个文件、16 个小读缓冲；不为每个有序段保留一个句柄。
+            while width < self.count:
+                stride = width * 16
+                dest = stack.enter_context(tempfile.TemporaryFile()) if stride < self.count else None
+                for base in range(0, self.count, stride):
+                    runs = (_read_rows(source, _WEIGHT, start, min(start + width, self.count), self.cancel)
+                            for start in range(base, min(base + stride, self.count), width))
+                    if dest is None:
+                        yield from merge(*runs)
+                        return
+                    for row in merge(*runs):
+                        dest.write(_WEIGHT.pack(*row))
+                source.close()
+                source, width = dest, stride
+
+
 class _Slice:
-    def __init__(self, clip, pool, cancel_event):
+    def __init__(self, clip, pool, cancel_event, files):
         self.clip = clip
         self.pool = pool
         self.cancel_event = cancel_event
         self.pending = deque()
         self.frames = self.attempts = 0
         self.first = self.last = None
-        self.edges = []
-        self.pairs = []
-        self.shake = []
+        self.edge = None
+        self.edges = _Rows(files, 2, cancel_event)
+        self.pairs = _Rows(files, 4, cancel_event)
+        self.shake = _Rows(files, 2, cancel_event)
         self.history = deque(maxlen=3)
         self.prev = None
         self.seam = None
@@ -197,13 +275,20 @@ class _Slice:
         self.frames += 1
         self.last, self.prev = t, gray
 
+    def _finish_edge(self, stop):
+        if self.edge is not None:
+            t, ratio = self.edge
+            if ratio is not None:
+                self.edges.append((min(0.5, stop - t), ratio))
+
     def _consume(self):
         # 严格按采样顺序归并；接缝后的首帧在这里重置历史，不影响尚未归并的前段。
         t, last, job = self.pending.popleft()
         edge, pair = job.result()
         _check(self.cancel_event)
         if edge is not None:
-            self.edges.append(edge)
+            self._finish_edge(edge[0])
+            self.edge = edge
         if pair is None:
             self.history.clear()
             return
@@ -222,24 +307,22 @@ class _Slice:
             f = (b - a) / (c - a)
             trend = u + (w - u) * f
             amplitude = float(np.linalg.norm(v - trend)) / (2 * (1 / db + (1 - f) / da + f / dc))
-            self.shake.append((amplitude, (c - a) / 2))
+            self.shake.append(((c - a) / 2, amplitude))
 
     def result(self):
         while self.pending:
             self._consume()
         end = self.clip['end']
         duration = end - self.clip['start']
-        times = [t for t, _ in self.edges] + [end]
-        edges = [(r, min(0.5, stop - t)) for (t, r), stop in zip(self.edges, times[1:])
-                 if r is not None]
-        blur = _quantile(edges, 0.5) if sum(w for _, w in edges) >= duration * 0.4 else None
+        self._finish_edge(end)
+        blur = self.edges.quantile(1, .5) if sum(w for w, _ in self.edges) >= duration * 0.4 else None
         local = change = camera = jitter = None
         tracked_time = sum(row[0] for row in self.pairs)
         if self.pairs and tracked_time >= duration * 0.35:
-            local, change = (_quantile([(row[i], row[0]) for row in self.pairs]) for i in (1, 2))
+            local, change = (self.pairs.quantile(i) for i in (1, 2))
             camera = sum(dt * speed for dt, _, _, speed in self.pairs) / tracked_time
-            if len(self.shake) >= 2 and sum(w for _, w in self.shake) >= duration * 0.25:
-                jitter = _quantile(self.shake)
+            if len(self.shake) >= 2 and sum(w for w, _ in self.shake) >= duration * 0.25:
+                jitter = self.shake.quantile(1)
         # 两种局部证据取较强的一档：%对角线/s，变化面积占比/s。
         moving = '未知'
         if local is not None:
@@ -247,7 +330,7 @@ class _Slice:
         physical = {'blur': _level(blur, 0.66, 0.81), 'motion': moving,
                     'shake': _level(jitter, 0.12, 0.4)}
         audit = {'first_pts': self.first, 'last_pts': self.last, 'frames': self.frames,
-                 'blur_frames': len(edges), 'edge_ratio': blur, 'attempts': self.attempts,
+                 'blur_frames': len(self.edges), 'edge_ratio': blur, 'attempts': self.attempts,
                  'tracked': len(self.pairs), 'tracked_seconds': tracked_time,
                  'local_pct_s': local, 'change_fraction_s': change,
                  'camera_pct_s': camera, 'shake_samples': len(self.shake), 'jitter_pct': jitter}
@@ -289,14 +372,15 @@ def measure(video, clips, *, seams=(), cancel_event=None, seek=False):
 def _measure(video, clips, seams, cancel_event, target=None):
     pool = ThreadPoolExecutor(max_workers=_WORKERS, thread_name_prefix='scene-physics')
     try:
-        return _decode(video, clips, seams, cancel_event, target, pool)
+        with ExitStack() as files:
+            return _decode(video, clips, seams, cancel_event, target, pool, files)
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
 
 
-def _decode(video, clips, seams, cancel_event, target, pool):
+def _decode(video, clips, seams, cancel_event, target, pool, files):
     out = []
-    current = _Slice(clips[0], pool, cancel_event)
+    current = _Slice(clips[0], pool, cancel_event, files)
     with Path(video).open('rb') as fp, av.open(fp, options={'protocol_whitelist': 'none'}) as src:
         if not src.streams.video:
             raise ValueError('净片没有视频流')
@@ -324,7 +408,9 @@ def _decode(video, clips, seams, cancel_event, target, pool):
             previous = t
             while current and t >= current.clip['end']:
                 out.append(current.result())
-                current = _Slice(clips[len(out)], pool, cancel_event) if len(out) < len(clips) else None
+                files.close()
+                current = (_Slice(clips[len(out)], pool, cancel_event, files)
+                           if len(out) < len(clips) else None)
             if not current:
                 break
             if t >= current.clip['start']:
@@ -335,6 +421,8 @@ def _decode(video, clips, seams, cancel_event, target, pool):
             raise ValueError('净片没有可解码画面')
     if current:
         out.append(current.result())
-        out.extend(_Slice(item, pool, cancel_event).result() for item in clips[len(out):])
+        for item in clips[len(out):]:
+            files.close()
+            out.append(_Slice(item, pool, cancel_event, files).result())
     _check(cancel_event)
     return out

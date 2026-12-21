@@ -256,8 +256,9 @@ TIMECODE_JS = r"""
   function setSpeedLabel(button, rate) {
     var label = rate + '×', title = '播放速度 ' + label;
     if (button.textContent !== label) button.textContent = label;
-    if (button.title !== title) {
-      button.title = title;
+    var hint = title + (button.dataset?.shortcutHint || '');
+    if (button.title !== hint) {
+      button.title = hint;
       button.setAttribute('aria-label', title);
     }
   }
@@ -312,7 +313,7 @@ TIMECODE_JS = r"""
   }
   document.addEventListener('keydown', function (e) {
     var inp = e.target.closest && e.target.closest('.nle-tc-in');
-    if (!inp) return;
+    if (!inp || e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') { commitTc(inp); e.preventDefault(); }
     else if (e.key === 'Escape') {     // 取消编辑：不 seek，交还绘制循环
       inp.dataset.cancel = '1'; inp.blur(); e.preventDefault(); }

@@ -33,7 +33,8 @@ STATE_JS = r"""
     var inp = q('#' + id + ' textarea, #' + id + ' input'); if (!inp) return;
     // Gradio 对相同输入去重；带递增序号的请求不需要先发空值。
     if (['frame_request','tl_edit','tl_sync','tl_tracks_sync','clip_edit','track_sel','kf_edit'].includes(id)) recentEdit = Date.now();
-    if (!['frame_request', 'tl_edit', 'clip_assess', 'clip_edit', 'manual_probe', 'track_request', 'project_command'].includes(id)) {
+    if (!['frame_request', 'tl_edit', 'tl_sync', 'tl_tracks_sync', 'kf_edit', 'clip_assess', 'clip_edit', 'manual_probe', 'track_request',
+          'project_command', 'task_add', 'task_del', 'task_idx', 'task_rename', 'track_del'].includes(id)) {
       inp.value = '';
       inp.dispatchEvent(new Event('input', {bubbles: true}));
     }
@@ -48,7 +49,7 @@ STATE_JS = r"""
     return mem[key] || (mem[key] = {undo: [], redo: []});
   }
   // 上限只认服务端已应用的值。两个栈的末尾都是下一次操作，原地裁剪以保留活动轨引用。
-  var historyLimit, seenPinNonces = new Set();
+  var historyLimit, seenNonces = new Set();
   function trimHistory(owner, limit) {
     var u = owner.undo, r = owner.redo;
     if (u.length > limit) u.splice(0, u.length - limit);
@@ -69,7 +70,13 @@ STATE_JS = r"""
   function activateTimeline(w) {
     var S = window.NLE, d = w.dataset;
     var key = d.taskId + '|' + d.trackId;
-    if (S.mounted === w && S.curTrack === key) return;
+    // Gradio 会原位复用 .tl-wrap，DOM 节点相同不代表仍是上次的剪点和选区。
+    if (S.mounted === w && S.curTrack === key && S.mountId === d.render) return;
+    S.mountId = d.render;
+    if (d.syncInput === '1') {
+      delete d.syncInput;
+      push('task_idx', 'sync|' + d.taskId);
+    }
     cancelPinDrag();
     hideMenu();
     pendingCardEdits.clear();
@@ -77,7 +84,8 @@ STATE_JS = r"""
     if (timelineClick !== key || d.resetUndo === '1') timelineClick = '';
     if (timelineHover !== key) timelineHover = '';
     if (changed || d.resetUndo === '1') editScrollLeft = 0;
-    if (changed && S.curTrack && v) S.mem[S.curTrack].t = v.currentTime;
+    // Gradio 可先换视频再换时间轴，不能在新 DOM 上读取上一页的播放位置。
+    if (changed && v && !v.paused) v.pause();
     var h = historyFor(d.taskId, d.trackId);
     var priorKf = !changed && S.kfSel >= 0 && d.resetUndo !== '1' && S.mounted ? kfOf(S.mounted)[S.kfSel] : null;
     S.mounted = w; S.curTrack = key;
@@ -104,7 +112,19 @@ STATE_JS = r"""
       previewTotal(clipForm(w, S.sel, restored.edl[S.sel]).scores);
     }
     paintSel(w);
-    if (changed && v && h.t != null) seek(h.t);
+    if (changed) S.pendingClock = dur(w) && h.t != null ? key : null;
+  }
+  function syncPageClock(w, v) {
+    var S = window.NLE;
+    if (!w || !dur(w) || restorePending || !v || !v.readyState || v.error
+        || !S.matchesMedia(w, v.currentSrc) || (v.src && v.currentSrc !== v.src)) return;
+    var history = S.mem[S.curTrack];
+    if (S.pendingClock === S.curTrack) {
+      S.pendingClock = null;
+      if (Number.isFinite(history.t)) seek(Math.min(history.t, dur(w)));
+    } else if (Number.isFinite(v.currentTime)) {
+      history.t = Math.min(v.currentTime, dur(w));
+    }
   }
 
   var bridgeSeq = 0;
@@ -115,12 +135,129 @@ STATE_JS = r"""
   function selection() {
     return {sel: window.NLE.sel, selSet: Array.from(window.NLE.selSet)};
   }
+  var historyPending = null, editBefore = null, trackChange = null;
+  function changingTrack() {
+    var w = q('.tl-wrap'), p = trackChange;
+    if (!p) return false;
+    if (!w || p.task !== w.dataset.taskId || Date.now() - p.sent > 10000 ||
+        (p.target ? p.target === w.dataset.trackId : !p.ids.includes(w.dataset.trackId))) {
+      trackChange = null;
+      return false;
+    }
+    return true;
+  }
+  function expectTrack(name) {
+    var w = q('.tl-wrap'); if (!w) return;
+    var ids = JSON.parse(w.dataset.trackIds || '{}');
+    trackChange = {task:w.dataset.taskId, target:ids[name], ids:Object.values(ids), sent:Date.now()};
+  }
+  document.addEventListener('change', function (e) {
+    if (e.target.closest?.('.tl-tracksel input[type=radio]')) expectTrack(e.target.value);
+  }, true);
+  function deleteTrack(w, name) {
+    var id = w && JSON.parse(w.dataset.trackIds || '{}')[name];
+    if (w === wrap() && id && id !== 'source') push('track_del', name + '|' + Date.now() + '|' + id);
+  }
+  function workspacePage() {
+    return q('#workspace_page textarea, #workspace_page input')?.value;
+  }
+  function cancelQuickUndo() {
+    if (historyPending?.edit) historyPending.edit.cancelled = true;
+  }
+  // 切换请求可能早于新 DOM；即使马上切回也不能复活旧意图。
+  window.addEventListener('pagehide', cancelQuickUndo);
+  document.addEventListener('click', function (e) {
+    if (historyPending?.edit && (menuEl || e.target.closest?.(
+        '[data-task], .task-add, .task-x, .tl-tracksel, #new_edit_track, #video_src, ' +
+        '#open_project, #save_project, #prep_cfg_btn, #route_cfg_btn, #assess_cfg_btn')))
+      cancelQuickUndo();
+  }, true);
+  document.addEventListener('focusin', function (e) {
+    if (historyPending?.edit && (textTarget(e.target) || e.target.closest?.('dialog, .pop-wrap'))) cancelQuickUndo();
+  }, true);
+  function canQueueUndo(pending) {
+    var edit = pending?.edit;
+    if (!edit || edit.cancelled) return false;
+    var S = window.NLE, w = q('.tl-wrap'), d = w?.dataset;
+    if (Date.now() - pending.sent >= 5000 || !w || d.taskId !== edit.task || d.trackId !== edit.track ||
+        edit.owner.undo.at(-1) !== edit.top || edit.owner.redo.at(-1) !== edit.redo ||
+        d.track !== 'edit' || d.mediaKey !== edit.media || d.resetUndo === '1' || workspacePage() !== edit.page ||
+        S.mem[edit.key] !== edit.owner || S.curTrack !== edit.key || S.replacingSource || changingTrack() ||
+        pendingUploads.some(item => item.task === edit.task) || drag || framePending || projectOp || restorePending ||
+        editorDialog || menuEl || S.busy || textTarget(document.activeElement) ||
+        q('.pop-wrap:not(.pop-hidden), dialog[open], [role="combobox"][aria-expanded="true"]')) {
+      edit.cancelled = true;
+      return false;
+    }
+    return true;
+  }
+  function editRendered(pending) {
+    var w = q('.tl-wrap');
+    if (w.dataset.editN !== String(pending.n) || w.dataset.render === pending.edit.render) return false;
+    // 不用 edlOf 的空数组兜底：数据尚未挂载和真实删空不能混为一谈。
+    try {
+      var rows = JSON.parse(q('.tl-data', w).textContent);
+      return JSON.stringify(rows.map(c => [c.start,c.end])) === pending.edit.expected;
+    } catch (_) { return false; }
+  }
+  function submitTimeline(w, id, payload, commit) {
+    if (historyPending || w !== wrap() || !q('#' + id + ' textarea, #' + id + ' input')) return;
+    if (id !== 'tl_tracks_sync') payload = {...payload, base:edlOf(w).map(c => [c.start,c.end])};
+    var data = scoped(w, payload);
+    historyPending = {n:bridgeSeq, sent:Date.now(), commit:commit};
+    // 仅普通剪点写入接受一次撤销，不为回放、源轨建片或轨道操作继续排队。
+    if (id === 'tl_edit' && w.dataset.track === 'edit') {
+      var expected = JSON.stringify(payload.edl.map(c => [c.start,c.end]));
+      if (expected !== JSON.stringify(payload.base)) {
+        var d = w.dataset, key = d.taskId + '|' + d.trackId, owner = window.NLE.mem[key];
+        historyPending.edit = {task:d.taskId, track:d.trackId, key:key, owner:owner,
+          top:owner.undo.at(-1), redo:owner.redo.at(-1),
+          page:workspacePage(), media:d.mediaKey, render:d.render, expected:expected};
+        var button = q(".tl-btn[data-act='undo']");
+        if (button) button.disabled = false;
+      }
+    }
+    push(id, data);
+  }
+  function finishTimelineWrite() {
+    var pending = historyPending;
+    if (!pending) return;
+    var box = q('#frame_reply textarea, #frame_reply input'), reply;
+    try { reply = JSON.parse(box.value); } catch (_) {}
+    var live = canQueueUndo(pending), edit = pending.edit;
+    if (reply && reply.history === true && reply.n === pending.n && Date.now() - pending.sent < 60000)
+      pending.ok = reply.ok === true;
+    if (pending.ok == null && Date.now() - pending.sent < 60000) return;
+    if (pending.ok && live && !editRendered(pending)) return;
+    historyPending = null;
+    if (!pending.ok) {
+      historyCard = null;
+      noteFile('时间轴已变化，本次操作未确认，请检查后重试。');
+      return;
+    }
+    if (edit && (workspacePage() !== edit.page || window.NLE.mem[edit.key] !== edit.owner)) return;
+    pending.commit();
+    // receiveHistory 还可能读到别的服务端操作，只允许回放刚入栈的这一条。
+    if (live && edit.undo && edit.owner.undo.length) applyHistory(true, edit.owner.undo.at(-1));
+  }
+  function submitEdit(w, id, payload) {
+    var prior = editBefore; editBefore = null;
+    if (editingLocked() || w !== wrap() || !prior || prior.w !== w ||
+        prior.snap.task_id !== w.dataset.taskId || prior.snap.track_id !== w.dataset.trackId) return;
+    var owner = historyFor(w.dataset.taskId, w.dataset.trackId);
+    submitTimeline(w, id, payload, function () {
+      // 从源轨建片的空快照由服务端投递给新轨，不能写进源轨。
+      if (prior.snap.track_id === 'source') return;
+      if (id === 'kf_edit') prior.snap.restore_kf = true;
+      else if (JSON.stringify(prior.snap.edl) === JSON.stringify(payload.edl)) return;
+      recordEdit(owner, JSON.stringify(prior.snap));
+    });
+  }
   function pushEdl(w, edl, selected) {
-    if (!editingLocked() && w === wrap())
-      push('tl_edit', scoped(w, {edl: edl, ...(selected || selection())}));
+    submitEdit(w, 'tl_edit', {edl:edl, ...(selected || selection())});
   }
   function pushKf(w, kf) {
-    if (!editingLocked() && w === wrap()) push('kf_edit', scoped(w, {kf: kf}));
+    submitEdit(w, 'kf_edit', {kf:kf});
   }
   function pushIdx(i) {
     var w = wrap();
@@ -134,6 +271,10 @@ STATE_JS = r"""
     (toUndo ? owner.undo : owner.redo).push(value);
   }
   function recordEdit(owner, value) {
+    var edit = JSON.parse(value);
+    if (edit.kind !== 'tracks') invalidateDeleteRedo(edit.task_id, edit.track_id);
+    else if (!edit.after.tracks.some(t => t.id === edit.after.changed_id))
+      invalidateDeleteRedo(edit.task_id, edit.after.changed_id, true);
     var replay = framePending && framePending.replay;
     if (replay && replay.owner === owner) {
       replay.newer++;
@@ -142,14 +283,28 @@ STATE_JS = r"""
     owner.redo.length = 0;
     remember(owner, true, value);
   }
-  function currentSnap(w) {
-    return scoped(w, {edl: edlOf(w), kf: kfOf(w), ...selection()});
+  function currentSnap(w, restoreKf) {
+    var edl = edlOf(w), selected = selection();
+    selected.selSet = selected.selSet.filter(i => i >= 0 && i < edl.length);
+    if (selected.sel >= edl.length) selected.sel = -1;
+    return {task_id:w.dataset.taskId, track_id:w.dataset.trackId, edl:edl,
+            kf:kfOf(w), restore_kf:!!restoreKf, ...selected};
   }
   function snapshot(w) {
-    // 默认轨建首片后由服务端把空快照发到新轨，不污染默认轨的历史。
-    if (w.dataset.track === 'src') return;
     receiveHistory();
-    recordEdit(historyFor(w.dataset.taskId, w.dataset.trackId), currentSnap(w));
+    editBefore = {w:w, snap:currentSnap(w, false)};
+  }
+  function invalidateDeleteRedo(task, track, freshDelete) {
+    // 本轨的重做按顺序仍可到达；只有主动再次删除才同时取代本轨旧删除。
+    for (var key of Object.keys(window.NLE.mem)) {
+      if (!key.startsWith(task + '|') || (!freshDelete && key === task + '|' + track)) continue;
+      var redo = window.NLE.mem[key].redo;
+      for (var i = redo.length - 1; i >= 0; i--) {
+        var action = JSON.parse(redo[i]);
+        if (action.kind === 'tracks' && action.after.changed_id === track &&
+            !action.after.tracks.some(t => t.id === track)) redo.splice(i, 1);
+      }
+    }
   }
   function validPin(snap) {
     if (typeof snap.task_id !== 'string' || !snap.task_id || typeof snap.track_id !== 'string' || !snap.track_id) return false;
@@ -161,57 +316,75 @@ STATE_JS = r"""
   }
   function receiveHistory(force) {
     syncHistoryLimit(force);
+    finishTimelineWrite();
     var box = q('#undo_push textarea') || q('#undo_push input');
     if (!box || !box.value || box.value === window.NLE.puNonce) return;
     try {
       var data = JSON.parse(box.value), snap = data.snap;
-      if (snap.kind === 'pin' || snap.kind === 'pin_move') {
-        if (!validPin(snap) || data.nonce == null) return;
-        // 重挂可能重投旧信箱。time_ns 超出 JS 安全整数范围，按原始数字串去重。
-        var token = typeof data.nonce === 'number' ? /"nonce"\s*:\s*(\d+)/.exec(box.value)[1] : data.nonce;
-        if (seenPinNonces.has(token)) { window.NLE.puNonce = box.value; return; }
-        seenPinNonces.add(token);
-        if (seenPinNonces.size > 256) seenPinNonces.delete(seenPinNonces.values().next().value);
-      }
+      if ((snap.kind === 'pin' || snap.kind === 'pin_move') && !validPin(snap)) return;
+      if (data.nonce == null) return;
+      // 重挂可能重投旧信箱。time_ns 超出 JS 安全整数范围，按原始数字串去重。
+      var token = typeof data.nonce === 'number' ? /"nonce"\s*:\s*(\d+)/.exec(box.value)[1] : data.nonce;
+      if (seenNonces.has(token)) { window.NLE.puNonce = box.value; return; }
+      seenNonces.add(token);
+      if (seenNonces.size > 256) seenNonces.delete(seenNonces.values().next().value);
       var owner = historyFor(snap.task_id, snap.track_id);
       recordEdit(owner, JSON.stringify(snap));
       window.NLE.puNonce = box.value;
     } catch (e) {}
   }
-  function applyHistory(undo) {
+  function trackReplay(w, snap, undo, top) {
+    var target = undo ? snap.before : snap.after, origin = undo ? snap.after : snap.before;
+    var changed = target.changed_id, dest = target.active_track;
+    if (snap.task_id !== target.task_id || origin.task_id !== target.task_id ||
+        snap.track_id !== snap.after.active_track || origin.changed_id !== changed ||
+        origin.track_id !== dest || target.track_id !== origin.active_track) return;
+    var removed = origin.tracks.find(t => t.id === changed);
+    if (!!removed === target.tracks.some(t => t.id === changed)) return;
+    if (!removed) return {payload:target, dest:dest, reverse:top};
+    // 旧活动轨可能已由另一条轨删除。只改反向步骤的配对归属，不改原快照或其他栈。
+    if (undo && target.track_id === changed && !Object.values(JSON.parse(w.dataset.trackIds)).includes(dest)) {
+      dest = 'source';
+      top = JSON.stringify({...snap, before:{...target, active_track:dest}, after:{...origin, track_id:dest}});
+    }
+    return {payload:{...target, removed:removed, destination:dest}, dest:dest, reverse:top};
+  }
+  function applyHistory(undo, expected) {
+    if (historyPending) {
+      if (undo && canQueueUndo(historyPending)) historyPending.edit.undo = true;
+      return;
+    }
     var S = window.NLE;
     if (editingLocked() || framePending || projectOp || restorePending || drag) return;
     receiveHistory();
     var w = wrap(), stack = undo ? S.undo : S.redo;
-    if (!w || !stack.length) return;
+    if (!w || !stack.length || (expected !== undefined && stack[stack.length - 1] !== expected)) return;
     var top = stack[stack.length - 1], snap = JSON.parse(top);
     var tracks = snap.kind === 'tracks';
     var target = tracks ? snap[undo ? 'before' : 'after'] : snap;
     if (target.task_id !== w.dataset.taskId || target.track_id !== w.dataset.trackId) return;
     if (snap.kind === 'pin' || snap.kind === 'pin_move') {
       if (!validPin(snap)) return;
-      // 图钉全项目共享，但动作只归发起轨。回放单枚差量，等对应回执再移栈。
+      // 只回放当前轨的一枚图钉，等对应回执再移栈。
       var cmd = snap.kind === 'pin_move'
         ? {op:'move_pin_history', from_at:undo ? snap.to_at : snap.from_at, to_at:undo ? snap.from_at : snap.to_at}
         : {op:'pin_history', time:snap.at, index:snap.index, present:undo ? !snap.added : snap.added};
       frameCommand(w, cmd, {owner:S.mem[S.curTrack], undo:undo, top:top, newer:0});
       return;
     }
-    stack.pop();
-    if (tracks) {
-      // 增删可改变激活轨，反方向操作应在恢复后的轨道上可用。
-      var dest = historyFor(target.task_id, target.active_track);
-      remember(dest, !undo, top);
-      push('tl_tracks_sync', scoped(w, target));
-      return;
-    }
-    remember(S, !undo, currentSnap(w));
-    S.sel = snap.sel ?? -1;
-    S.selSet = new Set(snap.selSet || []);
-    paintSel(w);
-    // EDL、关键帧和选择一次提交，避免 tl_idx 的旧响应覆盖新轨信息卡。
-    historyCard = S.sel >= 0 ? snap : null;
-    push('tl_sync', scoped(w, snap));
+    var replay = tracks && trackReplay(w, snap, undo, top);
+    if (tracks && !replay) return;
+    var dest = tracks ? historyFor(target.task_id, replay.dest) : S.mem[S.curTrack];
+    var reverse = tracks ? replay.reverse : JSON.stringify(currentSnap(w, snap.restore_kf !== false));
+    if (!tracks) historyCard = snap.sel >= 0 ? snap : null;
+    submitTimeline(w, tracks ? 'tl_tracks_sync' : 'tl_sync', tracks ? replay.payload : target, function () {
+      if (stack[stack.length - 1] !== top) return;
+      stack.pop();
+      // 跨轨增删的反向步骤属于实际恢复的轨；失败和过期请求不移动任一栈。
+      remember(dest, !undo, reverse);
+      if (!tracks) invalidateDeleteRedo(snap.task_id, snap.track_id);
+      else if (replay.payload.removed) invalidateDeleteRedo(snap.task_id, target.changed_id);
+    });
   }
   function doUndo() { applyHistory(true); }
   function doRedo() { applyHistory(false); }
@@ -233,6 +406,7 @@ STATE_JS = r"""
     var source = r.undo ? owner.undo : owner.redo, i = source.length - 1 - r.newer;
     if (source[i] !== r.top) return;  // 已重置或被上限裁掉
     source.splice(i, 1);
+    if (result.changed) invalidateDeleteRedo(...p.key.split('|'));
     if (result.changed && !r.newer) remember(owner, !r.undo, r.top);
   }
 """

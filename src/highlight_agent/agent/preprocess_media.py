@@ -1,5 +1,10 @@
 """预处理媒体读写：检测区间、提取剪点、转码及净时间轴产物。"""
 import json
+import tempfile
+import shutil
+from array import array
+from contextlib import ExitStack
+from itertools import chain
 import math
 import os
 import re
@@ -12,7 +17,6 @@ from . import tools as T
 # 同步流水线的设备快照，旁路重试也不能重读界面设置。
 _DEVICE_EVENT = ContextVar('preprocess_device', default=None)
 _RAW_FRAME_BYTES = 160 * 96 * 3
-_RAW_LIMIT = 1024 ** 3  # 不以截断的旁路样本判断整片。
 
 
 DEFAULTS = {
@@ -49,6 +53,26 @@ def _media_run(cmd):
     return T._run(cmd)
 
 
+def _logs(cmd):
+    return T._media_logs(cmd, _media_run, _DEVICE_EVENT.get())
+
+
+def _lines(log):
+    log.seek(0)
+    while line := log.readline(65537):
+        _check_cancel(_DEVICE_EVENT.get())
+        if len(line) > 65536:
+            raise ValueError("媒体探测日志单行过长")
+        yield line.rstrip("\r\n")
+
+
+def _tail(log):
+    last = ""
+    for line in _lines(log):
+        last = (last + line + "\n")[-300:]
+    return last
+
+
 def _quality_pass(video, duration, *, black=None, freeze=None, blur=None):
     # 同一输入流只解码一次。每路独立 -vf/-f null，沿用单项扫描的自动选流和
     # 像素格式协商。串联时 blackdetect 会先将 RGB 转为 YUV，改变后两项结果。
@@ -63,29 +87,35 @@ def _quality_pass(video, duration, *, black=None, freeze=None, blur=None):
         # 多路时只把模糊分数及其时间戳写到 stdout，隔离并行日志和其他元数据。
         output = ":key=lavfi.blur:file=-" if filters else ""
         filters.append("fps=4,blurdetect,metadata=mode=print" + output)
-    cmd = ["ffmpeg", "-loglevel", "level+info", "-hwaccel", "none", "-i", video]
+    cmd = ["ffmpeg", "-nostats", "-loglevel", "level+info", "-hwaccel", "none", "-i", video]
     for vf in filters:
         cmd.extend(["-vf", vf, "-an", "-f", "null", "-"])
-    r = _media_run(cmd)
-    # 解码错误（如帧校验失败）不一定导致非零退出。VFR 经空封装器舍入后的
-    # DTS 重复不是输入错误：检测器在封装前已取得原始 PTS。
-    error = re.search(r"^(?:\[(?!null @ )[^\]\n]+ @ [^\]\n]+\] )*"
-                      r"\[(?:error|fatal|panic)\] .+", r.stderr, re.M)
-    if r.returncode != 0 or error:
-        raise RuntimeError(f"视频质量检测失败: {(error[0] if error else r.stderr)[-300:]}")
-
-    black_iv = _detected_intervals(r.stderr, "black", duration) if black is not None else []
-    freeze_iv = _detected_intervals(r.stderr, "freeze", duration) if freeze is not None else []
-    blur_iv = []
-    if blur is not None:
-        metadata = r.stdout.splitlines()
-        if len(filters) == 1:
-            # 单项沿用原命令，兼容不能将 metadata 输出到管道的 FFmpeg。
-            metadata.extend(line for line in _filter_lines(r.stderr, "metadata")
-                            if line.startswith(("frame:", "lavfi.blur=")))
-        if not metadata and "Output file is empty" not in r.stderr:
-            raise ValueError("模糊检测未输出帧信息")
-        blur_iv = _blur_intervals(metadata, *blur, duration)
+    with _logs(cmd) as (rc, out, err):
+        # VFR 经空封装器舍入后的 DTS 重复不是输入错误，检测器拿到的是原始 PTS。
+        diagnostic = re.compile(r"^(?:\[(?!null @ )[^\]\n]+ @ [^\]\n]+\] )*"
+                                r"\[(?:error|fatal|panic)\] .+")
+        empty = False
+        for line in _lines(err):
+            if diagnostic.match(line):
+                raise RuntimeError(f"视频质量检测失败: {line[-300:]}")
+            empty |= "Output file is empty" in line
+        if rc:
+            raise RuntimeError(f"视频质量检测失败: {_tail(err)}")
+        black_iv = _detected_intervals(_lines(err), "black", duration) if black is not None else []
+        freeze_iv = _detected_intervals(_lines(err), "freeze", duration) if freeze is not None else []
+        blur_iv = []
+        if blur is not None:
+            metadata = _lines(out)
+            if len(filters) == 1:
+                metadata = chain(metadata, (value for line in _lines(err)
+                                            for value in _filter_lines(line, "metadata")
+                                            if value.startswith(("frame:", "lavfi.blur="))))
+            first = next(metadata, None)
+            if first is None:
+                if not empty:
+                    raise ValueError("模糊检测未输出帧信息")
+            else:
+                blur_iv = _blur_intervals(chain((first,), metadata), *blur, duration)
     return black_iv, freeze_iv, blur_iv
 
 
@@ -96,27 +126,29 @@ def _filter_lines(log, name):
 
 def _detected_intervals(log, kind, duration):
     # 沿用原正则的冒号后紧跟数值规则，不能在提速时改变既有剔除范围。
-    text = "\n".join(_filter_lines(log, kind + "detect"))
-    starts = [float(x) for x in re.findall(rf"{kind}_start:([\d.]+)", text)]
-    ends = [float(x) for x in re.findall(rf"{kind}_end:([\d.]+)", text)]
+    starts, ends = [], []
+    for line in log.splitlines() if isinstance(log, str) else log:
+        for text in _filter_lines(line, kind + "detect"):
+            starts.extend(float(x) for x in re.findall(rf"{kind}_start:([\d.]+)", text))
+            ends.extend(float(x) for x in re.findall(rf"{kind}_end:([\d.]+)", text))
     return _pair_intervals(starts, ends, duration)
 
 
 def _blur_intervals(metadata, blur_th, min_d, duration):
     # 帧头和分数必须配对；纯色帧的 ±nan 仍按旧逻辑跳过，不能算作清晰帧。
-    series = []
-    if len(metadata) % 2:
-        raise ValueError("模糊检测帧信息不完整")
-    for i in range(0, len(metadata), 2):
-        header = re.fullmatch(r"frame:\s*\d+\s+pts:\s*-?\d+\s+pts_time:(\S+)\s*", metadata[i])
-        score = re.fullmatch(r"lavfi\.blur=(\S+)", metadata[i + 1])
+    iv, start = [], None
+    lines = iter(metadata)
+    for line in lines:
+        value = next(lines, None)
+        if value is None:
+            raise ValueError("模糊检测帧信息不完整")
+        header = re.fullmatch(r"frame:\s*\d+\s+pts:\s*-?\d+\s+pts_time:(\S+)\s*", line)
+        score = re.fullmatch(r"lavfi\.blur=(\S+)", value)
         if not header or not score:
             raise ValueError("模糊检测帧信息格式错误")
         t, b = float(header[1]), float(score[1])
-        if t >= 0 and math.isfinite(t) and math.isfinite(b):
-            series.append((t, b))
-    iv, start = [], None
-    for t, b in series:
+        if not (t >= 0 and math.isfinite(t) and math.isfinite(b)):
+            continue
         if b < blur_th:
             if start is None:
                 start = t
@@ -177,24 +209,44 @@ def _finite_time(value):
 def _keyframe_pts(video):
     # nokey 仅作解码优化，部分解码器仍会输出非关键帧。时间原点与
     # ffmpeg 的 trim 一致，不能减去首个视频帧时间而消掉音视频偏移。
-    r = _media_run(["ffprobe", "-v", "error", "-skip_frame", "nokey",
-                "-select_streams", "v:0", "-show_entries",
-                "frame=key_frame,pts_time,best_effort_timestamp_time:format=start_time",
-                "-of", "json", video])
-    if r.returncode != 0:
-        raise RuntimeError(f"ffprobe 关键帧探测失败: {r.stderr[-300:]}")
-    data = json.loads(r.stdout)
-    origin = _finite_time(data.get("format", {}).get("start_time")) or 0.0
-    pts = set()
-    for frame in data.get("frames", []):
-        if not isinstance(frame, dict) or str(frame.get("key_frame")) != "1":
-            continue
-        t = _finite_time(frame.get("pts_time"))
-        if t is None:
-            t = _finite_time(frame.get("best_effort_timestamp_time"))
-        if t is not None and t >= origin and math.isfinite(t - origin):
-            pts.add(round(t - origin, 6))
-    return sorted(pts)
+    cmd = ["ffprobe", "-v", "error", "-skip_frame", "nokey", "-select_streams", "v:0",
+           "-show_entries", "frame=key_frame,pts_time,best_effort_timestamp_time:frame_side_data=:format=start_time",
+           "-of", "compact", video]
+    with _logs(cmd) as (rc, out, err):
+        if rc:
+            raise RuntimeError(f"ffprobe 关键帧探测失败: {_tail(err)}")
+        return _keyframe_times(_lines(out))
+
+
+def _keyframe_times(lines):
+    # format 写在 frames 之后；只暂存每个候选的一个 double，不保留逐帧字典。
+    times = array('d')
+    origin = 0.0
+    for line in lines:
+        if line.startswith('{'):
+            # 兼容直接回传单行 JSON 的旧执行器。
+            data = json.loads(line)
+            origin = _finite_time(data.get('format', {}).get('start_time')) or 0.0
+            frames = data.get('frames', ())
+        else:
+            section, *fields = line.split('|')
+            item = dict(field.split('=', 1) for field in fields if '=' in field)
+            if section == 'format':
+                origin = _finite_time(item.get('start_time')) or 0.0
+            frames = (item,) if section == 'frame' else ()
+        for frame in frames:
+            if not isinstance(frame, dict) or str(frame.get('key_frame')) != '1':
+                continue
+            t = _finite_time(frame.get('pts_time'))
+            if t is None:
+                t = _finite_time(frame.get('best_effort_timestamp_time'))
+            if t is not None:
+                times.append(t)
+    # 常规解码按显示顺序输出，异常的乱序或重复 PTS 仍按旧逻辑排序去重。
+    pts = [round(t - origin, 6) for t in times if t >= origin and math.isfinite(t - origin)]
+    if any(pts[i] <= pts[i - 1] for i in range(1, len(pts))):
+        return sorted(set(pts))
+    return pts
 
 
 def extract_iframes(video, out_dir, extract_jpg=True):
@@ -205,18 +257,20 @@ def extract_iframes(video, out_dir, extract_jpg=True):
     # 无效时间后的图片前移。用微秒整数避免 showinfo 的 pts_time 丢精度。
     os.makedirs(out_dir, exist_ok=True)
     pattern = os.path.join(out_dir, "i_%05d.jpg")
-    r = _media_run(["ffmpeg", "-y", "-hwaccel", "none", "-copyts", "-start_at_zero", "-skip_frame",
-                "nokey", "-i", video, "-map", "0:v:0", "-vf",
-                "select=key,settb=AVTB,showinfo", "-fps_mode", "passthrough",
-                "-q:v", "3", pattern])
-    if r.returncode != 0:
-        raise RuntimeError(f"关键帧抽取失败: {r.stderr[-300:]}")
+    cmd = ["ffmpeg", "-y", "-nostats", "-hwaccel", "none", "-copyts", "-start_at_zero", "-skip_frame",
+           "nokey", "-i", video, "-map", "0:v:0", "-vf", "select=key,settb=AVTB,showinfo",
+           "-fps_mode", "passthrough", "-q:v", "3", pattern]
     images = {}
-    for n, us in re.findall(r"\[Parsed_showinfo_\d+ [^\]]+\]\s+n:\s*(\d+)"
-                            r"\s+pts:\s*(\d+)\s+.*?\biskey:1\b", r.stderr):
-        path = os.path.join(out_dir, f"i_{int(n) + 1:05d}.jpg")
-        if os.path.isfile(path):
-            images.setdefault(int(us) / 1_000_000, path)
+    info = re.compile(r"\[Parsed_showinfo_\d+ [^\]]+\]\s+n:\s*(\d+)"
+                      r"\s+pts:\s*(\d+)\s+.*?\biskey:1\b")
+    with _logs(cmd) as (rc, _, err):
+        if rc:
+            raise RuntimeError(f"关键帧抽取失败: {_tail(err)}")
+        for line in _lines(err):
+            for n, us in info.findall(line):
+                path = os.path.join(out_dir, f"i_{int(n) + 1:05d}.jpg")
+                if os.path.isfile(path):
+                    images.setdefault(int(us) / 1_000_000, path)
     if not images:
         raise RuntimeError("未探测到任何有效关键帧")
     pts = sorted(images)
@@ -227,25 +281,23 @@ def extract_scene_frames(video, out_dir,
                          threshold=DEFAULTS["scene_threshold"],
                          extract_jpg=True):
     """返回切换帧路径和 PTS；只取切点时不生成图片。"""
+    cmd = ["ffmpeg", "-nostats", "-hwaccel", "none", "-i", video,
+           "-vf", f"select='gt(scene,{threshold})',showinfo"]
+    if extract_jpg:
+        os.makedirs(out_dir, exist_ok=True)
+        pattern = os.path.join(out_dir, "s_%05d.jpg")
+        cmd.extend(["-y", "-fps_mode", "vfr", "-q:v", "4", pattern])
+    else:
+        cmd.extend(["-an", "-f", "null", "-"])
+    with _logs(cmd) as (rc, _, err):
+        if rc:
+            if extract_jpg and any("Nothing was written" in line for line in _lines(err)):
+                return [], []
+            raise RuntimeError(f"场景切换帧抽取失败: {_tail(err)}")
+        pts = [float(m) for line in _lines(err) for m in re.findall(r"pts_time:([\d.]+)", line)]
     if not extract_jpg:
-        r = _media_run(["ffmpeg", "-hwaccel", "none", "-i", video,
-                    "-vf", f"select='gt(scene,{threshold})',showinfo",
-                    "-an", "-f", "null", "-"])
-        pts = sorted(float(m) for m in
-                     re.findall(r"pts_time:([\d.]+)", r.stderr))
+        pts.sort()
         return [], pts
-    os.makedirs(out_dir, exist_ok=True)
-    pattern = os.path.join(out_dir, "s_%05d.jpg")
-    r = _media_run(["ffmpeg", "-y", "-hwaccel", "none", "-i", video,
-                "-vf", f"select='gt(scene,{threshold})',showinfo",
-                "-fps_mode", "vfr", "-q:v", "4", pattern])
-    if r.returncode != 0:
-        # 阈值过高没有任何切换点时 image2 会报 "Nothing was written"——
-        # 这不是错误，按空结果返回（交给保底逻辑处理）
-        if "Nothing was written" in r.stderr:
-            return [], []
-        raise RuntimeError(f"场景切换帧抽取失败: {r.stderr[-300:]}")
-    pts = [float(m) for m in re.findall(r"pts_time:([\d.]+)", r.stderr)]
     frames = [os.path.join(out_dir, f"s_{i + 1:05d}.jpg")
               for i in range(len(pts))]
     frames = [f for f in frames if os.path.exists(f)]
@@ -304,14 +356,32 @@ def _render_cleaned(video, cleaned_path, good, has_audio, raw_path=None):
                        "scale=160:96:force_original_aspect_ratio=decrease,"
                        "pad=160:96:(ow-iw)/2:(oh-ih)/2:color=0x7c7468,"
                        "format=rgb24[small]")
-        sidecar = ["-frames:v", str(_RAW_LIMIT // _RAW_FRAME_BYTES),
+        # RGB 直接落盘，提取特征时只按索引读取一批。限制临时磁盘占用而非片长。
+        budget = shutil.disk_usage(os.path.dirname(os.path.abspath(raw_path))).free // 4
+        max_frames = budget // _RAW_FRAME_BYTES
+        if not max_frames:
+            raise RuntimeError("旁路抽帧超出临时空间预算")
+        sidecar = ["-frames:v", str(max_frames),
                    "-map", "[small]", "-c:v", "rawvideo", "-threads:v", "1",
                    "-f", "rawvideo", raw_path]
-    r = _media_run(["ffmpeg", "-y", "-hwaccel", "none", "-i", video, "-filter_complex", ";".join(filters),
-                *sidecar, "-map", source, *audio, "-c:v", "libx264", "-preset", "veryfast",
-                "-crf", "20", "-pix_fmt", "yuv420p", cleaned_path])
-    if r.returncode != 0 or not os.path.exists(cleaned_path):
-        raise RuntimeError(f"视频转码失败: {r.stderr[-300:]}")
+    graph = ";".join(filters)
+    with ExitStack() as stack:
+        args = ["-filter_complex", graph]
+        # Windows 命令行有长度上限；不得只拼前 N 段。保持原有 trim 与 concat 计时。
+        if len(graph) > 24000 and not accel.apple_silicon():
+            tmp = stack.enter_context(tempfile.TemporaryDirectory(dir=os.path.dirname(cleaned_path)))
+            script = os.path.join(tmp, 'clean.ffscript')
+            with open(script, 'x', encoding='ascii') as f:
+                f.write(graph)
+            args = ['-/filter_complex', script]
+        cmd = ["ffmpeg", "-y", "-hwaccel", "none", "-i", video, *args,
+               *sidecar, "-map", source, *audio, "-c:v", "libx264", "-preset", "veryfast",
+               "-crf", "20", "-pix_fmt", "yuv420p", cleaned_path]
+        with _logs(cmd) as (rc, _, err):
+            if rc or not os.path.exists(cleaned_path):
+                raise RuntimeError(f"视频转码失败: {_tail(err)}")
+            if raw_path and os.path.getsize(raw_path) >= max_frames * _RAW_FRAME_BYTES:
+                raise RuntimeError("旁路抽帧达到上限，不能使用可能截断的样本")
 
 
 def cleaned_time(t, good):
@@ -334,29 +404,34 @@ def _export_audio(video, out_dir, probe, report):
     if probe["has_audio"]:
         report(.96, "正在提取音频")
         audio_path = os.path.join(out_dir, "audio.wav")
-        r = _media_run(["ffmpeg", "-y", "-hwaccel", "none", "-i", video, "-vn", "-ac", "1",
-                    "-ar", "16000", audio_path])
-        if r.returncode != 0:
-            audio_path = None
+        cmd = ["ffmpeg", "-y", "-nostats", "-hwaccel", "none", "-i", video, "-vn", "-ac", "1",
+               "-ar", "16000", audio_path]
+        with _logs(cmd) as (rc, _, err):
+            if rc:
+                audio_path = None
     return audio_path
 
 
 def _save_motion(out_dir, motion_result, good, cancel_event):
     if motion_result is None:
         return None, 0
-    rows = []
-    for m in motion_result["samples"]:
-        _check_cancel(cancel_event)
-        if not any(gs <= m.mid < ge for gs, ge in good):
-            continue
-        row = m.to_dict()
-        for k in ("t0", "t1", "mid"):
-            row[k] = cleaned_time(row[k], good)
-        rows.append(row)
+    count = 0
     motion_path = os.path.join(out_dir, "motion.json")
     with open(motion_path, "w", encoding="utf-8") as f:
-        json.dump(rows, f)
-    return motion_path, len(rows)
+        f.write('[')
+        for m in motion_result["samples"]:
+            _check_cancel(cancel_event)
+            if not any(gs <= m.mid < ge for gs, ge in good):
+                continue
+            row = m.to_dict()
+            for k in ("t0", "t1", "mid"):
+                row[k] = cleaned_time(row[k], good)
+            if count:
+                f.write(', ')
+            f.write(json.dumps(row))
+            count += 1
+        f.write(']')
+    return motion_path, count
 
 
 def save_outputs(video, out_dir, *, strategy, strategy_label, probe, good, bad, removed_sec,

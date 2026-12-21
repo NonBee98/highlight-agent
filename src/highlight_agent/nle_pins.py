@@ -1,11 +1,11 @@
 """逐帧命令、图钉选择、拖动与异步回执。"""
 
 PINS_JS = r"""
-  // 图钉属于当前素材，选中态只属于当前轨。只传时间和目标标识，不接受浏览器给出的元数据。
+  // 图钉及其选中态均属于当前项目的当前轨。只传时间和目标标识，不接受浏览器给出的元数据。
   var framePending = null, stepQueue = [], pinScope = '', chosenPins = [], paintedPins;
-  function frameWritePending() {
-    return framePending && framePending.key === window.NLE.curTrack &&
-           ['pin','unpin','move_pin','cut'].includes(framePending.op);
+  function frameWritePending(switching) {
+    return !!historyPending || (!switching && changingTrack()) ||
+      (framePending && framePending.key === window.NLE.curTrack && framePending.op !== 'step');
   }
   function frameClock(w, v) {
     return compMode(w) ? (window.NLE.dispT ?? comp2src(w, v.currentTime)) : v.currentTime;
@@ -167,7 +167,8 @@ PINS_JS = r"""
     var track = q('.tl-track', w), pair = qa('.tl-pin', w).filter(p => Number(p.dataset.at) === at);
     if (!track || !track.getBoundingClientRect || pair.length !== 2 || !pair.includes(b) || !pair.every(p => p.style)) return;
     drag = {kind:'pin', w:w, key:window.NLE.curTrack, track:track, duration:dur(w), v:v, src:v.currentSrc,
-            at:at, x0:e.clientX, y0:e.clientY, pair:pair, left:pair.map(p => p.style.left)};
+            at:at, x0:e.clientX, y0:e.clientY, pair:pair, left:pair.map(p => p.style.left),
+            motion:dragMotion(e, track, at / dur(w))};
   }
   function livePinDrag(g) {
     var w = g.w;
@@ -196,16 +197,20 @@ PINS_JS = r"""
     if (!Number.isFinite(x)) return cancelPinDrag();
     g.x = x;
     if (Math.abs(e.clientY - g.y0) > 3) skipPinClick = true;
-    if (Math.abs(x - g.x0) <= 3) {
+    // 普通拖动回到起点附近时撤回；切换过 Shift 后，鼠标回到原位不代表图钉也回到原位。
+    var ratio = dragRatio(g, x, e.shiftKey);
+    if (!Number.isFinite(ratio)) return cancelPinDrag();
+    if ((!g.moved || !g.motion.fine) && Math.abs(x - g.x0) <= 3) {
       if (g.moved) resetPinPreview(g);
       if (end) drag = null;
       return;
     }
     g.moved = skipPinClick = true;
-    // 始终按整轨的新矩形定位（已含缩放、横向滚动），不按显示 FPS 舍入或限制跨钉。
-    var r = g.track.getBoundingClientRect();
-    if (!(r.width > 0) || !Number.isFinite(r.width) || !Number.isFinite(r.left)) return cancelPinDrag();
-    var ratio = Math.max(0, Math.min(1, (x - r.left) / r.width));
+    if (Math.abs(ratio * g.duration - g.at) < 1e-9) {
+      resetPinPreview(g);
+      if (end) drag = null;
+      return;
+    }
     g.pair.forEach(function (p) { p.dataset.dragging = '1'; p.style.left = ratio * 100 + '%'; });
     if (!end) return;
     drag = null;

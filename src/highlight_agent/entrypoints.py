@@ -86,6 +86,13 @@ def gui() -> int:
     try:
         with media_path(_prepare_data()):
             os.environ.setdefault('GRADIO_ANALYTICS_ENABLED', 'False')
+            # 只为实际启动的桌面编辑器启用单槽。命令行、导入和自检不创建后台模型。
+            if sys.platform == 'win32':
+                os.environ.setdefault('HIGHLIGHT_WIN_WARM', '1')
+            elif sys.platform == 'darwin':
+                os.environ.setdefault('HIGHLIGHT_MAC_WARM', '1')
+            if sys.platform in ('win32', 'darwin'):
+                os.environ.setdefault('HIGHLIGHT_LOCAL_REUSE', '1')
             # Check optional AI only after the data and media security checks.
             from . import runtime_setup
             runtime_setup.use_console(sys.stderr)

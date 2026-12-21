@@ -34,7 +34,7 @@ def on_frame_edit(ui, text, state, assess_cursor=None):
                 and not state.get('_source', {}).get('expired') and not ui._busy(task))
 
     def commit_pins(pins, result, snap=None):
-        updated = dict(task, frame_pins=pins)
+        updated = dict(task, tracks=[dict(t, frame_pins=pins) if t is act else t for t in task['tracks']])
         result['tl_html'] = ui._render_task(updated, state)[0]
         if not current():
             return reply(error='操作已过期。')
@@ -89,7 +89,7 @@ def on_frame_edit(ui, text, state, assess_cursor=None):
             return _edit_frame_pin(op, keys, task, req, assess_cursor, current, reply, commit_pins)
         else:
             raise ValueError
-        if ui._busy(task) or state.get('_source', {}).get('expired'):
+        if not current():
             return reply(error='操作已过期。')
         _mark_track_write(req, assess_cursor)
         latest = _replace_task(ui._edit_state(state), after)
@@ -108,7 +108,7 @@ def _move_frame_pin(op, task, req, assess_cursor, current, reply, commit_pins):
         raise ValueError
     if not current():
         return reply(error='操作已过期。')
-    pins = list(task.get('frame_pins', []))
+    pins = list(_active(task).get('frame_pins', []))
     missing = start not in pins
     if missing and not replay:
         return reply(error='图钉已变化，请重新选择。')
@@ -138,10 +138,10 @@ def _edit_frame_pin(op, keys, task, req, assess_cursor, current, reply, commit_p
         present = op == 'pin'
     if not current():
         return reply(error='操作已过期。')
-    pins = list(task.get('frame_pins', []))
+    pins = list(_active(task).get('frame_pins', []))
     if op == 'step' or (op == 'pin' and at in pins):
         return reply(at=at)
-    # 图钉项目内共享，历史按轨独立。其他轨可能已达到目标，不能再移动该图钉。
+    # 回放只作用于请求命中的轨道；重复回包不重新排列颜色。
     if replay and (at in pins) == present:
         _mark_track_write(req, assess_cursor)
         return reply(ok=True, changed=False)

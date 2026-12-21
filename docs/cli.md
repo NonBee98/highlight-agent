@@ -45,6 +45,7 @@ highlight preprocess input.mp4 --target-clips 8 --merge-encoder mobilenet -o cle
 | --- | --- |
 | `--merge-encoder none` | 不合并相邻段，保留短片段，忽略目标数。不调用合并模型。质量筛选仍生效 |
 | `--target-clips 0` | 默认按相似度阈值合并 |
+| `--merge-continuity` | 默认关闭。相邻两段的首尾帧相似度不足时，用已有的多帧样本复核边界，组内各段的中心相似度仍须达标。仅在启用合并且 `--target-clips` 为 `0` 时生效 |
 | `--target-clips N` | `N` 取 `1` 到 `9999` 的整数。优先合并相似的相邻段，不再用阈值阻止合并，也不会为了凑数拆片 |
 | `--merge-encoder viclip` | 默认精细合并。先用 MobileNet 检查候选，需要进一步比较时才用 ViCLIP |
 | `--merge-encoder mobilenet` | 极速合并，跳过 ViCLIP。不会改变 `auto` 用来选高光的模型 |

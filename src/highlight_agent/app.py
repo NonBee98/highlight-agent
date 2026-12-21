@@ -36,6 +36,8 @@ from . import (
     timeline_updates,
     timeline_view,
     weight_ui,
+    upload_cache,
+    workspace_sessions,
 )
 from .agent import (
     HighlightAgent,
@@ -95,6 +97,7 @@ from .editor_sessions import _local_editor, _model_session
 from .export_actions import _download_snapshot, _file_notice
 from .clip_gallery import GALLERY_HTML
 from .nle_assets import NLE_CSS, NLE_JS
+from .nle_processing import PROCESSING_CSS
 from .prep_actions import _confirmed_clean_tail, _video_fingerprint
 from .prep_defaults import (
     _MERGE_DEFAULT,
@@ -238,7 +241,6 @@ _preprocess_events = _bind(prep_actions._preprocess_events)
 send_to_editing = _bind(prep_actions.send_to_editing)
 clear_prep_outputs = _bind(prep_actions.clear_prep_outputs)
 
-prune_runs = _bind(processing_jobs.prune_runs)
 _retire_source = _bind(processing_jobs._retire_source)
 _job_register = _bind(processing_jobs._job_register)
 _job_finish = _bind(processing_jobs._job_finish)
@@ -247,6 +249,7 @@ _legacy_wemm_issue = _bind(processing_jobs._legacy_wemm_issue)
 _busy = _bind(processing_jobs._busy)
 _job_stream = _bind(processing_jobs._job_stream)
 job_cancel = _bind(processing_jobs.job_cancel)
+on_job_cancel = _bind(processing_jobs.on_job_cancel)
 
 _restored_workspace = _bind(project_actions._restored_workspace)
 _open_target = _bind(project_actions._open_target)
@@ -373,7 +376,8 @@ _task_seq = 0
 _task_seq_lock = threading.Lock()
 _TASK_JOBS = {}
 _job_lock = threading.RLock()
-_SETTINGS_FILE = os.path.join(RUNS_DIR, ".ui_settings.json")
+_SETTINGS_FILE = os.path.join(config.ROOT_DIR, ".ui_settings.json")
+editor_preferences.migrate_settings(RUNS_DIR, _SETTINGS_FILE)
 _SETTINGS_LOCK = threading.Lock()
 _UI_SETTINGS = _load_settings()
 
@@ -588,8 +592,12 @@ def wrap(fn, mapping=None):
 
 
 def build_editor(ui):
-    with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as editor:
+    with workspace_sessions.EditorBlocks(title="AI剪辑Demo", analytics_enabled=False) as editor:
         ui.app = editor
+        editor.workspace_pages = workspace_sessions.Pages(ui)
+        lease = gr.Textbox(elem_id="workspace_page", elem_classes=["tl-hidden"],
+                           show_label=False, container=False, interactive=False)
+        editor.load(editor.workspace_pages.register, None, lease, queue=False, show_progress="hidden", api_visibility="private")
         editor_layout.build_session_state(ui)
         with gr.Column(elem_id="nle-tab"):
             with gr.Row(elem_id="main_row"):
@@ -602,6 +610,8 @@ def build_editor(ui):
             editor_layout.build_project_dialogs(ui)
             editor_layout.build_timeline_bridges(ui)
             editor_layout.build_project_bridges(ui)
+        for component in (ui.video, ui.monitor, ui.track_out):
+            component.GRADIO_CACHE = upload_cache.PageCache(component.GRADIO_CACHE)
         editor_events.map_component_outputs(ui)
         editor_events.connect_preprocessing(ui)
         editor_events.connect_preferences(ui)
@@ -614,11 +624,17 @@ def build_editor(ui):
 
 
 app = build_editor(_editor)
-_fast = fastapi.FastAPI()
+_fast = fastapi.FastAPI(lifespan=app.workspace_pages.lifespan)
+_fast.add_middleware(workspace_sessions.EditorIndex)
+_fast.add_api_route('/editor/page', app.workspace_pages.receive, methods=['POST'], include_in_schema=False)
+_fast.add_api_route('/editor/upload', app.workspace_pages.upload, methods=['POST'], include_in_schema=False)
+_fast.add_api_route('/gradio_api/upload', upload_cache.unscoped, methods=['POST'], include_in_schema=False)
 # 不开放 icons 目录、其他资源或包源码；内联工具栏不需要文件访问权限。
 _BUTTON_ICONS = [_icon(name) for name in ("settings", "clapperboard", "play", "download", "plus", "x", "reset")]
-_fast = gr.mount_gradio_app(_fast, app, path="/", css=NLE_CSS + device_ui.CSS,
-                            head=NLE_HEAD, allowed_paths=[RUNS_DIR, *_BUTTON_ICONS])
+_fast = gr.mount_gradio_app(_fast, app, path="/", css=NLE_CSS + PROCESSING_CSS + device_ui.CSS,
+                            head=NLE_HEAD, allowed_paths=[RUNS_DIR, *_BUTTON_ICONS],
+                            blocked_paths=[_SETTINGS_FILE, os.path.join(RUNS_DIR, '.ui_settings.json'),
+                                           os.path.join(config.ROOT_DIR, '.editor-work')])
 
 if __name__ == "__main__":
     try:

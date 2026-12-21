@@ -155,6 +155,30 @@ class SplitInteraction(unittest.TestCase):
         doc.activeElement=row; key('Space'); assert.equal(video.pauses,1); // Outside the buttons, normal playback.
         ''')
 
+    def test_embedded_buttons_separate_click_drag_and_cancel(self):
+        self.run_js(r'''
+        for (const name of ['left','right']) {
+          const page=boot(), b=page.bar(name), button=page.fold(name), pane=page[name];
+          const initial=+b.attrs['aria-valuenow'], x=name==='left'?125:75;
+          assert.equal(button.parentNode,b);
+          assert(!page.timeline.children.includes(button));
+          const down=()=>b.fire('pointerdown',{target:button});
+          const up=clientX=>{
+            b.fire('pointerup',{clientX});
+            button.fire('click',{detail:1});
+          };
+          down(); up(x); assert(!pane.hidden); assert.equal(page.prefs()[name],initial+25);
+          down(); b.fire('pointermove',{clientX:x}); up(100); assert(!pane.hidden);
+          down(); b.fire('pointermove',{clientY:120}); up(100); assert(!pane.hidden);
+          down(); page.key('Escape'); up(100); assert(!pane.hidden);
+          down(); up(102); assert(pane.hidden); assert.equal(button.parentNode,b);
+          down(); b.fire('pointermove',{clientX:x}); page.key('Escape'); up(x);
+          assert(pane.hidden); assert.equal(page.prefs()[name],initial+25);
+          down(); up(100); assert(!pane.hidden); assert.equal(+b.attrs['aria-valuenow'],initial+25);
+          b.fire('dblclick'); assert.equal(+b.attrs['aria-valuenow'],initial);
+        }
+        ''')
+
     def test_restore_bars_click_drag_cancel_and_keyboard(self):
         self.run_js(r'''
         for (const side of ['left','right']) {
@@ -181,7 +205,7 @@ class SplitInteraction(unittest.TestCase):
         const L=fold('left'); assert(!rail()); L.focus(); key('Enter');
         assert.equal(rail().tagName,'NAV'); assert(rail().attrs['aria-label']);
         assert.deepEqual(rail().children.map(b=>b.dataset.haAction || b.dataset.haFold),
-          ['left','import','prep','advanced','gallery','open','save','settings']);
+          ['import','prep','advanced','gallery','open','save','settings']);
         for(const b of rail().children){
           assert.equal(b.type,'button'); assert.equal(b.tagName,'BUTTON');
           assert(b.title && b.attrs['aria-label']===b.title); assert.match(b.innerHTML,/<svg aria-hidden="true"/);
@@ -254,8 +278,8 @@ class SplitInteraction(unittest.TestCase):
         const b=boot(a.saved,true);
         const both=()=>{
           assert(b.left.hidden && b.right.hidden); assert.deepEqual(b.sizes,sizes);
-          assert.deepEqual(b.timeline.children.filter(x=>x.dataset.haFold),[b.fold('right')]);
-          assert.equal(b.rail().children[0],b.fold('left'));
+          assert(![...b.timeline.children,...b.rail().children].some(x=>x.dataset.haFold));
+          for(const name of ['left','right']) assert.equal(b.fold(name).parentNode,b.bar(name));
           assert.equal(b.row.children.filter(el=>el.dataset.haRail).length,1);
           assert.equal(b.bars().length,3); assert(b.bar('timeline'));
         };
@@ -344,7 +368,7 @@ function boot(saved=new Map(), lateInfo=false) {
   const bars=()=>[...row.children,...center.children].filter(el=>el.dataset.haSplit);
   const bar=name=>bars().find(el=>el.dataset.haSplit===name);
   const rail=()=>row.children.find(el=>el.dataset.haRail==='left');
-  const fold=name=>[...timeline.children,...(rail()?.children||[])].find(el=>el.dataset.haFold===name);
+  const fold=name=>bar(name)?.children.find(el=>el.dataset.haFold===name);
   const action=name=>rail()?.children.find(el=>el.dataset.haAction===name);
   const controls={}, clicked=[];
   function control(selector,disabled=false){

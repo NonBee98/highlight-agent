@@ -50,7 +50,8 @@ class PlainLabels(unittest.TestCase):
         self.assertIn("button.id === 'render_btn'", ui.NLE_JS)  # 启动锁不能依赖旧文字
         self.assertNotIn('btn-run', ui.export_btn.elem_classes)
         track = dict(id='t2', kind='edit', name='测试轨', clips=[dict(start=0., end=1., description='第一个切片')])
-        task = dict(id='task1', name='项目1', active_track='t2', tracks=[track], video_path='sample.mp4')
+        sample = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'sample.mp4'
+        task = dict(id='task1', name='项目1', active_track='t2', tracks=[track], video_path=str(sample))
         state = dict(active_task='task1', tasks=[task])
         for before, enabled in [(None, False), (state, True)]:
             for key, button in [('render_btn', ui.render_btn), ('export_btn', ui.export_btn)]:
@@ -61,7 +62,17 @@ class PlainLabels(unittest.TestCase):
         edl = json.loads(out['edl_out'])
         self.assertEqual(edl['track'], '测试轨')
         self.assertEqual(edl['clips'][0]['description'], '第一个切片')
-        with patch.object(ui, '_render_track'), patch.object(ui.T, 'export_edl'), \
+        with patch.object(ui, '_render_track') as render:
+            self.assertIn('素材不可用', str(list(ui.render_edited(state))))
+            render.assert_not_called()
+            self.assertFalse(ui._TASK_JOBS)
+        sample.write_bytes(b'input')
+
+        def stage_output(video, edl, output, cancel):
+            self.assertEqual(video, str(sample))
+            Path(output).write_bytes(b'output')
+
+        with patch.object(ui, '_render_track', side_effect=stage_output), patch.object(ui.T, 'export_edl'), \
                 patch.object(ui.T, 'probe_video', return_value={'duration': 1., 'fps': 25.}), \
                 patch.object(ui, '_ensure_thumb_strip', return_value=[]), \
                 patch.object(ui, '_render_task', return_value=('', None)):
@@ -70,7 +81,7 @@ class PlainLabels(unittest.TestCase):
         self.assertEqual(frames[-1]['render_btn']['value'], '生成成片')
         self.assertEqual(ui._cur_task(frames[-2]['tl_state'])['name'], '成片')
         self.assertEqual(frames[-2]['clip_info']['value'], ui.clip_info.value)
-        self.assertEqual(task['video_path'], 'sample.mp4')
+        self.assertEqual(task['video_path'], str(sample))
 
     def test_setting_effects_and_contextual_cloud_disclosure(self):
         ui = self.ui
@@ -173,6 +184,10 @@ class PlainLabels(unittest.TestCase):
         with patch.object(ui, '_discard_wemm'):
             reset, = ui.on_video_change(None, None, None, 'f', ui.WEMM)
         self.assertEqual(reset[ui.clip_info]['value'], ui.clip_info.value)
+        self.assertLessEqual(set(reset), set(ui.tab_outputs))
+        with patch.dict(ui._TASK_JOBS, {'another': threading.Event()}), patch.object(ui, '_discard_wemm'):
+            blank = ui.add_project('new', None)
+            self.assertTrue({'p_run', 'start_btn', 'assess_cfg_btn'}.isdisjoint(blank))
         for button in (ui.p_run, ui.start_btn, ui.render_btn, ui.export_btn, ui.assess_cfg_btn):
             self.assertEqual(reset[button]['value'], button.value)
         self.assertEqual(re.sub('<[^>]+>', '', ui.clip_info.value), '片段信息未选中切片')

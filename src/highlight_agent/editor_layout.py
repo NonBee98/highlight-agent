@@ -8,6 +8,7 @@ from .editor_preferences import (
     _undo_limit_value,
 )
 from .editor_sessions import _local_editor
+from .nle_shortcuts import shortcut_panel
 from .prep_defaults import _MERGE_ENCODERS, _PREP_CHECKS
 from .provider_settings import _key_box
 from .timeline_view import _EMPTY_CLIP_INFO, _timeline_html
@@ -31,7 +32,7 @@ def build_left_sidebar(ui):
         with gr.Accordion("视频源", open=True,
                           elem_id="vid_acc") as ui.vid_acc:
             ui.video = gr.File(label="导入视频", show_label=False,
-                            file_types=["video"],
+                            file_types=["video"], interactive=True,
                             elem_id="video_src")
         with gr.Group(elem_classes=["side-box"]):
             gr.Markdown("**预处理**")
@@ -74,7 +75,7 @@ def build_left_sidebar(ui):
                     + ui._svg("download") + '下载视频</button>', min_width=0,
                     elem_classes=["download-slot"])
         gr.HTML('<div class="project-actions">'
-                '<button id="save_project" type="button" disabled title="保存工作区（Ctrl+S）">保存项目</button>'
+                '<button id="save_project" type="button" disabled title="保存工作区">保存项目</button>'
                 '<button id="open_project" type="button" title="替换当前工作区">打开项目</button></div>',
                 elem_id="project_row", min_width=0)
         ui.assess_cfg_btn = gr.Button(
@@ -158,6 +159,8 @@ def build_general_settings(ui):
                     info="调低会清除较早记录。")
             ui.accel_device, ui.accel_status, ui.accel_refresh = device_ui.panel(
                 ui.app, _local_editor, ui._load_device(), ui._save_device, portable=config.PORTABLE or ui._NATIVE_DESKTOP)
+        with gr.Accordion("快捷键", open=False, elem_classes=["detail-card", "detail-keyboard"]):
+            gr.HTML(shortcut_panel(), min_width=0)
         with gr.Column(min_width=0, elem_classes=["detail-card", "detail-download"]):
             weight_ui.panel(_local_editor)
             ui._model_proxy_panel(ui.app)
@@ -184,16 +187,20 @@ def build_prep_settings(ui):
                     _MERGE_ENCODERS, label="合并模型", elem_id="merge_encoder",
                     elem_classes=["settings-choice"], interactive=True,
                     value=ui._saved_merge_encoder(ui._UI_SETTINGS))
+                target = _saved_prep_target(ui._UI_SETTINGS)
                 with gr.Row(elem_classes=["settings-pair"]):
                     with gr.Column(min_width=220):
                         ui.prep_target_clips = gr.Number(
                             label="目标切片数", elem_id="target_clips", interactive=True,
                             minimum=0, maximum=9999, step=1, precision=0,
-                            value=_saved_prep_target(ui._UI_SETTINGS),
+                            value=target,
                             info="0 按相似度合并")
                     with gr.Column(min_width=220):
                         ui.merge_threshold = _prep_slider('merge_threshold', '合并相似度', '0 最宽松',
-                                                       interactive=_saved_prep_target(ui._UI_SETTINGS) == 0)
+                                                       interactive=target == 0)
+                ui.merge_continuity = gr.Checkbox(
+                    label="复核运动剪点", elem_id="merge_continuity", interactive=target == 0,
+                    value=ui._UI_SETTINGS.get("merge_continuity") is True)
         with gr.Accordion("质量筛选", open=False, elem_classes=["quality-filters", "detail-card", "detail-filter"]):
             ui.use_black = gr.Checkbox(value=_PREP_CHECKS['use_black'], elem_id='use_black', label='去掉黑屏')
             ui.black_th = _prep_slider('black_th', '黑屏识别范围')
@@ -315,6 +322,10 @@ def build_project_dialogs(ui):
 
 
 def build_timeline_bridges(ui):
+    ui.job_ticket = gr.Textbox(elem_id="job_ticket", elem_classes=["tl-hidden"],
+                               container=False, show_label=False, interactive=False)
+    ui.job_cancel_request = gr.Textbox(elem_id="job_cancel_request", elem_classes=["tl-hidden"],
+                                       container=False, show_label=False, interactive=True)
     ui.tl_idx = gr.Textbox(elem_id="tl_idx", lines=1,
                        elem_classes=["tl-hidden"],
                        container=False, label="tl_idx",
@@ -347,6 +358,11 @@ def build_timeline_bridges(ui):
                              container=False, show_label=False, lines=1, interactive=False)
     ui.undo_limit_value = gr.Textbox(elem_id="undo_limit_value", elem_classes=["tl-hidden"],
                                   container=False, show_label=False, lines=1, interactive=False)
+    ui.shortcut_seq = gr.State(0)
+    ui.shortcut_request = gr.Textbox(elem_id="shortcut_request", elem_classes=["tl-hidden"],
+                                     container=False, show_label=False, lines=1, interactive=True)
+    ui.shortcut_value = gr.Textbox(elem_id="shortcut_value", elem_classes=["tl-hidden"],
+                                   container=False, show_label=False, lines=1, interactive=False)
     ui.track_del = gr.Textbox(elem_id="track_del",
                            elem_classes=["tl-hidden"],
                            container=False, label="track_del",
@@ -363,6 +379,8 @@ def build_timeline_bridges(ui):
 
 
 def build_project_bridges(ui):
+    ui.upload_ticket = gr.Textbox(elem_id="upload_ticket", elem_classes=["tl-hidden"],
+                                  container=False, show_label=False, interactive=True, lines=1)
     ui.undo_push = gr.Textbox(elem_id="undo_push",
                            elem_classes=["tl-hidden"],
                            container=False, label="undo_push",

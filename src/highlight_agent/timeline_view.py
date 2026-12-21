@@ -1,9 +1,11 @@
 import json
 import os
+import re
+import time
 import gradio as gr
 from . import frame_tools
 from .agent import tools as T
-from .timeline_state import _active, _cur_task, _scene_basis, _selection
+from .timeline_state import _active, _cur_task, _local_stamp, _scene_basis, _selection
 
 
 _TL_COLORS = ["#f5a623", "#f7784f", "#4fc98e", "#c96ef2",
@@ -20,7 +22,7 @@ def _tl_toolbar(ui):
             + ui._svg("redo") + "</button>" + frame_tools.buttons()
             + "<button class='tl-btn' data-act='add' title='在播放头添加切片' aria-label='添加切片'>"
             + ui._svg("square-plus") + "</button>"
-            "<button class='tl-btn' type='button' data-act='select-all' title='全选切片（Ctrl+A）' "
+            "<button class='tl-btn' type='button' data-act='select-all' title='全选切片' "
             "aria-label='全选切片' disabled>"
             "<svg width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' "
             "stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
@@ -70,21 +72,22 @@ def _frame_hint(c, pair):
 
 def _timeline_html(edl, duration, fps=25.0, preview=True, kept_pts=None,
                    track="edit", thumbs=None, reset_undo=False,
-                   task_id="", track_id="", sel=-1, sel_set=(), pins=(), track_ids=None, task=None):
+                   task_id="", track_id="", sel=-1, sel_set=(), pins=(), track_ids=None, task=None,
+                   sync_input=False):
     import html as _html
     kept_pts = kept_pts or []
     thumbs = thumbs or []
     data = _html.escape(json.dumps(edl or [], ensure_ascii=False), quote=False)
     kfdata = _html.escape(json.dumps([float(p) for p in kept_pts]),
                           quote=False)
-    tdata = _html.escape(json.dumps(thumbs), quote=False)
-    head = (f"<div class='tl-wrap' data-duration='{duration}' data-fps='{fps}'"
+    tdata = _html.escape(json.dumps(thumbs), quote=True)
+    head = (f"<div class='tl-wrap' data-render='{time.monotonic_ns()}' data-duration='{duration}' data-fps='{fps}'"
             f" data-preview='{1 if preview else 0}' data-track='{track}'"
             f" data-task-id='{_html.escape(task_id)}' data-track-id='{_html.escape(track_id)}'"
             f" data-sel='{sel}' data-sel-set='{json.dumps(sel_set)}'"
             f" data-track-ids='{_html.escape(json.dumps(track_ids or {}), quote=True)}'"
-            f" data-reset-undo='{1 if reset_undo else 0}'"
-            f" data-thumbs='{tdata}'>"
+            f" data-reset-undo='{1 if reset_undo else 0}' data-sync-input='{int(sync_input)}'"
+            f" data-media-key='{_media_key(task)}' data-thumbs='{tdata}'>"
             f"<div class='tl-data' style='display:none'>{data}</div>"
             f"<div class='tl-kfdata' style='display:none'>{kfdata}</div>")
     ticks = "<div class='tl-tick' style='left:0%'><span>0s</span></div>"
@@ -137,10 +140,8 @@ def _task_tabs_html(ui, state):
     import html as _h
     import time as _time
     nonce = int(_time.time() * 1000)
-    if not state or not state.get("tasks"):
-        return f"<div class='task-tabs' data-nonce='{nonce}'></div>"
     parts = []
-    for t in state["tasks"]:
+    for t in (state or {}).get("tasks", []):
         on = " on" if t["id"] == state.get("active_task") else ""
         nm = _h.escape(str(t['name']))
         parts.append(
@@ -173,6 +174,8 @@ def _selected_info(ui, task):
 
 
 def _render_btn_upd(ui, state):
+    if any(getattr(job, "rendering", False) for job in tuple(ui._TASK_JOBS.values())):
+        return gr.update(value="⏳ 正在生成…", interactive=False)
     task = _cur_task(state)
     act = _active(task) if task else None
     ok = bool(act and act["kind"] == "edit" and act["clips"])
@@ -198,17 +201,34 @@ def _monitor_path(task):
         basis = _scene_basis(task)
         if basis and basis[1] is not None:
             return basis[0]
-    return task.get('video_path')
+    return task.get('video_path') or None
 
 
-def _render_task(task, state=None, reset_undo=False):
+def _presentation(task):
+    path = _monitor_path(task)
+    if not path or _local_stamp(path) is None:
+        return None
+    preview = task.get('_preview_cache')
+    if preview and path == preview[0] and _local_stamp(preview[1]):
+        return preview[1]
+    return path
+
+
+def _media_key(task):
+    # 只回传 Gradio 的内容桶标识，不回传本机原片路径。
+    path = _presentation(task) if task else None
+    bucket = os.path.basename(os.path.dirname(path or ''))
+    return bucket if re.fullmatch('[a-f0-9]{64}', bucket) else ''
+
+
+def _render_task(task, state=None, reset_undo=False, *, sync_input=False):
     t = _active(task)
     d, f = task.get("duration", 0), task.get("fps", 25)
     kp, th = task.get("kept_pts"), task.get("thumbs")
     edit = t["kind"] == "edit"
     return (_timeline_html(t["clips"] if edit else [], d, f, preview=edit,
                            kept_pts=kp, track="edit" if edit else "src", thumbs=th,
-                           reset_undo=reset_undo, task_id=task["id"], track_id=t["id"],
-                           sel=_selection(t), sel_set=t.get("selSet") or [], pins=task.get('frame_pins', ()),
+                           reset_undo=reset_undo, task_id=task["id"], track_id=t["id"], sync_input=sync_input,
+                           sel=_selection(t), sel_set=t.get("selSet") or [], pins=t.get('frame_pins', ()),
                            track_ids={row['name']: row['id'] for row in task['tracks']}, task=task),
-            _monitor_path(task))
+            _presentation(task))

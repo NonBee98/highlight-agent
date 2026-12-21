@@ -1,4 +1,5 @@
 """场景第三阶段的片内取证。只缓存本次任务的无损单片像素，不落盘。"""
+from collections import OrderedDict
 from fractions import Fraction
 import io
 import math
@@ -8,7 +9,8 @@ import zlib
 
 
 _SIZE = (672, 260)
-_CACHE_BYTES = 256 * 1024 * 1024
+_CACHE_BYTES = 8 * 1024 * 1024
+_CACHE_PANELS = 16
 
 
 def _stamp(stat):
@@ -83,14 +85,14 @@ def _panel(samples, check_cancel):
 
 
 class PairPanels:
-    """一片只解码一次；预算耗尽即停止，避免大组两两比较时反复淘汰和解码。"""
+    """限制单任务片对像素的字节和条数；被淘汰的原片按相同 PTS 规则重取。"""
 
     def __init__(self, video, ranges, check_cancel):
         self.video = video
         self.ranges = ranges
         self.check_cancel = check_cancel
         self.stamp = _stamp(video.stat())
-        self._cache = {}
+        self._cache = OrderedDict()
         self._used = 0
 
     def clear(self):
@@ -118,6 +120,19 @@ class PairPanels:
                 samples = _samples(src, stream, origin, start, end, self.check_cancel)
                 return _panel(samples, self.check_cancel)
 
+    def _get(self, idx):
+        if idx in self._cache:
+            self._cache.move_to_end(idx)
+            return self._cache[idx]
+        pts, pixels = self._decode(*self.ranges[idx])
+        if len(pixels) <= _CACHE_BYTES:
+            while self._cache and (self._used + len(pixels) > _CACHE_BYTES or len(self._cache) >= _CACHE_PANELS):
+                _, (_, old) = self._cache.popitem(last=False)
+                self._used -= len(old)
+            self._cache[idx] = pts, pixels
+            self._used += len(pixels)
+        return pts, pixels
+
     def render(self, ids):
         from PIL import Image
 
@@ -126,14 +141,8 @@ class PairPanels:
         source_pts = []
         for i, idx in enumerate(ids):
             self.check_cancel()
-            if idx not in self._cache:
-                pts, pixels = self._decode(*self.ranges[idx])
-                self._used += len(pixels)
-                if self._used > _CACHE_BYTES:
-                    raise RuntimeError('超过片对图缓存上限，已停止比较')
-                self._cache[idx] = pts, pixels
-            pts, pixels = self._cache[idx]
-            source_pts.append(pts)
+            pts, pixels = self._get(idx)
+            source_pts.append(list(pts))
             pair.paste(Image.frombytes('RGB', _SIZE, zlib.decompress(pixels)), (0, i * 284))
         buf = io.BytesIO()
         pair.save(buf, 'PNG', compress_level=2)

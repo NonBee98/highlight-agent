@@ -77,7 +77,7 @@ class CloudBinding(unittest.TestCase):
         ask('文本', ids=[], stage=3, max_new_tokens=256)
         return dict(edl=[], warnings=[])
 
-    def start(self, label, model, route='d', tid='task1', request=None):
+    def start(self, label, model, route='d', tid='task1', request=None, *, blocked=False):
         from gradio.helpers import special_args
         ui = self.ui
         path = self.root / tid
@@ -94,8 +94,22 @@ class CloudBinding(unittest.TestCase):
                                request=self.request if request is None else request)
         stream = self.click.fn(*args)
         self.addCleanup(stream.close)
+        if blocked:
+            count = len(self.requests)
+            updates = str(list(stream))
+            self.assertIn('已有项目正在处理', updates)
+            self.assertNotIn('dummy-', updates)
+            self.assertEqual(len(self.requests), count)
+            self.assertNotIn(tid, ui._TASK_JOBS)
+            return
         self.assertIn(ui.start_btn, next(stream))
         return stream
+
+    def complete(self, stream):
+        updates = str(list(stream))
+        self.assertIn('未选出精彩片段', updates)
+        self.assertNotIn('dummy-', updates)
+        self.assertFalse(self.ui._TASK_JOBS)
 
     def check_calls(self, owner, model, marker, offset=0):
         url = self.ui.config.PROVIDERS[owner]['base_url'] + '/chat/completions'
@@ -123,15 +137,14 @@ class CloudBinding(unittest.TestCase):
         a = self.start(self.a, 'custom-A', route='云端')  # 甲仍显示 A，进程偏好已经是 B。
         ui.update_api_key('dummy-new', self.a, 'd', True, self.request)
         ui.select_model('new-A', self.a)
+        self.start(self.b, 'org/custom-B', 'e', 'task2', blocked=True)
+        self.complete(a)
         b = self.start(self.b, 'org/custom-B', 'e', 'task2')
         ui.switch_provider(self.a, 'd', True, self.request)
-        for stream in (b, a):
-            updates = str(list(stream))
-            self.assertIn('未选出精彩片段', updates)
-            self.assertNotIn('dummy-', updates)
+        self.complete(b)
         self.assertEqual(len(self.requests), 4)
-        self.check_calls('openrouter', 'org/custom-B', 'dummy-B')
-        self.check_calls('kimi', 'custom-A', 'dummy-A', 2)
+        self.check_calls('kimi', 'custom-A', 'dummy-A')
+        self.check_calls('openrouter', 'org/custom-B', 'dummy-B', 2)
         self.assertFalse(ui._TASK_JOBS)
 
     def test_unified_cloud_and_aliases_keep_local_only_guard(self):
@@ -161,18 +174,17 @@ class CloudBinding(unittest.TestCase):
             self.assertEqual(self.requests[-1].headers['Authorization'], 'Bearer ' + marker)
         self.assertEqual(len(self.requests), 2)
         a = self.start(self.a, 'model-a')
-        b = self.start(self.a, 'model-b', 'e', 'task2', self.other)
+        self.start(self.a, 'model-b', 'e', 'task2', self.other, blocked=True)
         ui._submit_assess_key('dummy-next', 'kimi', 'cloud', 'kimi', self.request)
+        self.complete(a)
+        b = self.start(self.a, 'model-b', 'e', 'task2', self.other)
         ui._discard_page_keys(self.other)
         self.assertEqual(ui._page_api_key('kimi', self.request), 'dummy-next')
         self.assertEqual(ui._page_api_key('kimi', self.other), 'dummy-preset')
         self.assertEqual(os.environ['KIMI_API_KEY'], 'dummy-preset')
-        for stream in (b, a):
-            updates = str(list(stream))
-            self.assertIn('未选出精彩片段', updates)
-            self.assertNotIn('dummy-', updates)
-        self.check_calls('kimi', 'model-b', 'dummy-page-B', 2)
-        self.check_calls('kimi', 'model-a', 'dummy-page-A', 4)
+        self.complete(b)
+        self.check_calls('kimi', 'model-a', 'dummy-page-A', 2)
+        self.check_calls('kimi', 'model-b', 'dummy-page-B', 4)
         self.assertEqual(len(self.requests), 6)
         ui._write_env.assert_not_called()
 

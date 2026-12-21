@@ -23,14 +23,15 @@ from .paths import data_root
 _PACKAGE = '''__init__ __main__ agent_actions ai_bundle app bootstrap clip_details clip_gallery clip_notes
 clip_review desktop_layout editor_dialog editor_events editor_layout editor_preferences
 editor_sessions editor_wheels entrypoints export_actions frame_actions frame_tools
-highlight_cli installer_cli installer_runtime installer_source mac_check manual_physics
+highlight_cli installer_cli installer_runtime installer_source job_cancellation mac_check manual_physics
 media_tools mobile_restore model_fetch model_guide native_bundle native_bundle_lock nle_assets
 nle_base_styles nle_controls nle_files nle_inspector nle_menu nle_pins nle_playback
-nle_processing nle_settings nle_state nle_timeline nle_workspace_styles paths prep_actions
+nle_processing nle_settings nle_shortcuts nle_state nle_timeline nle_workspace_styles paths prep_actions
 prep_defaults processing_jobs project_actions project_folder project_ui provider_settings
 runtime_setup scene_actions scene_ui settings_hub source_actions timeline_state
-timeline_updates timeline_view ui_scale weight_manager weight_panel_transfer weight_ui
-weight_win win_media windows_install workspace_split'''
+timeline_updates timeline_view ui_scale upload_cache weight_manager weight_panel_transfer weight_ui
+weight_win win_media windows_install workspace_drafts workspace_sessions workspace_split
+workspace_store workspace_ui'''
 _AGENT = '''__init__ acceleration assessment_runtime clip_assessment config core device_ui event_focus
 hardware_video internvl_runtime internvl_worker local_models local_visual memory model_devices
 motion native_runtime pipeline_local pipeline_motion pipeline_wemm preprocess preprocess_media

@@ -46,7 +46,7 @@ class RoutePicker(unittest.TestCase):
     def setUp(self):
         ui = self.ui
         root = self.enterContext(tempfile.TemporaryDirectory())
-        self.enterContext(patch.object(ui.config, 'RUNS_DIR', root))
+        self.enterContext(patch.object(ui.config, 'ROOT_DIR', root))
         self.enterContext(patch.object(ui, '_SETTINGS_FILE', Path(root, '.ui_settings.json')))
         for obj, name in ((ui, 'fetch_models'), (ui, '_write_env'), (ui.config, 'set_provider')):
             self.enterContext(patch.object(obj, name, side_effect=AssertionError(name)))

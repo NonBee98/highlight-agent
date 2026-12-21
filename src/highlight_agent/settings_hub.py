@@ -12,6 +12,7 @@ HUB_JS = r"""
         ['#assess_mode', 'scan', '右键切片评估', '本地与云端评估模型', '单片 视觉 服务商 API 密钥'],
         ['#undo_limit_row', 'undo', '撤销记录', '每轨撤销步数', '历史 编辑'],
         ['#accel_row', 'chip', '加速设备', '自动、GPU 或 CPU', '显卡 硬件 重新检测'],
+        ['.detail-keyboard .label-wrap', 'keyboard', '快捷键', '项目、时间轴与播放', '键盘 按键 快捷键设置 打开项目 导入视频 保存 撤销 重做 全选 删除 空格 倍速 逐秒 逐帧 步进 图钉'],
         ['#weight_model', 'download', '本地模型', '下载与状态检查', '安装 权重 WeMM ViCLIP MobileNet'],
         ['#model_system_proxy', 'network', '系统代理', '模型下载代理', '网络']
       ]],
@@ -30,6 +31,7 @@ HUB_JS = r"""
     const paths = {
       scan:'M8 3H4a1 1 0 0 0-1 1v4m13-5h4a1 1 0 0 1 1 1v4M3 16v4a1 1 0 0 0 1 1h4m8 0h4a1 1 0 0 0 1-1v-4M10 8l6 4-6 4z',
       undo:'M3 10l5-5m-5 5 5 5m-5-5h12a6 6 0 0 1 0 12h-4',
+      keyboard:'M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15h8',
       chip:'M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3',
       download:'M12 3v12m-5-5 5 5 5-5M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4',
       network:'M2 12h20M12 2a10 10 0 1 0 0 20 10 10 0 1 0 0-20M12 2q-9 10 0 20 9-10 0-20',
@@ -147,7 +149,9 @@ HUB_JS = r"""
       popSet(panel.id, true, true);
       const target = qa(row.dataset.target, panel).find(visible);
       if (!target) return;
-      if (target.matches('.label-wrap[aria-expanded="false"]')) target.click();
+      // Some Gradio versions unmount collapsed content without setting aria-expanded.
+      if (target.matches('.label-wrap[aria-expanded="false"]') ||
+          (lastItem === 'keyboard' && !q('#shortcut_editor', panel))) target.click();
       // popSet resets scroll on the next frame. Position afterwards, inside the body only.
       window.requestAnimationFrame(() => {
         if (panel.classList.contains('pop-hidden') || !visible(target)) return;
@@ -323,9 +327,11 @@ HUB_CSS = r"""
 #nle-tab .settings-panel .detail-card :is(#accel_row,#model_system_proxy,#merge_encoder,#advanced_overwrite_track) {
   border-top: 1px solid #3a414a !important; padding-top: 12px !important;
 }
-#nle-tab .settings-panel .detail-card.quality-filters:not(:has(.quality-filters)) > .label-wrap { padding: 0 !important; min-height: 24px; }
-#nle-tab .settings-panel .detail-card.quality-filters .label-wrap[aria-expanded=true] { padding-bottom: 10px !important; border-bottom: 1px solid #3a414a; }
-#nle-tab .settings-panel .detail-card.quality-filters .label-wrap:hover span { color: var(--hub-highlight) !important; }
+#nle-tab .settings-panel .detail-card:is(.quality-filters,.detail-keyboard) > .label-wrap {
+  padding: 0 !important; min-height: 24px; background: transparent !important;
+}
+#nle-tab .settings-panel .detail-card:is(.quality-filters,.detail-keyboard) .label-wrap[aria-expanded=true] { padding-bottom: 10px !important; border-bottom: 1px solid #3a414a; }
+#nle-tab .settings-panel .detail-card:is(.quality-filters,.detail-keyboard) .label-wrap:hover span { color: var(--hub-highlight) !important; }
 #nle-tab .settings-panel .detail-card .settings-pair:has(.target-option) {
   display: flex; flex-flow: column nowrap !important; align-items: stretch !important; gap: 0 !important;
 }

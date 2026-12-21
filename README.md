@@ -13,6 +13,8 @@ Windows、macOS 和 Linux 使用同一条命令安装或更新，无需 Git 或�
 python -m pip install --upgrade --only-binary=:all: https://github.com/NonBee98/highlight-agent/archive/refs/heads/main.zip
 ```
 
+pip 会自动安装编辑器依赖，并在支持的平台上安装 FFmpeg。无需再运行 `pip install -r requirements.txt`。已有源码的用户也可以在项目根目录执行 `python -m pip install --only-binary=:all: .`。本地 AI 运行库和模型按需安装。
+
 在同一环境中启动编辑器：
 
 ```sh
@@ -57,8 +59,26 @@ highlight render input.mp4 --range 0:1.5 --range 3:4 -o sample.mp4
 
 ## 项目结构
 
+```text
+highlight-agent/
+├── pyproject.toml          包信息、命令行入口和依赖来源
+├── requirements.txt        编辑器依赖和各平台的 FFmpeg 选择条件
+├── install.py              可选的一键安装入口
+├── scripts/                环境准备和离线打包脚本
+├── src/highlight_agent/    编辑器、时间轴、任务调度和命令行
+│   ├── agent/              视频预处理、选片和渲染
+│   └── assets/             图标和内置资源
+├── tests/                  安装、剪辑和导出测试
+└── docs/                   安装、使用和命令行指南
+```
+
+[pyproject.toml](pyproject.toml) 从 [requirements.txt](requirements.txt) 读取基础依赖。pip 和源码安装器使用同一份依赖声明。离线安装另用版本锁校验下载的文件。
+
+### 主要模块
+
 - [启动入口](src/highlight_agent/app.py)组装编辑器。[布局](src/highlight_agent/editor_layout.py)创建控件，[事件](src/highlight_agent/editor_events.py)绑定操作，[偏好设置](src/highlight_agent/editor_preferences.py)负责保存和恢复。
 - [时间轴状态](src/highlight_agent/timeline_state.py)管理项目、轨道和选区。[图钉与剪点](src/highlight_agent/frame_actions.py)、[切片信息](src/highlight_agent/clip_details.py)、[预览](src/highlight_agent/clip_gallery.py)各自独立。
+- [页面会话](src/highlight_agent/workspace_sessions.py)隔离并回收临时工作目录，[视频导入](src/highlight_agent/upload_cache.py)在上传和提交时核对目标项目；[临时项目](src/highlight_agent/workspace_drafts.py)与[恢复提示](src/highlight_agent/workspace_ui.py)复用工程读写和校验。
 - [后台任务](src/highlight_agent/processing_jobs.py)管理取消和并发。[预处理](src/highlight_agent/prep_actions.py)、[高级选片](src/highlight_agent/scene_actions.py)、[工程读写](src/highlight_agent/project_actions.py)、[导出](src/highlight_agent/export_actions.py)分别处理结果。
 - [命令行](src/highlight_agent/highlight_cli.py)和[运行库安装](src/highlight_agent/bootstrap.py)可以单独使用。
 - `src/highlight_agent/agent/`：[切片](src/highlight_agent/agent/preprocess.py)、[选片](src/highlight_agent/agent/scene_highlight.py)、[合成](src/highlight_agent/agent/track_video.py)。

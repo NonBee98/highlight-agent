@@ -1,0 +1,282 @@
+"""Real local stores, page leases and editor snapshots. No network, models or GPU."""
+import asyncio
+import copy
+from importlib.util import find_spec
+import json
+import os
+from pathlib import Path
+import secrets
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from highlight_agent.workspace_store import InUse, Tree, TTL, check_user_folder, sweep
+
+
+class PrivateFolder(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.runs = self.home / 'runs'
+        self.runs.mkdir()
+
+    def tree(self):
+        owner = Tree.new_runs(self.home)
+        self.addCleanup(owner.release)
+        return owner
+
+
+class OwnedCleanup(PrivateFolder):
+    def test_sweep_only_reclaims_orphan_and_keeps_old_runs_and_exports(self):
+        from highlight_agent.agent import project_store
+        project_store.write_export(str(self.home), 'keep', '.json', b'{}')
+        project_store.save_project(str(self.home), 'keep', {}, {})
+        keep = self.runs / ('page-' + secrets.token_hex(16))
+        keep.mkdir()
+        (keep / 'source.mp4').write_bytes(b'old')
+        os.utime(keep, (1, 1))
+        live, crashed = self.tree(), self.tree()
+        live_path, dead_path = Path(live.path), Path(crashed.path)
+        (dead_path / 'media').mkdir()
+        (dead_path / 'media' / 'scratch').write_bytes(b'job')
+        crashed.release()
+        sweep(self.home)
+        self.assertTrue(live_path.is_dir())
+        self.assertFalse(dead_path.exists())
+        self.assertEqual((keep / 'source.mp4').read_bytes(), b'old')
+        self.assertEqual((self.home / 'keep.json').read_bytes(), b'{}')
+        self.assertEqual(project_store.list_projects(str(self.home)), ['keep.hproj'])
+        self.assertRaises(ValueError, check_user_folder, self.home, live.path)
+        self.assertRaises(ValueError, check_user_folder, self.home, self.home / '.editor-work')
+        self.assertRaises(ValueError, Tree, self.home, '../runs')
+
+    def test_swapped_root_and_fake_lease_not_removed(self):
+        tree = self.tree()
+        tree.release()
+        path = Path(tree.path)
+        path.rename(path.with_name('moved'))
+        path.mkdir()
+        (path / 'keep').touch()
+        fake = 'page-' + secrets.token_hex(16)
+        (self.runs / fake).mkdir()
+        (self.home / '.editor-work' / (fake + '.lease')).write_text('[]')
+        sweep(self.home)
+        self.assertTrue((path / 'keep').exists())
+        self.assertTrue((self.runs / fake).exists())
+
+    def test_links_never_delete_external_targets(self):
+        tree = self.tree()
+        target = self.home / 'source'
+        target.write_bytes(b'video')
+        os.link(target, Path(tree.path) / 'temporary')
+        if os.name != 'nt':
+            (Path(tree.path) / 'redirect').symlink_to(self.home, target_is_directory=True)
+        tree.release(remove=True)
+        self.assertEqual(target.read_bytes(), b'video')
+
+
+@unittest.skipUnless(find_spec('gradio'), 'requires editor GUI')
+class WebWorkspace(PrivateFolder):
+    def setUp(self):
+        super().setUp()
+        from highlight_agent.workspace_sessions import Pages
+        self.ui = SimpleNamespace(_job_lock=threading.RLock(), _TASK_JOBS={},
+                                  tl_state=SimpleNamespace(_id=3), RUNS_DIR=str(self.runs))
+        self.pages = Pages(self.ui)
+        self.addCleanup(self.shutdown)
+        self.media = self.home / 'clip.mp4'
+        self.media.write_bytes(b'\x00\x00\x00\x18ftypisom' + b'0' * 128)
+        self.task = dict(id='task1', name='test', duration=5, fps=25, kept_pts=[],
+                         input_path=str(self.media), video_path=str(self.media),
+                         active_track='source', tracks=[dict(id='source', name='source', kind='source', clips=[])])
+        self.state = dict(active_task='task1', tasks=[self.task], _source={'workspace': True})
+        self.view = dict(task_id='task1', track_id='source', t=1.5, zoom=2, scroll=0, rate=1,
+                         loop=False, sel=-1, selSet=[], kfSel=-1, mem={})
+        self.secret = secrets.token_hex(32)
+
+    def shutdown(self):
+        self.pages.stopping = True
+        self.pages.collect()
+
+    def new(self, name='a'):
+        with self.pages.using(name, {3: copy.deepcopy(self.state)}) as page:
+            req = SimpleNamespace(headers={'origin': 'http://localhost', 'host': 'localhost'},
+                                  client=SimpleNamespace(host='127.0.0.1'), session_hash=name)
+            self.assertEqual(self.pages.register(req), page.token)
+            return page
+
+    def invoke(self, page, action, **args):
+        return self.pages.action(dict(page=page.token, action=action, **args))
+
+    def snapshot(self, page, n=1, **extras):
+        data = dict(view=self.view, edl=[], kf=[], n=n)
+        return self.invoke(page, 'save', snapshot={**data, **extras})['saved']
+
+    def test_settings_copy_once_preserves_legacy_and_current(self):
+        from highlight_agent.editor_preferences import migrate_settings
+        legacy = self.runs / '.ui_settings.json'
+        new = self.home / legacy.name
+        legacy.write_bytes(b'{"merge_enabled":false,"prep_target_clips":0}')
+        migrate_settings(str(self.runs), str(new))
+        self.assertEqual(new.read_bytes(), legacy.read_bytes())
+        new.write_bytes(b'{}')
+        migrate_settings(str(self.runs), str(new))
+        self.assertEqual(new.read_bytes(), b'{}')
+        self.assertFalse(json.loads(legacy.read_bytes())['merge_enabled'])
+        new.unlink()
+        legacy.write_bytes(b'{')
+        migrate_settings(str(self.runs), str(new))
+        self.assertFalse(new.exists())
+        self.assertEqual(legacy.read_bytes(), b'{')
+
+    def test_page_close_does_not_unlink_inflight_or_neighbour(self):
+        from highlight_agent.workspace_sessions import runs_dir
+        from highlight_agent.job_cancellation import _job_register, _job_finish
+        page, peer = self.new(), self.new('b')
+        with self.pages.using('b', peer.state):
+            peer_path = Path(runs_dir(self.ui))
+        with self.pages.using('a', page.state), patch('highlight_agent.job_cancellation.accel.bind'):
+            owner = _job_register(self.ui, 'task1', page.state[3]['_source'])
+            try:
+                own = Path(owner.runs_dir)
+                self.assertNotEqual(own, peer_path)
+                self.assertRaises(ValueError, self.invoke, page, 'close', path=str(peer_path))
+                self.invoke(page, 'close')
+                self.assertTrue(owner.is_set())
+                self.pages.collect()
+                self.assertTrue(own.exists())
+                self.assertFalse(peer.state[3]['_source'].get('expired'))
+            finally:
+                _job_finish(self.ui, 'task1', owner)
+        self.pages.collect()
+        self.assertFalse(own.exists())
+        self.assertTrue(peer_path.exists())
+        self.assertRaises(ValueError, self.invoke, page, 'close')
+        self.pages.disconnect('b')
+        self.invoke(peer, 'ping')
+        self.assertIsNone(peer.disconnected)
+        peer.seen -= 181
+        self.pages.collect()
+        self.assertFalse(peer_path.exists())
+
+    def test_recovery_bound_to_one_slot_reuses_unchanged_media_and_rejects_late_save(self):
+        from highlight_agent.agent import project_state, project_store
+        a, b = self.new(), self.new('b')
+        self.assertIsNone(self.invoke(a, 'attach', secret=self.secret)['offer'])
+        self.assertRaises(InUse, self.invoke, b, 'attach', secret=self.secret)
+        self.assertIsNone(self.invoke(b, 'attach', secret=secrets.token_hex(32))['offer'])
+        self.assertTrue(self.snapshot(a))
+        self.assertTrue(self.snapshot(b))
+        with patch.object(project_store, '_digest', side_effect=AssertionError('media hashed twice')):
+            self.assertTrue(self.snapshot(a, 2, view={**self.view, 't': 3.75}))
+        self.assertEqual(len(a.draft.tree.snapshots()), 1)
+        self.invoke(a, 'close')
+        self.pages.collect()
+        self.media.unlink()
+        c = self.new('c')
+        offer = self.invoke(c, 'attach', secret=self.secret)['offer']
+        ticket = offer['ticket']
+        self.assertRaises(ValueError, c.draft.load, '../bad.hproj')
+        self.assertRaises(ValueError, b.draft.load, ticket)
+        document, media = c.draft.load(ticket)
+        state, view = project_state.unpack(document, media, lambda state: 'task2')
+        self.assertEqual(view['t'], 3.75)
+        self.assertTrue(Path(state['tasks'][0]['video_path']).is_file())
+        self.assertFalse(self.snapshot(c))
+        c.draft.commit(ticket, 2)
+        self.assertRaises(ValueError, c.draft.load, ticket)
+        self.assertTrue(c.draft.clear(4))
+        self.assertFalse(self.snapshot(c, 3))
+        self.assertFalse(Path(c.draft.tree.path).exists())
+        self.assertTrue(Path(b.draft.tree.path).exists())
+
+    def test_changed_media_prunes_only_unreferenced_snapshot_assets(self):
+        page = self.new()
+        self.invoke(page, 'attach', secret=self.secret)
+        self.snapshot(page)
+        before = Path(page.draft.tree.path, 'project_media')
+        prior, = list(before.iterdir())
+        other = self.home / 'replacement.mp4'
+        other.write_bytes(self.media.read_bytes() + b'1')
+        page.state[3]['tasks'][0].update(input_path=str(other), video_path=str(other))
+        self.assertTrue(self.snapshot(page, 2))
+        self.assertFalse(prior.exists())
+        self.assertTrue(self.media.exists())
+        self.assertTrue(other.exists())
+        self.assertEqual(len(list(before.iterdir())), 1)
+        page.state[3]['tasks'].clear()
+        self.assertTrue(self.invoke(page, 'empty', ticket=None, n=3)['cleared'])
+        self.assertFalse(before.exists())
+
+    def test_failed_publish_keeps_previous_and_expiration_blocks_restore(self):
+        from highlight_agent.agent import project_store
+        a = self.new()
+        self.invoke(a, 'attach', secret=self.secret)
+        self.snapshot(a)
+        self.assertRaises(ValueError, self.snapshot, a, 2, path='../bad')
+        self.assertRaises(ValueError, self.snapshot, a, 2, view={**self.view, 'path': '../bad'})
+        self.assertFalse(self.snapshot(a, 2, edl=[{'start': 0, 'end': 2}]))
+        with patch.object(project_store, 'save_revision', side_effect=OSError):
+            self.assertRaises(OSError, self.snapshot, a, 2)
+        self.invoke(a, 'close')
+        self.pages.collect()
+        b = self.new('b')
+        ticket = self.invoke(b, 'attach', secret=self.secret)['offer']['ticket']
+        self.assertEqual(b.draft.load(ticket)[0]['view']['t'], 1.5)
+        with patch('time.time', return_value=time.time() + TTL + 1):
+            self.assertRaises(ValueError, b.draft.load, ticket)
+            self.assertRaises(ValueError, b.draft.commit, ticket, 3)
+        self.invoke(b, 'close')
+        self.pages.collect()
+        with patch('time.time_ns', return_value=time.time_ns() + (TTL + 5) * 10**9):
+            sweep(self.home)
+        self.assertFalse(Path(b.draft.tree.path).exists())
+        self.assertTrue(self.media.exists())
+
+    def test_index_prompt_precedes_client_and_only_changes_the_shell(self):
+        import httpx
+        from highlight_agent.workspace_sessions import EARLY_LEAVE, EditorIndex
+        shell = b'<html><head><script>client()</script></head></html>'
+
+        async def endpoint(scope, receive, send):
+            if scope['path'] == '/':
+                self.assertNotIn(b'accept-encoding', dict(scope['headers']))
+            else:
+                self.assertIn(b'accept-encoding', dict(scope['headers']))
+            await send({'type': 'http.response.start', 'status': 200, 'headers': [
+                (b'content-type', b'text/html; charset=utf-8'), (b'etag', b'old'),
+                (b'content-length', str(len(shell)).encode())]})
+            await send({'type': 'http.response.body', 'body': shell})
+
+        async def check():
+            transport = httpx.ASGITransport(app=EditorIndex(endpoint))
+            async with httpx.AsyncClient(base_url='http://localhost', transport=transport) as client:
+                reply = await client.get('/')
+                self.assertEqual(reply.content, shell.replace(b'<head>', b'<head>' + EARLY_LEAVE))
+                self.assertEqual(int(reply.headers['content-length']), len(reply.content))
+                self.assertNotIn('etag', reply.headers)
+                self.assertEqual((await client.get('/other')).content, shell)
+        asyncio.run(check())
+
+    def test_local_origin_only_and_no_directory_grants(self):
+        import fastapi
+        import httpx
+        a = self.new()
+        app = fastapi.FastAPI()
+        app.add_api_route('/editor/page', self.pages.receive, methods=['POST'])
+
+        async def check():
+            transport = httpx.ASGITransport(app=app, client=('127.0.0.1', 1234))
+            async with httpx.AsyncClient(base_url='http://localhost', transport=transport) as client:
+                async def post(origin, **fields):
+                    response = await client.post('/editor/page', headers={'origin': origin}, json=fields)
+                    return response.status_code
+                self.assertEqual(await post('http://remote', action='close', page=a.token), 403)
+                self.assertEqual(await post('http://localhost', action='close', page='a'), 400)
+                self.assertEqual(await post('http://localhost', action='attach', page=a.token, secret='../'), 400)
+                self.assertEqual(await post('http://localhost', action='close', page=a.token, path='/'), 400)
+                self.assertEqual(await post('http://localhost', action='ping', page=a.token), 200)
+                self.assertFalse(a.closing)
+        asyncio.run(check())

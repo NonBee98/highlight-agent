@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from copy import deepcopy
 import ctypes
 import errno
 from functools import cache
@@ -127,8 +128,12 @@ def _valid_mask(mask):
 
 
 def _win_warm():
-    return (sys.platform == 'win32' and sys.argv[2:] == ['cuda']
-            and os.environ.get('HIGHLIGHT_WIN_WARM') == '1')
+    if sys.platform == 'win32' and sys.argv[2:] == ['cuda']:
+        return os.environ.get('HIGHLIGHT_WIN_WARM') == '1'
+    # 该标志仅由原生单槽传入。普通 CLI、评估和内存恢复 worker 仍为单次任务。
+    return (os.environ.get('HIGHLIGHT_LOCAL_REUSE') == '1'
+            and ((sys.platform == 'darwin' and sys.argv[2:] in (['mps'], ['cpu']))
+                 or (sys.platform == 'win32' and sys.argv[2:] == ['cpu'])))
 
 
 def _win_file_id(fp):
@@ -359,7 +364,7 @@ def _media(req, stats, *, cache=None):
 
         # 每次照常生成新问题、调用处理器和模型。仅共享不可变的 ZIP 字节；
         # 处理器和本轮统计可以修改自己的波形、字典和 PTS，不能污染下次输入。
-        stats.update(evidence, pts=list(evidence['pts']), media_reused=hit)
+        stats.update(deepcopy(evidence), media_reused=hit)
         size = len(item['video']) + (item['audio'][0].nbytes if 'audio' in item else 0)
         if size > _MEDIA_CACHE_BYTES:
             return item
@@ -372,17 +377,79 @@ def _media(req, stats, *, cache=None):
         return result
 
 
-def _ask(torch, processor, model, budget, req, *, media_cache=None):
+def _listen(torch, processor, model, budget, req, media_cache):
+    """连续听写逐窗独立生成，绝不用语义抽样代替整段。只合并有限的答复正文。"""
+    import io
     started = time.monotonic()
+    if media_cache is not None:
+        media_cache.clear()
+    path = Path(req['video'])
+    if not path.is_absolute() or (not _NATIVE and not path.is_file()):
+        raise ValueError('只允许本地视频文件')
+    with (_native['open_local'](path) if _NATIVE else path.open('rb')) as source:
+        stamp = _win_file_id(source)
+        start, end = _inputs.audio_bounds(source, req)
+        width = _inputs._AUDIO_SECONDS
+        totals = dict(mode='audio', start=start, end=end, audio_window_seconds=width, window_count=0,
+                      inferred_windows=0, has_audio=False, max_window_samples=0, max_window_audio_tokens=0)
+        text = io.StringIO()
+        left = start
+        while left < end:
+            if left != start:
+                _check_request_budget(str(model.device), torch, budget)
+            right = min(left + width, end)
+            source.seek(0)
+            reply = _ask_one(torch, processor, model, budget, dict(req, start=left, end=right), source=source)
+            if _win_file_id(source) != stamp or _stamp(path.stat()) != stamp[:-1]:
+                raise RuntimeError('本地 WeMM 听写期间视频文件已变化')
+            stats = reply['stats']
+            if start == left and right == end:
+                return reply
+            if stats.get('skip_reason') == 'no_audio_stream':
+                stats.update(start=start, end=end)
+                return reply
+            totals['window_count'] += 1
+            totals['has_audio'] |= stats['has_audio']
+            totals['max_window_samples'] = max(totals['max_window_samples'], stats.get('audio_samples', 0))
+            totals['max_window_audio_tokens'] = max(totals['max_window_audio_tokens'], stats['audio_tokens'])
+            for key in ('audio_samples', 'decoded_samples', 'audio_tokens', 'effective_audio_tokens',
+                        'padding_audio_tokens', 'input_tokens', 'output_tokens', 'media_s'):
+                totals[key] = totals.get(key, 0) + stats.get(key, 0)
+            if 'skip_reason' not in stats:
+                if totals['inferred_windows']:
+                    text.write('\n')
+                text.write(reply['text'])
+                if text.tell() > 128000:  # JSON 转义后仍应能通过 1 MiB 回执管道。
+                    raise ValueError('听写结果超过单次回执容量，请分次听写，未返回截断结果')
+                totals['inferred_windows'] += 1
+            left = right
+    if not totals['inferred_windows']:
+        totals['skip_reason'] = 'digital_silence' if totals['has_audio'] else 'outside_audio_stream'
+    totals.update(elapsed_s=round(time.monotonic() - started, 3), **budget.stats())
+    return dict(text=text.getvalue(), stats=totals)
+
+
+def _ask(torch, processor, model, budget, req, *, media_cache=None):
     if not 1 <= req['max_frames'] <= 24 or not 1 <= req['max_new_tokens'] <= 2048:
         raise ValueError('本地 WeMM 单段帧数或生成长度越限')
+    if req.get('audio_only'):
+        if req['video'] is None or req['audio'] is not True:
+            raise ValueError('纯音频模式需要本地视频且 audio=True')
+        if req['end'] is None or req['end'] - (req['start'] or 0.) > _inputs._AUDIO_SECONDS:
+            return _listen(torch, processor, model, budget, req, media_cache)
+    return _ask_one(torch, processor, model, budget, req, media_cache=media_cache)
+
+
+def _ask_one(torch, processor, model, budget, req, *, media_cache=None, source=None):
+    started = time.monotonic()
     stats = {'mode': 'text'}
     content = []
     audio_only = req.get('audio_only', False)
-    if audio_only and (req['video'] is None or req['audio'] is not True):
-        raise ValueError('纯音频模式需要本地视频且 audio=True')
     if req['video'] is not None:
-        item = _media(req, stats) if media_cache is None else _media(req, stats, cache=media_cache)
+        if source is not None:
+            item = _decode_media(source, req, stats)
+        else:
+            item = _media(req, stats) if media_cache is None else _media(req, stats, cache=media_cache)
         stats['media_s'] = round(time.monotonic() - started, 6)
         if audio_only:
             if item is None and stats.get('skip_reason'):
@@ -393,7 +460,7 @@ def _ask(torch, processor, model, budget, req, *, media_cache=None):
                 raise RuntimeError('纯音频模式只允许传入当前音频波形')
         stats['mode'] = item['type']
         content.append(item)
-    content.append({'type': 'text', 'text': req['prompt']})
+    content.append({'type': 'text', 'text': _inputs.evidence_prompt(req['prompt'], stats)})
     with torch.inference_mode():
         inputs = _inputs.prepare_inputs(processor, req, content, stats, audio_only)
         length = inputs.input_ids.shape[1]
@@ -576,8 +643,13 @@ def _win_reset(torch, model):
                 else:
                     setattr(module, name, None)
     gc.collect()
-    torch.cuda.synchronize()
-    torch.cuda.empty_cache()
+    device = str(model.device)
+    if device == 'cuda:0':
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+    elif device == 'mps:0':
+        torch.mps.synchronize()
+        torch.mps.empty_cache()
 
 
 def _announce(send, torch, model, budget, snapshot, timings, started, warm):
@@ -592,19 +664,25 @@ def _announce(send, torch, model, budget, snapshot, timings, started, warm):
                  load_s=round(time.monotonic() - started, 3),
                  **timings, **budget.stats())
     if warm:
-        _win_guard.budget = budget
-        ready['task_protocol'] = 'win-cuda-v1'
+        if _win_guard is not None:
+            _win_guard.budget = budget
+        ready['task_protocol'] = 'win-cuda-v1' if device == 'cuda:0' else 'native-local-v1'
     print(json.dumps(ready, ensure_ascii=False), file=sys.stderr)
     send({'ready': ready})
     return device
 
 
 def _win_begin_task(torch, budget, processor, media_cache, stamps):
-    _win_guard.active.acquire()
-    if not _win_guard.exclusive() or media_cache or _shared['available_ram']() < 2 * _GIB:
+    if _win_guard is not None:
+        _win_guard.active.acquire()
+        if not _win_guard.exclusive():
+            raise RuntimeError('本地 WeMM 显卡租约不可用')
+        runpy.run_path(str(Path(__file__).with_name('model_devices.py')))['check_visible'](torch.cuda)
+    elif sys.argv[2:] not in (['cpu'], ['mps']):
+        raise RuntimeError('缺少 CUDA 租约')
+    if media_cache or _shared['available_ram']() < 2 * _GIB:
         raise RuntimeError('本地 WeMM 预读资源不可用')
     _win_check_sources(stamps)
-    runpy.run_path(str(Path(__file__).with_name('model_devices.py')))['check_visible'](torch.cuda)
     budget.begin()  # 复用原预算，只能继续收紧。
     if processor is None:
         from transformers import AutoProcessor
@@ -692,7 +770,7 @@ def _serve(send, *, snapshot=None, timings=None):
                 active = not active
                 send(dict(text=op, stats=dict(pid=os.getpid(), generation=generation, cache_size=len(media_cache),
                                               device=str(model.device), dtype=str(model.dtype), **budget.stats())))
-                if not active:
+                if not active and _win_guard is not None:
                     _win_guard.active.release()
                 continue
             _check_request_budget(device, torch, budget)

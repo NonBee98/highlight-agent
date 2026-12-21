@@ -69,13 +69,8 @@ MENU_JS = r"""
     hit = splitCtx && inspectorTarget(w, splitCtx.idx);
     if (hit) html += infoOption;
     // 切分有距边缘 ≥2 帧的限制；评估只要求右键单选剪辑轨上的现有片段。
-    if (clip && n === 1) {
-      var f2 = 2 / fps(w);
-      if (splitCtx.t - clip.start >= f2
-              && clip.end - splitCtx.t >= f2) {
-        html += "<div class='tl-menu-item' data-m='split'>切分切片</div>";
-      }
-    }
+    if (clip && n === 1 && splitPoint(clip, splitCtx.t, fps(w)) !== null)
+      html += "<div class='tl-menu-item' data-m='split'>切分切片</div>";
     if (n >= 1 && !editingLocked())
       html += "<div class='tl-menu-item' data-m='del'>删除切片</div>";
     if (canMerge() && !editingLocked())
@@ -123,11 +118,16 @@ MENU_JS = r"""
     bind('merge', function () { doMerge(w); });
   }
 
+  function splitPoint(c, t, f) {
+    if (!c || !(f > 0) || !Number.isFinite(t) || !Number.isFinite(f)) return null;
+    if (t - c.start < 2 / f - 1e-9 || c.end - t < 2 / f - 1e-9) return null;
+    var cut = snap(t, f);
+    return cut - c.start >= 1 / f - 1e-9 && c.end - cut >= 1 / f - 1e-9 ? cut : null;
+  }
   function doSplit(w, idx, t) {
-    var S = window.NLE, edl = edlOf(w), f = fps(w);
-    var c = edl[idx]; if (!c) return;
-    t = snap(Math.min(Math.max(t, c.start + 2 / f), c.end - 2 / f), f);
-    if (t - c.start < 1 / f || c.end - t < 1 / f) return;
+    var S = window.NLE, edl = edlOf(w), c = edl[idx];
+    t = splitPoint(c, t, fps(w));
+    if (t === null) return;
     snapshot(w);
     var left = {start: c.start, end: t, title: c.title,
                 reason: c.reason, scores: c.scores};
@@ -155,24 +155,32 @@ MENU_JS = r"""
   function createClipAtPlayhead(w) {
     var v = vid(), d = dur(w), f = fps(w);
     if (!v || !(d > 0)) return;
-    var minLen = Math.max(1, 2 / f);
+    var vp = q('.tl-vp', w), track = q('.tl-track', w);
+    var width = track && track.getBoundingClientRect().width;
+    var visible = vp && Math.min(width, vp.clientWidth);
+    if (!(visible > 0) || !Number.isFinite(width) || !(f > 0)) return;
+    // 默认占可视区约 12%，小窗也要能分别抓住两端、点击主体。显式框选和图钉不走此处。
+    var pixels = Math.min(visible, Math.max(80 * nleUiScale, visible * .12));
+    var seconds = d * visible / width;
+    var target = Math.max(seconds * pixels / visible, Math.min(1, seconds / 4));
+    var length = Math.max(2, Math.ceil(target * f)) / f;
     var edl = edlOf(w);
     edl.sort(function (x, y) { return x.start - y.start; });
-    // 从源时间的播放头开始，顺延到第一个足够长的空隙。
     var ct = compMode(w) ? comp2src(w, v.currentTime) : v.currentTime;
-    var a = snap(Math.min(ct, Math.max(0, d - 1 / f)), f);
-    var b = Math.min(d, a + minLen);
-    var i;
-    for (i = 0; i < edl.length; i++) {
-      if (b <= edl[i].start || a >= edl[i].end) continue;
-      a = edl[i].end;
-      b = Math.min(d, a + minLen);
+    var a = snap(Math.min(ct, d), f), previous = 0;
+    // 只在播放头之后找空位；片尾不足时在最后一个空隙内向前补齐。
+    for (var i = 0; i <= edl.length; i++) {
+      var limit = i < edl.length ? edl[i].start : d;
+      if (i === edl.length && previous < d)
+        a = Math.max(previous, Math.min(a, snap(Math.max(0, d - length), f)));
+      var b = Math.min(limit, a + length);
+      if (b - a >= 1 / f - 1e-9) return insertClip(w, edl, a, b);
+      if (i < edl.length) {
+        previous = Math.max(previous, edl[i].end);
+        a = Math.max(a, previous);
+      }
     }
-    if (b - a < 1 / f) {
-      pushIdx(-99);  // 通知信息卡没有空位。
-      return;
-    }
-    insertClip(w, edl, a, b);
+    pushIdx(-99);
   }
 
   function insertClip(w, edl, start, end) {
@@ -217,7 +225,7 @@ MENU_JS = r"""
     });
     menuEl.querySelector("[data-m='deltrack']").addEventListener('click',
       function () {
-        if (!editingLocked()) push('track_del', name + '|' + Date.now());
+        if (!editingLocked()) deleteTrack(w, name);
         hideMenu();
       });   // 时间戳防同值去重吞事件
   }
@@ -333,7 +341,7 @@ MENU_JS = r"""
         hideMenu();
         return;
       }
-      var tname = trow.dataset.trackName || (trow.textContent || '').trim();
+      var tname = trow.querySelector('input')?.value;
       if (!tname || tname === '默认') return;
       showTrackMenu(e.clientX, e.clientY, tname);
       return;

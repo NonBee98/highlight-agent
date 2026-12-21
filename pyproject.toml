@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "highlight-agent"
-version = "1.5.3"
+version = "1.6.0"
 description = "Video editing for Windows, Linux, WSL2, Intel Macs and Apple Silicon, with optional AI highlight selection"
 readme = "README.md"
 requires-python = ">=3.11"

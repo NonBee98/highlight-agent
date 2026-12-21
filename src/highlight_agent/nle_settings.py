@@ -29,7 +29,10 @@ SETTINGS_JS = r"""
     if (!show && settingsOrigin && field?.closest?.('.pop-wrap')?.id === id &&
         field.matches('input[type="number"], input[inputmode="decimal"], input[inputmode="numeric"], #undo_limit input'))
       field.blur();
-    if (!show && id === 'general_pop_wrap') window.NLE.clearKey('assess_api_key');
+    if (!show && id === 'general_pop_wrap') {
+      shortcuts.cancel();
+      window.NLE.clearKey('assess_api_key');
+    }
     if (!show && id === 'route_pop_wrap') window.NLE.clearKey('advanced_api_key');
     // Gradio 的内外层 Group 可能同名，两层必须同步显隐。
     document.querySelectorAll('#' + CSS.escape(id)).forEach(function (el) {

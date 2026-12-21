@@ -420,17 +420,29 @@ def save_project(root: str, name: str, document: dict, media: dict[str, str]) ->
                         if path not in cached:
                             cached[path] = _persist(directory, store, path, verified, rollback)
                         manifest[key] = cached[path]
-            body = _encode({"version": 1, "document": document, "media": manifest})
-            checksum = hashlib.sha256(body).hexdigest()
-            prefix = f'{{"checksum":"{checksum}",'.encode()
-            if len(prefix) + len(body) - 1 > _MAX_PROJECT:
-                raise _Invalid("项目文件过大。")
+            return _publish_project(directory, filename, document, manifest, rollback)
 
-            def write(out):
-                out.write(prefix)
-                out.write(memoryview(body)[1:])
 
-            return _publish(directory, filename, write, rollback)
+def save_revision(root: str, previous: str, name: str, document: dict) -> str:
+    """Reuse an unchanged internal media manifest; load_project still verifies every byte."""
+    with _errors(_BAD_PROJECT), _directory(root, 'write') as directory:
+        _, manifest = _read_project(directory, _filename(previous, _PROJECT))
+        _check_inputs(document, manifest)
+        return _publish_project(directory, _filename(name, _PROJECT), document, manifest)
+
+
+def _publish_project(directory, filename, document, manifest, rollback=None):
+    body = _encode({"version": 1, "document": document, "media": manifest})
+    checksum = hashlib.sha256(body).hexdigest()
+    prefix = f'{{"checksum":"{checksum}",'.encode()
+    if len(prefix) + len(body) - 1 > _MAX_PROJECT:
+        raise _Invalid("项目文件过大。")
+
+    def write(out):
+        out.write(prefix)
+        out.write(memoryview(body)[1:])
+
+    return _publish(directory, filename, write, rollback)
 
 
 def load_project(root: str, name: str) -> tuple[dict, dict[str, str]]:

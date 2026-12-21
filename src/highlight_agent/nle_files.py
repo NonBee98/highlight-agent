@@ -1,6 +1,88 @@
 """原片拖放、剪辑表保存、监视器与当前轨道视频下载。"""
 
 FILES_JS = r"""
+  // 文件不交给 Gradio 的全局内容缓存。一次选择对应一个服务端回执；
+  // 切项目、清除或另一轮导入都不能把旧回执解释成新的前台素材。
+  var pendingUploads = [], uploadSerial = 0, readyUpload = null;
+  var uploadPicker = new WeakMap();
+  function abortUploads(task) {
+    pendingUploads.forEach(function (item) {
+      if (task == null || item.task === task) item.controller.abort();
+    });
+  }
+  function uploadPage() {
+    return q('#workspace_page textarea, #workspace_page input')?.value || '';
+  }
+  window.NLE.acceptUpload = function () {
+    var ready = readyUpload;
+    readyUpload = null;
+    if (ready && ready.task === currentTaskId() && ready.page === uploadPage()
+        && ready.serial === uploadSerial) return ready.receipt;
+    return '';
+  };
+  window.NLE.clearTarget = function () {
+    var task = currentTaskId();
+    abortUploads(task);
+    readyUpload = null;
+    return JSON.stringify([task, ++uploadSerial]);
+  };
+  window.NLE.importVideo = async function (file) {
+    if (!file || !((file.type || '').startsWith('video/') ||
+        /\.(mp4|mov|mkv|avi|webm|m4v|mts|ts|m2ts|mpg|mpeg|wmv|flv|3gp)$/i.test(file.name))) return;
+    if (editingLocked() || projectOp || restorePending || editorDialog) return;
+    var task = currentTaskId(), serial = ++uploadSerial, controller = new AbortController();
+    var entry = {task:task, controller:controller};
+    abortUploads();
+    readyUpload = null;
+    pendingUploads.push(entry);
+    var stop = document.createElement('button');
+    stop.type = 'button'; stop.textContent = '取消上传';
+    stop.style.cssText = 'position:absolute;right:8px;bottom:4px;z-index:4;color:var(--body-text-color);background:var(--block-background-fill);';
+    stop.addEventListener('click', function (event) {
+      event.preventDefault(); event.stopPropagation(); controller.abort();
+    });
+    q('#video_src')?.appendChild(stop);
+    try {
+      for (var n = 0; n < 50 && !uploadPage() && !controller.signal.aborted; n++) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      var page = uploadPage();
+      if (!page || !file.size) throw Error();
+      if (task !== currentTaskId()) return;
+      var response = await fetch('/editor/upload', {method:'POST', body:file, signal:controller.signal,
+        credentials:'same-origin', cache:'no-store', redirect:'error',
+        headers:{'Content-Type':'application/octet-stream', 'X-Editor-Page':page,
+          'X-Editor-Task':task, 'X-Editor-Serial':String(serial), 'X-Editor-Name':encodeURIComponent(file.name)}});
+      if (!response.ok) throw Error();
+      var receipt = (await response.json()).receipt;
+      if (controller.signal.aborted || serial !== uploadSerial || task !== currentTaskId()) return;
+      var box = q('#upload_ticket textarea, #upload_ticket input');
+      if (!box || !/^[0-9a-f]{64}$/.test(receipt)) throw Error();
+      readyUpload = {receipt:receipt, task:task, serial:serial, page:page};
+      box.value = receipt;
+      box.dispatchEvent(new Event('input', {bubbles:true}));
+    } catch (err) {
+      if (serial === uploadSerial && task === currentTaskId()) {
+        noteFile(controller.signal.aborted ? '已取消上传。' : '导入失败，请检查视频和当前项目。');
+      }
+    } finally {
+      stop.remove();
+      pendingUploads = pendingUploads.filter(item => item !== entry);
+    }
+  };
+  document.addEventListener('click', function (e) {
+    if (e.target?.matches?.('#video_src input[type=file]')) uploadPicker.set(e.target, currentTaskId());
+  }, true);
+  document.addEventListener('change', function (e) {
+    var input = e.target;
+    if (!input?.matches?.('#video_src input[type=file]')) return;
+    e.stopImmediatePropagation();
+    var task = uploadPicker.get(input), file = input.files?.[0];
+    uploadPicker.delete(input);
+    input.value = '';
+    if (file && (task == null || task === currentTaskId())) window.NLE.importVideo(file);
+  }, true);
+  if (window.addEventListener) window.addEventListener('pagehide', function () { abortUploads(); });
   // Gradio 显示文件名时可能在扩展名前加空格。
   function nleSrcBase() {
     var el = document.querySelector('#video_src .filename');
@@ -207,43 +289,13 @@ FILE_DROP_JS = r"""
       if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
     }, true);
   });
-  function setFile(inp, file) {
-    var dt = new DataTransfer();
-    dt.items.add(file);
-    inp.files = dt.files;
-    inp.dispatchEvent(new Event('change', {bubbles: true}));
-  }
   document.addEventListener('drop', function (e) {
     if (!isFileDrag(e)) return;
     e.preventDefault();             // 任何文件 drop 都不许浏览器导航走
     e.stopPropagation();
     var files = e.dataTransfer && e.dataTransfer.files;
     if (!files || !files.length) return;
-    var file = files[0];
-    // 只处理视频；dragenter 阶段 type 可能为空，按扩展名兜底
-    var isVideo = (file.type && file.type.indexOf('video/') === 0) ||
-                  /\.(mp4|mov|mkv|avi|webm|m4v|mts|ts)$/i.test(file.name || '');
-    if (!isVideo) return;
-    var acc = document.querySelector('#vid_acc');
-    if (!acc) return;
-    var inp = acc.querySelector('input[type=file]');
-    if (inp) { setFile(inp, file); return; }
-    // 有文件态：gradio 把 input 和 dropzone 都卸载了——先程序化点 ✕
-    // 清空（等效用户手动✕再拖入），等空态 input 重渲染后补投
-    var clearBtn = Array.from(acc.querySelectorAll('button')).find(
-      function (b) { return (b.title || '').toLowerCase() === 'clear'; });
-    if (!clearBtn) return;
-    clearBtn.click();
-    var tries = 0;
-    var timer = setInterval(function () {
-      var inp2 = acc.querySelector('input[type=file]');
-      if (inp2) {
-        clearInterval(timer);
-        setFile(inp2, file);
-      } else if (++tries > 50) {
-        clearInterval(timer);         // 10s 未恢复空态则放弃（不卡死）
-      }
-    }, 200);
+    window.NLE.importVideo(files[0]);
   }, true);
 })();
 """

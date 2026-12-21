@@ -8,46 +8,44 @@ SPLIT_CSS = r"""
   user-select: none; -webkit-user-select: none; touch-action: pinch-zoom;
 }
 #main_row [data-ha-split=left], #main_row [data-ha-split=right] {
-  top: 0; bottom: 0; width: var(--ha-gutter); cursor: col-resize;
+  top: 0; bottom: 0; width: var(--ha-gutter); cursor: col-resize; z-index: 12;
+  grid-template: 100% / 100%;
 }
-/* Keep the hit area inside the gutter, including the outer edge of a folded inspector. */
 #nle-tab #main_row:has(> .nle-side:last-child[hidden]) > .nle-center { margin-right: var(--ha-gutter) !important; }
-#main_row [data-ha-split][data-collapsed] { z-index: 12; }
 #main_row [data-ha-split=left][data-collapsed] { left: 48px !important; }
 #main_row [data-ha-split=right][data-collapsed] { right: 0 !important; }
-#main_row [data-ha-split][data-collapsed]::before { height: calc(100% - 4px); width: 2px; }
-#main_row [data-ha-split][data-collapsed]:is(:hover,:focus-visible,[data-active])::before { width: 3px; }
 #main_row [data-ha-split=timeline] {
-  left: 0; right: 0; height: var(--ha-gutter); cursor: row-resize;
+  left: 0; right: 0; height: var(--ha-row-gap); cursor: row-resize;
 }
 #main_row [data-ha-split]::before {
-  content: ''; width: 2px; height: 32px; background: currentColor; border-radius: 2px;
+  content: ''; grid-area: 1 / 1; width: 1px; height: calc(100% - 6px);
+  background: currentColor; border-radius: 2px; opacity: .5;
 }
-#main_row [data-ha-split=timeline]::before { width: 40px; height: 2px; }
-#main_row [data-ha-split]:is(:hover, :focus, [data-active]) {
+#main_row [data-ha-split=timeline]::before { width: 40px; height: 2px; opacity: 1; }
+#main_row [data-ha-split]:is(:hover, :focus-visible, [data-active]) {
   color: var(--studio-gold, #f6b34a); background: #f6b34a12;
 }
+#main_row [data-ha-split]:is(:hover, :focus-visible, [data-active])::before { opacity: 1; }
 #main_row [data-ha-split]:focus-visible { outline: 1px solid currentColor; outline-offset: -1px; }
-
-/* Reuse the ends of the project strip. Keep buttons outside Gradio's replaceable tab HTML. */
 #nle-tab #main_row:has(#tl_container) > .nle-side[hidden] { display: none !important; }
-#main_row .nle-center > #tl_container { position: relative; }
-#main_row #tl_container:has(> button[data-ha-fold]) .task-tabs-bar {
-  box-sizing: border-box; padding-inline: 32px !important;
-}
 #main_row .task-tabs { overflow-x: auto; scrollbar-width: none; }
 #main_row .task-tabs > * { flex-shrink: 0; }
-#main_row button[data-ha-fold] {
-  position: absolute; z-index: 11; top: 7px; width: 28px; height: 28px; min-width: 0;
-  padding: 0; border: 0; border-radius: 5px; background: transparent; color: #a2abba;
-  display: grid; place-items: center; cursor: pointer;
+#main_row [data-ha-split] > button[data-ha-fold] {
+  grid-area: 1 / 1; z-index: 1; width: 100%; height: clamp(44px, 7dvh, 64px);
+  min-width: 0; min-height: 0; padding: 0; margin: 0; box-sizing: border-box;
+  border: 1px solid #393f48; border-radius: 5px; background: #22262d; color: #b8c0cb;
+  display: grid; place-items: center; cursor: pointer; touch-action: pinch-zoom;
 }
-#main_row button[data-ha-fold=left] { left: 5px; }
-#main_row button[data-ha-fold=right] { right: 5px; }
-#main_row button[data-ha-fold]:is(:hover, :focus-visible) { color: var(--studio-gold); background: #ffffff12; }
+#main_row button[data-ha-fold] svg { width: 100%; max-width: 16px; height: 16px; pointer-events: none; }
+#main_row button[data-ha-fold=left][aria-expanded=true] .ha-right,
+#main_row button[data-ha-fold=left][aria-expanded=false] .ha-left,
+#main_row button[data-ha-fold=right][aria-expanded=true] .ha-left,
+#main_row button[data-ha-fold=right][aria-expanded=false] .ha-right { display: none; }
+#main_row [data-ha-split][data-active] > button[data-ha-fold] { cursor: col-resize; }
+#main_row [data-ha-split]:is(:hover,:focus-within,[data-active]) > button[data-ha-fold] {
+  color: var(--studio-gold, #f6b34a); border-color: currentColor; background: #382d1c;
+}
 #main_row button[data-ha-fold]:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
-#main_row button[data-ha-fold][aria-expanded=true] .ha-open,
-#main_row button[data-ha-fold][aria-expanded=false] .ha-close { display: none; }
 
 /* A real flex item, not an overlay. Also hide it while measuring unfolded defaults. */
 #main_row > [data-ha-rail] { display: none; }
@@ -62,7 +60,6 @@ SPLIT_CSS = r"""
   width: 36px; height: 36px; min-width: 0; min-height: 0; padding: 0; margin: 0;
   border: 0; border-radius: 7px; background: transparent; color: #b8c0cb; cursor: pointer;
 }
-#main_row [data-ha-rail] button[data-ha-fold] { color: var(--studio-gold); background: #f6b34a12; }
 #main_row [data-ha-rail] button[data-ha-action=open] { margin-top: auto; }
 #main_row [data-ha-rail] button:is([data-ha-action=prep],[data-ha-action=advanced]) {
   color: var(--studio-gold); background: #f6b34a14;
@@ -78,7 +75,6 @@ SPLIT_CSS = r"""
 }
 #main_row [data-ha-rail] button:disabled { opacity: .38; cursor: not-allowed; }
 #main_row [data-ha-rail] svg { display: block; pointer-events: none; }
-#nle-tab #main_row:has(> [data-ha-rail]) #tl_container .task-tabs-bar { padding-left: 4px !important; }
 """
 
 SPLIT_JS = r"""
@@ -94,8 +90,7 @@ SPLIT_JS = r"""
     // The right rail uses the left rail's flex basis until its inspector mounts.
     if (!right?.querySelector?.(':scope > #clip_info')
         || ![row, left, center, right, monitor, timeline].every(el => el?.getBoundingClientRect)
-        || !row.style?.setProperty || !row.style.removeProperty || !row.insertBefore || !center.insertBefore
-        || !timeline.appendChild) return;
+        || !row.style?.setProperty || !row.style.removeProperty || !row.insertBefore || !center.insertBefore) return;
     waiting?.disconnect();
     if (row.querySelector('[data-ha-split]')) return;
 
@@ -144,10 +139,15 @@ SPLIT_JS = r"""
     }
     function finish(save) {
       if (!drag) return;
-      const {p, id, start, folded, moved} = drag;
+      const {p, id, start, folded, moved, onButton, strayed} = drag;
       drag = null;
       delete p.el.dataset.active;
       if (p.el.hasPointerCapture?.(id)) p.el.releasePointerCapture?.(id);
+      if (!moved && strayed) save = false;
+      if (save && onButton && !moved) {
+        p.button.focus({preventScroll:true});
+        return p.button.click();
+      }
       if (folded) {
         // Only commit the fold state on release. Escape/capture loss restores both values.
         if (save) delete prefs[p.fold];
@@ -235,13 +235,8 @@ SPLIT_JS = r"""
         b.title = (folded ? '展开' : '收起') + (p.name === 'left' ? '左栏' : '右栏');
         b.setAttribute('aria-label', b.title);
         b.setAttribute('aria-expanded', String(!folded));
-        const focused = d.activeElement === b;
-        const inRail = p.name === 'left' && folded;
         if (p.name === 'left') showRail(folded);
-        if (inRail && b.parentNode !== rail) rail.insertBefore(b, shortcuts[0].button);
-        if (!inRail && b.parentNode !== timeline) timeline.appendChild(b);
         p.pane.hidden = folded;
-        if (focused && d.activeElement !== b) b.focus({preventScroll:true});
         const side = p.name === 'left' ? '左栏' : '右栏';
         p.el.title = folded ? '拖动调整宽度 · 点击展开' + side : p.label + '（双击复位）';
         p.el.setAttribute('aria-label', folded ? '展开' + side : p.label);
@@ -263,14 +258,13 @@ SPLIT_JS = r"""
       b.type = 'button'; b.dataset.haFold = p.name;
       if (!p.pane.id) p.pane.id = 'ha-' + p.name + '-panel';
       b.setAttribute('aria-controls', p.pane.id);
-      b.innerHTML = `<svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none"
-          stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-        <g ${p.name === 'right' ? 'transform="translate(24 0) scale(-1 1)"' : ''}>
-          <rect x="2" y="4" width="20" height="16" rx="3"/><path d="M8 4v16"/>
-          <path class="ha-close" d="M16 9l-3 3 3 3"/><path class="ha-open" d="M13 9l3 3-3 3"/>
-        </g></svg>`;
-      b.addEventListener('click', () => {
-        if (drag || blocked() || !b.parentNode) return;
+      b.innerHTML = `<svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+          stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path class="ha-left" d="M10 4 6 8l4 4"/><path class="ha-right" d="m6 4 4 4-4 4"/></svg>`;
+      p.el.appendChild(b);
+      // Pointer sequences are resolved on release by the separator, never by a trailing click.
+      b.addEventListener('click', e => {
+        if (e.detail || drag || blocked() || !p.el.parentNode) return;
         if (prefs[p.fold]) delete prefs[p.fold]; else prefs[p.fold] = true;
         showPart(p);
         store();
@@ -296,7 +290,8 @@ SPLIT_JS = r"""
         try { el.setPointerCapture(e.pointerId); } catch (_) { return; }
         el.focus?.({preventScroll:true});
         const folded = !!p.el.dataset.collapsed;
-        drag = {p, id:e.pointerId, origin:e[axis], start:p.size, folded,
+        drag = {p, id:e.pointerId, origin:e[axis], start:p.size, folded, y:e.clientY,
+                onButton: p.button && (e.target === p.button || p.button.contains?.(e.target)),
                 edge: folded && p.name === 'left' ? rail.offsetWidth || 48 : 0};
         el.dataset.active = '1';
         e.preventDefault();
@@ -305,31 +300,34 @@ SPLIT_JS = r"""
       function move(e) {
         if (!owns(e) || !Number.isFinite(e[axis])) return;
         const delta = (e[axis] - drag.origin) * p.sign;
-        if (drag.folded) {
+        if (drag.folded || drag.onButton) {
+          if (Math.abs(e.clientY - drag.y) >= 4) drag.strayed = true;
           if (!drag.moved && Math.abs(delta) < 4) return;
-          if (!drag.moved) showPart(p, true);
+          if (!drag.moved && drag.folded) showPart(p, true);
           drag.moved = true;
-          apply(p, drag.edge + delta);
-        } else apply(p, Math.abs(delta) < 2 ? prefs[p.name] : drag.start + delta);
+        }
+        if (drag.folded) apply(p, drag.edge + delta);
+        else apply(p, Math.abs(delta) < 2 ? prefs[p.name] : drag.start + delta);
       }
       el.addEventListener('pointermove', move);
       el.addEventListener('pointerup', e => { if (owns(e)) { move(e); finish(!blocked()); } });
       // Assistive technology can dispatch a click without a pointer sequence.
-      el.addEventListener('click', e => { if (!e.detail && el.dataset.collapsed) p.button.click(); });
+      el.addEventListener('click', e => { if (e.target === el && !e.detail && el.dataset.collapsed) p.button.click(); });
       for (const type of ['pointercancel', 'lostpointercapture'])
         el.addEventListener(type, e => { if (owns(e)) cancel(); });
       el.addEventListener('blur', cancel);
-      el.addEventListener('dblclick', () => { if (!drag && !blocked()) commit(p, null); });
+      el.addEventListener('dblclick', e => { if (e.target === el && !drag && !blocked()) commit(p, null); });
     }
     // The editor seeks on document capture. Consume arrows earlier, but only
     // for the focused separator; leave playback, save and undo keys alone.
     w.addEventListener('keydown', e => {
       // Keep native button activation; Space must not also play/pause the video.
-      if (e.code === 'Space' && e.target === d.activeElement &&
-          (e.target?.parentNode === rail || parts.some(p => p.button && p.button === e.target)))
-        return e.stopPropagation();
-      const p = parts.find(part => part.el === e.target);
-      if (!p || d.activeElement !== p.el || blocked()) return;
+      if (e.target !== d.activeElement) return;
+      const p = parts.find(part => part.el === e.target || (part.button && part.button === e.target));
+      if (e.target?.parentNode === rail || (p && p.button === e.target)) {
+        if (e.code === 'Space' || e.key === 'Enter') return e.stopPropagation();
+      }
+      if (!p || blocked()) return;
       const k = e.key || e.code, reset = k === 'Enter' || k === 'Home';
       if (!drag && p.el.dataset.collapsed && (reset || k === ' ' || e.code === 'Space' ||
           k === (p.name === 'left' ? 'ArrowRight' : 'ArrowLeft'))) {
@@ -361,7 +359,7 @@ SPLIT_JS = r"""
                && l.right < c.left && c.right < r.left
                && l.top < c.bottom && r.top < c.bottom && c.top < l.bottom && c.top < r.bottom && m.bottom < t.top)) {
         showRail(false);
-        for (const p of parts) { p.el.remove(); p.button?.remove(); }
+        for (const p of parts) p.el.remove();
         return;
       }
       // Even with two large saved rails keep 48% for the center. The monitor

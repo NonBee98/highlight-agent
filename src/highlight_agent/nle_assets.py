@@ -11,12 +11,14 @@ from .nle_pins import PINS_JS
 from .nle_playback import PLAYBACK_JS, TIMECODE_JS
 from .nle_processing import PROCESSING_JS
 from .nle_settings import SETTINGS_CSS, SETTINGS_JS, SETTINGS_NAV_CSS, WEIGHT_PANEL_CSS
+from .nle_shortcuts import SHORTCUT_CSS, SHORTCUT_JS
 from .nle_state import STATE_JS
 from .nle_timeline import DRAG_JS, TIMELINE_JS, ZOOM_JS
 from .nle_workspace_styles import MEDIA_CONTROLS_CSS, THEME_CSS, WORKSPACE_CSS
 from .project_ui import PROJECT_CSS, PROJECT_JS
 from .settings_hub import HUB_CSS, HUB_JS
 from .ui_scale import with_ui_scale
+from .workspace_ui import WORKSPACE_JS
 
 
 # 脚本共享编辑器闭包。图钉、片角删除与菜单先于通用拖动处理器接收事件。
@@ -37,12 +39,14 @@ _JS_PARTS = (
     MENU_JS,
     EDITOR_DIALOG_JS,
     PROJECT_JS,
+    WORKSPACE_JS,
     GALLERY_JS,
     FILES_JS,
     PROCESSING_JS,
     PROJECT_TABS_JS,
     INSPECTOR_JS,
     HUB_JS,
+    SHORTCUT_JS,
     SETTINGS_JS,
     PLAYBACK_JS,
     DRAG_JS,
@@ -67,6 +71,7 @@ _CSS_PARTS = (
     EDITOR_DIALOG_CSS,
     GALLERY_CSS,
     HUB_CSS,
+    SHORTCUT_CSS,
 )
 
 NLE_JS, NLE_CSS = with_ui_scale("".join(_JS_PARTS), "".join(_CSS_PARTS))

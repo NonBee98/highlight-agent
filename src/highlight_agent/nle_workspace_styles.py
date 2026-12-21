@@ -869,9 +869,16 @@ MEDIA_CONTROLS_CSS = r"""
 #tl_container .tl-pin:hover { filter:brightness(1.22); z-index:7; }
 #tl_container .tl-track .tl-pin[data-dragging] { z-index:8; }
 #tl_container .tl-track .tl-pin[aria-pressed=true] { color:#3bea88 !important; filter:drop-shadow(0 0 2px #3bea8870); }
-#tl_container .tl-clip { container-type:inline-size; }
+#tl_container .tl-clip {
+  container-type:inline-size;
+  --tl-grip: min(25%, max(0px, 50% - 3px), clamp(9px, 12px * var(--ha-mark-scale, 1), 18px));
+}
+#tl_container .tl-clip .tl-handle { width:var(--tl-grip); overflow:hidden; }
+#tl_container .tl-clip .tl-handle::after { left:calc(50% - 2px); width:4px; box-sizing:border-box; }
+#tl_container .tl-clip.sel .tl-handle::after { border-color:#583a0e; }
+#tl_container .tl-clip .tl-label { padding-inline:calc(var(--tl-grip) + 2px); }
 #tl_container .tl-clip-remove {
-  position:absolute; top:3px; right:7px; width:18px; min-width:0; height:18px;
+  position:absolute; top:3px; right:var(--tl-grip); width:min(18px, 50%); min-width:0; height:18px;
   padding:0 !important; margin:0 !important; border-radius:5px; border:0; z-index:5;
   background:#211818bf !important; color:#fff; cursor:pointer; opacity:0; pointer-events:none;
 }
@@ -885,7 +892,7 @@ MEDIA_CONTROLS_CSS = r"""
 }
 #tl_container .tl-clip-remove:hover { background:#c03f42 !important; }
 @container (max-width: 34px) {
-  #tl_container .tl-clip-remove { width:min(14px, 95cqw); height:14px; right:2%; top:1px; }
+  #tl_container .tl-clip-remove { width:min(14px, 50cqw); height:14px; top:1px; }
 }
 /* 仅装饰伪元素。切片下沿留出上方删除钮，窄片按自身宽度收缩，不占拖边热区。 */
 @keyframes clip-analyzing { to { transform: rotate(1turn); } }

@@ -2,22 +2,27 @@ import functools
 import json
 import os
 import queue
-import threading
 import uuid
 import gradio as gr
+from .workspace_sessions import runs_dir
 from .agent import HighlightAgent, ROUTE_CLASSES, device_ui, tools as T
 from .agent.local_models import LOCAL_MODELS, WEMM
 from .agent.routes import run_route_d
 from .editor_sessions import _local_editor
+from .job_cancellation import BUSY_MESSAGE, finish_workers, start_worker
 from .processing_jobs import _fmt_event, _job_log, _prog_html, _prog_text, _todo_md
 from .scene_actions import _selection_summary
+
+
+def _run_options(cancel):
+    return {'runs_dir': cancel.runs_dir} if hasattr(cancel, 'runs_dir') else {}
 
 
 def _run_simple_route(ui, key, video, params, log_lines, progress=None,
                       kept_pts=None, frames_dir=None, tl_state=None,
                       start_task_id=None, target_track_id=None, cancel_event=None):
     cancel_event = T._render_event(cancel_event)
-    runner = ROUTE_CLASSES[key]()
+    runner = ROUTE_CLASSES[key](**_run_options(cancel_event))
     todos = "⬜ 等待开始"
     base = {"agent_state": None}
     state = {"frac": 0.0, "desc": ""}
@@ -47,7 +52,7 @@ def _run_simple_route(ui, key, video, params, log_lines, progress=None,
         finally:
             q.put(sentinel)
 
-    threading.Thread(target=score_segments, daemon=True).start()
+    start_worker(cancel_event, score_segments)
     yield {**base,
            "log": "\n".join(log_lines + [f"🚀 启动路线 {key.upper()}…"]),
            "todos": todos}
@@ -60,7 +65,7 @@ def _run_simple_route(ui, key, video, params, log_lines, progress=None,
             yield {**base, "log": "\n".join(log_lines), "todos": todos,
                    "agent_prog": prog_now()}
             continue
-        if ev is sentinel:
+        if ev is sentinel or cancel_event.is_set():
             break
         if progress is not None:
             progress(state["frac"], state["desc"])
@@ -126,7 +131,7 @@ def _run_agent_impl(ui, video, route, interval, target_clips, target_duration,
                            video, route, interval, target_clips, target_duration,
                            auto, prep_state, local_model, progress=progress,
                            error_context=f"{local_model} " if local else "",
-                           request=request if local and local_model == WEMM else None)
+                           request=request, allow_models=local and local_model == WEMM)
 
 
 def _local_events(agent, events, cancel_ev, model):
@@ -163,7 +168,7 @@ def _agent_events(ui, video, route, interval, target_clips, target_duration, aut
     if not key:
         yield {"log": "❌ 请重新选择高级处理方式"}
         return
-    if task_video and (tl_state or {}).get('_source', {}).get('restored'):
+    if task_video:
         # 恢复时原上传、净片、成片可以不同，分析和剪点必须使用当前标签页的时间基。
         video = task_video
         if prep_state and prep_state.get('task_id') != start_task_id:
@@ -193,7 +198,7 @@ def _agent_events(ui, video, route, interval, target_clips, target_duration, aut
     if segments:
         # 多个本地项目可以在同一毫秒提交，不能共享快照文件。
         suffix = uuid.uuid4().hex if key == "f" else int(ui.time.time() * 1000)
-        sp = os.path.join(ui.RUNS_DIR, f"track_segments_{suffix}.json")
+        sp = os.path.join(runs_dir(ui), f"track_segments_{suffix}.json")
         with open(sp, "w", encoding="utf-8") as fh:
             json.dump(segments, fh, ensure_ascii=False)
         prep_kwargs = dict(prep_kwargs)
@@ -227,7 +232,7 @@ def _agent_events(ui, video, route, interval, target_clips, target_duration, aut
         finally:
             q.put(sentinel)
 
-    threading.Thread(target=run_legacy_agent, daemon=True).start()
+    start_worker(cancel_ev, run_legacy_agent)
     yield {**base, "log": (prep_note + f"🚀 启动路线 {key.upper()}…"),
            "todos": todos, "agent_prog": _prog_html(0, "排队准备中…")}
     yield from _stream_legacy_updates(ui, q, sentinel, agent, key, cancel_ev, local_model, base, log_lines,
@@ -290,7 +295,7 @@ def _stream_legacy_updates(ui, q, sentinel, agent, key, cancel_ev, local_model, 
                    "agent_prog": prog_val,
                    "thoughts": "\n\n".join(thoughts)}
             continue
-        if ev is sentinel or (key == "f" and cancel_ev.is_set()):
+        if ev is sentinel or cancel_ev.is_set():
             break
         if ev["type"] == "progress":
             prog_val = _prog_html(ev["frac"], _prog_text(ev))
@@ -368,7 +373,18 @@ def _stream_legacy_updates(ui, q, sentinel, agent, key, cancel_ev, local_model, 
 
 def run_compare(ui, video, noise_db, min_clip_len,
                 interval, target_clips, target_duration, prep_state=None):
-    cancel = ui._job_register(None)
+    key = object()
+    cancel = ui._job_register(key)
+    if cancel is None:
+        yield {"log": BUSY_MESSAGE}
+        return
+    try:
+        yield from _compare_routes(ui, video, noise_db, min_clip_len, interval, target_clips, prep_state, cancel)
+    finally:
+        finish_workers(ui, key, cancel)
+
+
+def _compare_routes(ui, video, noise_db, min_clip_len, interval, target_clips, prep_state, cancel):
     log_lines = ["🚀 四路线对比模式：依次运行 A → B → C → D"]
     prep_kwargs = {}
     d_kwargs = {}
@@ -435,10 +451,10 @@ def _create_route_agent(ui, key, local_model, auto, cancel_ev, progress, log_lin
         try:
             if local_model == WEMM:
                 from .agent.pipeline_wemm import WeMMAgent
-                agent = WeMMAgent(auto=auto, cancel_event=cancel_ev)
+                agent = WeMMAgent(auto=auto, cancel_event=cancel_ev, **_run_options(cancel_ev))
             else:
                 from .agent.pipeline_local import LocalVisualAgent
-                agent = LocalVisualAgent(model=local_model, auto=auto, cancel_event=cancel_ev)
+                agent = LocalVisualAgent(model=local_model, auto=auto, cancel_event=cancel_ev, **_run_options(cancel_ev))
         except Exception as exc:
             detail = device_ui.device_message(exc) or f"本地小模型 {local_model} 加载失败：{exc}"
             yield {"log": '\n'.join([*log_lines, '❌ ' + detail]),
@@ -448,9 +464,9 @@ def _create_route_agent(ui, key, local_model, auto, cancel_ev, progress, log_lin
         prep_note = '\n'.join(log_lines) + '\n'
     elif key == "e":
         from .agent.pipeline_motion import MotionAgent
-        agent = MotionAgent(auto=auto, cancel_event=cancel_ev)
+        agent = MotionAgent(auto=auto, cancel_event=cancel_ev, **_run_options(cancel_ev))
         prep_note += ("📈 已载入预处理运动采样\n" if prep_kwargs.get(
             "motion_path") else "📈 无预处理运动数据，将现场做运动分析\n")
     elif key == "d":
-        agent = HighlightAgent(auto=auto, cancel_event=cancel_ev)
+        agent = HighlightAgent(auto=auto, cancel_event=cancel_ev, **_run_options(cancel_ev))
     return agent, prep_note

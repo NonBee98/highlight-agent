@@ -103,7 +103,7 @@ def locate(task, t, offset=0):
 
 def cut(task, track, pair, make_clip):
     if (not isinstance(pair, list) or len(pair) != 2 or pair[0] == pair[1]
-            or any(t not in task.get('frame_pins', []) or locate(task, t) != t for t in pair)):
+            or any(t not in track.get('frame_pins', []) or locate(task, t) != t for t in pair)):
         raise ValueError('请选择两个不同的有效图钉')
     a, b = sorted(pair)
     left, right = [], []

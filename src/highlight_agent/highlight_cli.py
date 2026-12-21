@@ -78,6 +78,8 @@ def _parser():
                              help='相邻切片合并：viclip（精细）、mobilenet（极速）或 none（不合并，保留短片段并忽略 --target-clips），默认 %(default)s')
             cmd.add_argument('--target-clips', metavar='N', type=_target_clips, default=0,
                              help='预处理目标切片数，1–9999 按视觉相似度合并，不跨剔除接缝；0（默认）按阈值合并。不是高光片数。')
+            cmd.add_argument('--merge-continuity', action='store_true',
+                             help='用多帧复核相邻切片的边界，默认关闭。仅在启用合并且 --target-clips 为 0 时生效。')
         if name == 'preprocess':
             cmd.add_argument('--edl', metavar='CUTS.json', help='另存净片时间轴；请配合净片渲染，不要套用到原片')
         if name == 'render':
@@ -331,6 +333,8 @@ def _process(args, video, info, output, sidecar, mode, root, settings, *, sessio
             _bind_cli_models(cancel, session)
         target = 0 if args.merge_encoder == 'none' else getattr(args, 'target_clips', 0)
         options = {'target_clips': target} if target else {}
+        if args.merge_encoder != 'none' and not target and getattr(args, 'merge_continuity', False) is True:
+            options['merge_continuity'] = True
         try:
             stats = preprocess_video(str(video), run_dir=str(root), strategy=device_ui.DEFAULT_STRATEGY,
                                      merge_encoder=args.merge_encoder, cancel_event=cancel, **options)

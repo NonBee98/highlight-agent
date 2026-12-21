@@ -3,8 +3,16 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+import runpy
 import sys
 import time
+
+if __package__:
+    from .wemm_inputs import check_audio_budget, evidence_prompt
+else:
+    _inputs = runpy.run_path(str(Path(__file__).with_name('wemm_inputs.py')))
+    check_audio_budget = _inputs['check_audio_budget']
+    evidence_prompt = _inputs['evidence_prompt']
 
 
 _FIELDS = frozenset('prompt video start end audio audio_only max_frames max_new_tokens peak_t'.split())
@@ -52,7 +60,7 @@ def _row(processor, cfg, req, media, slot):
         raise _Invalid('本地 WeMM 批量音视频或帧时间戳无效')
 
     # 每行独立展开时间戳和音视频占位；ZIP 解码值为 0..255，只做一次缩放。
-    content = [item, {'type': 'text', 'text': req['prompt']}]
+    content = [item, {'type': 'text', 'text': evidence_prompt(req['prompt'], stats)}]
     inputs = processor.apply_chat_template(
         [{'role': 'user', 'content': content}], tokenize=True, return_dict=True,
         return_tensors='pt', add_generation_prompt=True, enable_thinking=False,
@@ -86,6 +94,7 @@ def _row(processor, cfg, req, media, slot):
     if (type(audio_tokens) is not int or audio_tokens < 0 or bool(audio_tokens) != audio
             or audio and (not inputs['audio_feature'].numel() or inputs['audio_feature'].shape[0] != meta['segments'])):
         raise _Invalid('本地 WeMM 批量音频特征无效，拒绝静默降级')
+    check_audio_budget(inputs, meta)
 
     # masked_scatter 只核对全批总数。逐行核对有效区和每个时间戳，防止跨行抵消。
     tokens = ids[0].tolist()

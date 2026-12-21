@@ -43,7 +43,7 @@ class Preferences(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.path = self.root / '.ui_settings.json'
         self.enterContext(patch.object(self.ui, '_SETTINGS_FILE', self.path))
-        self.enterContext(patch.object(self.ui.config, 'RUNS_DIR', str(self.root)))
+        self.enterContext(patch.object(self.ui.config, 'ROOT_DIR', str(self.root)))
         self.events = {f.name: f for f in self.ui.app.fns.values()}
         self.load = self.events['_restore_route']
         self.values = dict(scene_th=.25, smart_th=.75, min_clip_d=3.5, max_clip_d=35,

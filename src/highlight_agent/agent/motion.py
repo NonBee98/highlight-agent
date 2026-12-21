@@ -12,14 +12,16 @@
 阈值是通用的初始标定（速度单位 %对角线/s、旋转 deg/s、
 变焦 100·ln(scale)/s），不按视频类型/文件名特调。
 """
+import json
 import math
 import os
 import time
+import tempfile
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import numpy as np
 
-MAX_SECONDS = 1800.0
 STATE_LABELS = {"S0": "锁定", "S1": "稳定", "M0": "稳定移动",
                 "M1": "乱移", "NA": "不可测"}
 
@@ -176,6 +178,12 @@ def _similar_gray(ref, gray, matrix, shift):
             and cv2.minMaxLoc(cv2.blur(diff, (7, 7)))[1] <= 12)
 
 
+def _add_rows(total, block):
+    if len(block):
+        # 延续上一块的累加值而不是把各块各自求和后相加。
+        total[:] = np.add.accumulate(np.vstack((total, block)), axis=0)[-1]
+
+
 class _RepeatRuns:
     """只压缩有连续证据的长停留。强度缩短确认时间和保留时长，不放宽安全门槛。"""
 
@@ -184,22 +192,50 @@ class _RepeatRuns:
         self.keep = 3.5 - 2.0 * strength
         self.intervals = []
         self.anchor = None
+        self.poses = tempfile.SpooledTemporaryFile(max_size=128 * 1024)
+
+    def _record(self, row):
+        self.poses.write(np.asarray(row, dtype=np.float64).tobytes())
+        self.count += 1
+
+    def _blocks(self):
+        self.poses.seek(0)
+        while raw := self.poses.read(1024 * 9 * 8):
+            yield np.frombuffer(raw, dtype=np.float64).reshape(-1, 9)
+
+    def _drifting(self):
+        # 长静止镜头也不能常驻逐帧轨迹。按原先顺序累计各列和、路径及两端各 1/3。
+        third = self.count // 3
+        first = last = None
+        path, head, tail, total, variance = np.zeros((5, 9))
+        base = 0
+        for block in self._blocks():
+            if first is None:
+                first = block[0].copy()
+            else:
+                path += np.abs(block[0] - last)
+            last = block[-1].copy()
+            _add_rows(path, np.abs(np.diff(block, axis=0)))
+            _add_rows(head, block[:max(0, third - base)])
+            _add_rows(tail, block[max(0, self.count - third - base):])
+            _add_rows(total, block)
+            base += len(block)
+        net = np.abs(last - first)
+        if np.any((net > 0.4) & (net > 0.7 * path)):
+            return True
+        drift = np.abs(tail / third - head / third)
+        if not np.any(drift > 0.5):
+            return False
+        mean = total / self.count
+        for block in self._blocks():
+            _add_rows(variance, np.square(block - mean))
+        return np.any((drift > 0.5) & (drift > 1.6 * np.sqrt(variance / self.count)))
 
     def finish(self):
         if self.anchor is None:
             return
         self.anchor = self.last = None
-        if self.end - self.start < self.minimum or len(self.poses) < 7:
-            return
-        # 极慢的平移、推拉、转动或渐变也可能一直在配准容差内。
-        # 看四角和亮度是否单向累积，兼顾叠加往复抖动后的长期趋势。
-        poses = np.asarray(self.poses)
-        net = np.abs(poses[-1] - poses[0])
-        path = np.abs(np.diff(poses, axis=0)).sum(axis=0)
-        n = len(poses) // 3
-        drift = np.abs(poses[-n:].mean(axis=0) - poses[:n].mean(axis=0))
-        if (np.any((net > 0.4) & (net > 0.7 * path))
-                or np.any((drift > 0.5) & (drift > 1.6 * poses.std(axis=0)))):
+        if self.end - self.start < self.minimum or self.count < 7 or self._drifting():
             return
         self.intervals.append((self.start + self.keep, self.end))
 
@@ -220,7 +256,10 @@ class _RepeatRuns:
             self.anchor = self.last = cv2.GaussianBlur(prev, (5, 5), 1)
             self.start = self.end = m.t0
             self.transform = np.eye(2, 3)
-            self.poses = [np.r_[np.zeros(8), cv2.mean(self.anchor)[0] / 4]]
+            self.poses.seek(0)
+            self.poses.truncate()
+            self.count = 0
+            self._record(np.r_[np.zeros(8), cv2.mean(self.anchor)[0] / 4])
         gray = cv2.GaussianBlur(current, (5, 5), 1)
         if not _similar_gray(self.last, gray, matrix, _corner_shift(matrix, w, h)):
             return self.finish()
@@ -231,11 +270,30 @@ class _RepeatRuns:
         if self.last is not self.anchor and not _similar_gray(
                 self.anchor, gray, self.transform, shift):
             return self.finish()
-        self.poses.append(np.r_[shift.ravel(), cv2.mean(gray)[0] / 4])
+        self._record(np.r_[shift.ravel(), cv2.mean(gray)[0] / 4])
         self.last, self.end = gray, m.t1
 
 
-def analyze(video, cfg=None, progress=None, cancel=None, *, repeat_strength=0.):
+class _SampleLog:
+    """预处理内部只需顺读、重放运动记录。独立 analyze 仍返回原有 list。"""
+    def __init__(self, storage):
+        self.storage = storage
+        self.count = 0
+
+    def append(self, sample):
+        self.storage.write(json.dumps(sample.to_dict()) + '\n')
+        self.count += 1
+
+    def __len__(self):
+        return self.count
+
+    def __iter__(self):
+        self.storage.seek(0)
+        for line in self.storage:
+            yield Motion(**json.loads(line))
+
+
+def analyze(video, cfg=None, progress=None, cancel=None, *, repeat_strength=0., _samples=None):
     """顺序解码 + 稀疏运动采样；仅开启重复剔除时额外返回原片 repeat_intervals。"""
     import av
     import cv2
@@ -245,17 +303,18 @@ def analyze(video, cfg=None, progress=None, cancel=None, *, repeat_strength=0.):
     observed = True
     if not _UI_THREADS_CONFIGURED:
         cv2.setNumThreads(max(1, min(4, os.cpu_count() or 1)))
-    samples = []
+    samples = [] if _samples is None else _samples
     prev_gray = None
     prev_t = 0.0
     next_sample = 0.0
     duration = 0.0
     started = time.monotonic()
     last_report = 0.0
-    with av.open(str(video)) as container:
+    with (repeat.poses if repeat is not None else nullcontext()), av.open(str(video)) as container:
         if not container.streams.video:
             raise ValueError("文件中没有可解码的视频流")
         stream = container.streams.video[0]
+        stream.codec_context.thread_count = 2
         stream.thread_type = "AUTO"
         fps = float(stream.average_rate or stream.guessed_rate or 30)
         nominal = (float(stream.duration * stream.time_base)
@@ -291,8 +350,6 @@ def analyze(video, cfg=None, progress=None, cancel=None, *, repeat_strength=0.):
             if t <= last_t and last_t > 0:
                 t = last_t + 1 / fps        # 非递增 PTS 修补
             last_t = t
-            if t > MAX_SECONDS:
-                break                       # 只分析前 30 分钟
             if prev_gray is None:
                 prev_gray = _gray_frame(frame, cfg.long_edge, rotation)
                 observed = native is not None
@@ -320,13 +377,14 @@ def analyze(video, cfg=None, progress=None, cancel=None, *, repeat_strength=0.):
                 progress(frac, f"运动分析 {t:.0f}s")
                 last_report = now
         duration = last_t
+        if repeat is not None:
+            repeat.finish()
     if not samples:
         raise ValueError("未产生运动采样（视频过短或无法解码）")
     print(f"[motion] {len(samples)} 个运动采样，"
           f"耗时 {time.monotonic() - started:.1f}s", flush=True)
     result = {"duration": duration, "samples": samples}
     if repeat is not None:
-        repeat.finish()
         # 时间原点不可信时不新增删帧，不改变既有运动采样和切点。
         result["repeat_intervals"] = [] if repeat_offset is None else [
             (round(a + repeat_offset, 9), round(b + repeat_offset, 9))
@@ -393,25 +451,24 @@ def unstable_intervals(result, sensitivity=0.5, min_dur=0.4, pad=0.1):
 
 def motion_cuts(result, min_len=1.5):
     """状态连贯区间边界 → 切点秒表。短于 min_len 的状态run并入前run。"""
-    samples = result["samples"]
-    runs = []          # [state, start, end]
-    for m in samples:
-        st = classify(m)
-        if runs and runs[-1][0] == st:
-            runs[-1][2] = m.t1
-        else:
-            runs.append([st, m.t0, m.t1])
-    merged = []
-    for run in runs:
-        if merged and run[2] - run[1] < min_len:
-            merged[-1][2] = run[2]
-        else:
-            merged.append(run)
+    def runs():
+        state = None
+        for m in result["samples"]:
+            current = classify(m)
+            if current != state:
+                if state is not None:
+                    yield start, stop
+                state, start = current, m.t0
+            stop = m.t1
+        if state is not None:
+            yield start, stop
+
     cuts = []
-    for run in merged[1:]:
-        t = round(run[1], 3)
-        if 0.5 < t < result["duration"] - 0.5:
-            cuts.append(t)
+    for i, (start, stop) in enumerate(runs()):
+        if i and stop - start >= min_len:
+            t = round(start, 3)
+            if 0.5 < t < result["duration"] - 0.5:
+                cuts.append(t)
     return cuts
 
 

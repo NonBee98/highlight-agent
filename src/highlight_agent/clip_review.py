@@ -3,7 +3,6 @@ import json
 import math
 import queue
 import re
-import threading
 import gradio as gr
 from .agent import acceleration as accel, device_ui, shot_tags as ST
 from .agent.local_models import WEMM
@@ -11,6 +10,7 @@ from .agent.tools import DIMENSIONS
 from .clip_details import _clip_tags, _score_total, _tag_choices, _with_custom_tags
 from .clip_notes import _merged_desc, _with_physical
 from .editor_sessions import _local_editor, _model_session
+from .job_cancellation import finish_workers, start_worker
 from .processing_jobs import _bind_models, _cancel_drained, _job_log, _model_update
 from .timeline_state import (
     _active,
@@ -57,6 +57,7 @@ def _assessment_request(ui, text, state, cursor):
         if ev is None:
             return None
         ev.assessing = True
+        ev.managed = True
         return data, video, clip, before, ev
 
 
@@ -206,8 +207,7 @@ def on_clip_assess(ui, text, state, mode, local_model, provider, model, model_ow
                 _bind_models(ev, session, lambda: ui._assessment_task(state, target) is not None
                              and _local_stamp(video) == stamp)
             messages = getattr(ev, 'model_events', None) or queue.Queue()
-            threading.Thread(target=ui._assess_worker, args=(messages, video, before, options, ev),
-                             daemon=True).start()
+            start_worker(ev, ui._assess_worker, messages, video, before, options, ev)
             while owns_job():
                 try:
                     kind, value = messages.get(timeout=.5)
@@ -247,8 +247,7 @@ def on_clip_assess(ui, text, state, mode, local_model, provider, model, model_ow
                 out[ui.assess_cfg_btn] = gr.update(value=ui._ASSESS_LABEL, interactive=True)
             else:
                 out = None
-            if ui._TASK_JOBS.get(tid) is ev:
-                ui._job_finish(tid)
+        finish_workers(ui, tid, ev)
     if out:
         if out.get("log"):
             out["log"] = _job_log(stages, out['log']) + device_ui.usage(ev)

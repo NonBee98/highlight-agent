@@ -76,7 +76,7 @@ def _device_stats(stats, kind):
     if kind == 'mps':
         if (stats.get('device') != 'mps:0' or stats.get('dtype') != 'torch.bfloat16'
                 or any(type(stats.get(k)) is not int for k in mps_keys)
-                or any(k in stats for k in (*_CUDA_MIB, 'allocator_fraction', 'peak_rss_mib'))):
+                or any(k in stats for k in (*_CUDA_MIB, 'allocator_fraction', 'peak_rss_mib', 'rss_limit_mib'))):
             raise RuntimeError('本地 WeMM MPS 设备或内存统计无效')
         from .native_runtime import valid_mps_usage
         if not valid_mps_usage(*(stats[k] for k in mps_keys), wemm=True):
@@ -92,9 +92,14 @@ def _device_stats(stats, kind):
     if cpu:
         if any(stats[k] for k in keys) or fraction or stats.get('gpu', '') != '':
             raise RuntimeError('本地 WeMM CPU 任务出现显卡用量')
-        if _NATIVE and (type(stats.get('peak_rss_mib')) is not int or not 0 < stats['peak_rss_mib'] <= 16384):
-            raise RuntimeError('本地 WeMM CPU 内存统计无效')
-    elif not _valid_cuda_stats(stats, _WEMM_MIN_BYTES):
+        if _NATIVE or 'peak_rss_mib' in stats:
+            peak = stats.get('peak_rss_mib')
+            limit = stats.get('rss_limit_mib')
+            if type(peak) is not int or not 0 < peak < 1 << 43:
+                raise RuntimeError('本地 WeMM CPU 内存统计无效')
+            if 'rss_limit_mib' in stats and (type(limit) is not int or not peak <= limit < 1 << 43):
+                raise RuntimeError('本地 WeMM CPU 内存统计超过任务预算')
+    elif 'rss_limit_mib' in stats or not _valid_cuda_stats(stats, _WEMM_MIN_BYTES):
         raise RuntimeError('本地 WeMM 显卡用量或预算异常')
 
 
@@ -245,9 +250,10 @@ class WeMMRuntime:
         from . import acceleration as accel
         from .wemm_worker import _valid_mask
 
-        if _WINDOWS:
+        if _NATIVE:
             # 单次评估/CLI 绝不借 UI 槽；也不要排在自己进程的空闲租约后面。
-            pool = getattr(sys.modules.get(f'{__package__}.wemm_windows_pool'), 'pool', None)
+            from sys import modules
+            pool = getattr(modules.get(f'{__package__}.wemm_windows_pool'), 'pool', None)
             if pool is not None:
                 pool.discard()
         event = self._cancel if self._cancel is not None else threading.Event()
@@ -339,9 +345,18 @@ class WeMMRuntime:
         if mask and not _NATIVE:
             cmd.append(str(self._lease.fileno()))
         if self._win_warm:
-            if not _WINDOWS or not mask or os.environ.get('HIGHLIGHT_WIN_WARM') != '1':
+            if _WINDOWS and mask and os.environ.get('HIGHLIGHT_WIN_WARM') == '1':
+                env['HIGHLIGHT_WIN_WARM'] = '1'
+            elif (_NATIVE and not mask and os.environ.get('HIGHLIGHT_LOCAL_REUSE') == '1'
+                  and self._wemm_device.kind in ('cpu', 'mps')):
+                if self.generation:
+                    # MPS 内存恢复时，原请求已在借用期内。新进程仅执行余下请求，
+                    # 不继承之前的代次、缓存或租约，也不再回到空闲槽。
+                    self.retire = True
+                else:
+                    env['HIGHLIGHT_LOCAL_REUSE'] = '1'
+            else:
                 raise RuntimeError('本地 WeMM 预读未启用')
-            env['HIGHLIGHT_WIN_WARM'] = '1'
             # 跨任务存活的管道不能继承某一任务的日志。由借用方逐轮写入握手和统计。
             log_path = Path(os.devnull)
         else:
@@ -392,8 +407,12 @@ class WeMMRuntime:
                 if (ready.get('manifest_sha256') != _MANIFEST or ready.get('prefetched') is not False
                         or ready.get('dependencies_pid') != self.pid):
                     raise RuntimeError('本地 WeMM 原生快照身份无效')
-                if self._win_warm and ready.get('task_protocol') != 'win-cuda-v1':
-                    raise RuntimeError('本地 WeMM 预读协议无效')
+                if self._win_warm:
+                    expected = 'win-cuda-v1' if mask else 'native-local-v1'
+                    if not mask and self.generation:
+                        expected = None
+                    if ready.get('task_protocol') != expected:
+                        raise RuntimeError('本地 WeMM 预读协议无效')
             mps = self._wemm_device.kind == 'mps'
             if mps and (mask or ready.get('gpu') != self._wemm_device.name):
                 raise RuntimeError('本地 WeMM MPS 显卡与所选设备不匹配')
@@ -450,7 +469,8 @@ class WeMMRuntime:
                 request is not None and (not isinstance(reply.get(key), kind)
                                          or not isinstance(reply.get('stats'), dict))):
             raise RuntimeError(f'本地 {self._name} 响应字段不完整')
-        if self._win_warm and request and request.get('op') in ('begin_task', 'end_task'):
+        if (self._win_warm and self._wemm_device.kind == 'cuda'
+                and request and request.get('op') in ('begin_task', 'end_task')):
             self._cuda_window(reply['stats'])  # 预读槽还会检查完整设备、代次和缓存回执。
         return reply
 
@@ -673,7 +693,7 @@ class WeMMRuntime:
                     if self._win_worker is not None:
                         win, self._win_worker = self._win_worker, None
                         win.stop()
-                    elif self._win_warm:
+                    elif self._win_warm and _WINDOWS:
                         # 未确认启动时实际解释器还在等第一个字节。先送 EOF 让它和
                         # venv 跳板一起退出，避免只杀跳板后孙进程仍占着私有目录。
                         proc.stdin.close()
@@ -712,7 +732,7 @@ class WeMMRuntime:
 
 
 def _ui_pool():
-    if _WINDOWS:
+    if _NATIVE:
         from .wemm_windows_pool import pool
     else:
         from .wemm_pool import pool
@@ -730,5 +750,5 @@ def discard_wemm():
 
 
 def warm_session(run_dir, cancel_event=None):
-    """UI 单任务上下文。Windows 未启用、非 CUDA 或缺环境返回 None，由 analyze 冷启。"""
+    """UI 单任务上下文。未启用复用或缺环境时由 analyze 按原设备策略启动。"""
     return _ui_pool().session(run_dir, cancel_event)

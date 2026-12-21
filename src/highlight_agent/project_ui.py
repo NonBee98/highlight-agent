@@ -4,10 +4,14 @@ PROJECT_JS = r"""
   var projectDialog = null, projectOp = null, systemSave = false, restorePending = null;
   var lastProject = '', recentEdit = 0;
   function confirmLeave(e) {
-    if (!currentTaskId() && !projectOp && !window.NLE.busy && !q('#video_src .filename')) return;
+    if (!currentTaskId() && !projectOp && !window.NLE.busy && !pendingUploads?.length &&
+        !q('#video_src .filename')) return;
+    // Gradio closes event streams before the browser asks. Only pagehide commits a departure.
+    e.stopImmediatePropagation();
     e.preventDefault(); e.returnValue = true;
   }
-  if (window.addEventListener) window.addEventListener('beforeunload', confirmLeave);
+  window.NLE.confirmLeave = confirmLeave;
+  if (window.addEventListener) window.addEventListener('beforeunload', confirmLeave, true);
 
   function noteFile(message) {
     var textarea = q('#trace_log textarea');
@@ -16,10 +20,10 @@ PROJECT_JS = r"""
     textarea.scrollTop = textarea.scrollHeight;
     window.NLE._lastLogVal = textarea.value;
   }
-  function takeView(w) {
+  function takeView(w, passive) {
     receiveHistory(true);  // 提交前按已应用上限裁剪所有项目的轨道
     var v = vid(), S = window.NLE, vp = q('.tl-vp', w);
-    if (v) v.pause();
+    if (v && !passive) v.pause();
     return {task_id:w.dataset.taskId, track_id:w.dataset.trackId,
       t:v ? Math.min(dur(w), v.currentTime) : 0, zoom:S.zoom || 1,
       scroll:vp ? Math.max(0,vp.scrollLeft) : 0, rate:S.rate || 1, loop:!!S.loop,
@@ -59,6 +63,7 @@ PROJECT_JS = r"""
     }
     var job = projectOp; projectOp = null;
     if (job) discardOpen(job);
+    if (job && job.recovery && workspace.pending()) noteFile('暂存已保留。可从「打开项目」恢复或放弃，处理前暂停自动暂存。');
     if (projectDialog.open) projectDialog.close();
   }
   function positioned(v, data) {
@@ -74,7 +79,7 @@ PROJECT_JS = r"""
   function checkProbe(job) {
     var data = job.prepared, w = q('.tl-wrap');
     if (Date.now() - job.sent > 30000) return openError(job, '视频预检超时，原工作区未更改。请重试。');
-    try { if (!positioned(job.probe, data)) return; }
+    try { if (data.url && !positioned(job.probe, data)) return; }
     catch (e) { return openError(job, '无法读取视频或定位到保存的帧，原工作区未更改。'); }
     if (projectOp !== job || !projectDialog.open || job.pending !== 'probe' || data.n !== job.n ||
         bridgeSeq !== job.n || drag || processing() || window.NLE.busy || recentEdit !== job.edit ||
@@ -111,10 +116,10 @@ PROJECT_JS = r"""
       var entry = historyFor(data.task_id, data.track_id);
       entry.t = data.t;
       S.curTrack = data.task_id + '|' + data.track_id;
-      S.mounted = w; S.undo = entry.undo; S.redo = entry.redo;
+      S.mounted = w; S.mountId = w.dataset.render; S.undo = entry.undo; S.redo = entry.redo;
       S.sel = data.sel; S.selSet = new Set(data.selSet); S.kfSel = data.kfSel;
       if (S.sel >= 0) S.selSet.add(S.sel);
-      S.dispT = null; S.loop = data.loop; S.rate = data.rate;
+      S.pendingClock = null; S.dispT = null; S.loop = data.loop; S.rate = data.rate;
       S._tlIdent = (w.dataset.duration || '') + '|' + (w.dataset.thumbs || '').slice(0,160);
       S.zoom = data.zoom; editScrollLeft = data.scroll;
       reapplyZoom(); paintSel(w); syncClipCard();
@@ -126,7 +131,8 @@ PROJECT_JS = r"""
     try {
       // 不能用时长相等代替同一素材：旧监视器可能晚于时间轴被替换。
       var url = v && v.currentSrc && new URL(v.currentSrc, location.href);
-      ready = url && url.origin === location.origin && decodeURIComponent(url.pathname) === decodeURIComponent(pending.url)
+      ready = !pending.url ? !v || (!v.currentSrc && !v.src)
+        : url && url.origin === location.origin && decodeURIComponent(url.pathname) === decodeURIComponent(pending.url)
               && positioned(v, pending);
     } catch (e) { pending.deadline = 0; }
     if (!ready) {
@@ -139,7 +145,8 @@ PROJECT_JS = r"""
     }
     if (++pending.stable < 3) return;
     restorePending = null; lockWorkspace(projectOp, false); projectOp.pending = '';
-    lastProject = pending.saved.replace(/\.hproj$/i,'');
+    workspace.mounted(projectOp.recovery);
+    lastProject = projectOp.recovery ? '' : pending.saved.replace(/\.hproj$/i,'');
     closeProjectDialog(); noteFile('已打开项目：' + pending.saved);
   }
 
@@ -167,6 +174,7 @@ PROJECT_JS = r"""
   function sendCommand(cmd) {
     projectOp.n = cmd.n = ++bridgeSeq;
     projectOp.pending = cmd.action;
+    if (cmd.action === 'open' && projectOp.recovery) cmd.recovery = projectOp.recovery.ticket;
     projectOp.sent = Date.now();
     projectControls(projectOp, true);
     if (cmd.action === 'list' || cmd.action === 'browse') {
@@ -177,6 +185,7 @@ PROJECT_JS = r"""
         edl:'正在导出剪辑表…',video:'正在把切片合成视频…',monitor:'正在保存视频…'})[cmd.action];
       if (cmd.action === 'video') { projectOp.rendering = true; beginProcessing(cmd.task_id); }
     }
+    if (cmd.recovery) cmd.action = 'recover';
     push('project_command', JSON.stringify(cmd));
   }
   function createDialog() {
@@ -209,6 +218,8 @@ PROJECT_JS = r"""
     };
     q('#project_other',el).onclick = function () {
       if (!projectOp || this.hidden || this.disabled) return;
+      if (projectOp.recovery) return workspace.discard(projectOp);
+      if (projectOp.action === 'open') { closeProjectDialog(); return workspace.show(); }
       var source = projectOp.origin; closeProjectDialog();
       systemSave = true;
       try { source.click(); } finally { systemSave = false; }
@@ -264,10 +275,10 @@ PROJECT_JS = r"""
       function collect() {
         if (projectOp !== job || !el.open) return;
         var w = wrap();
-        if (!w || job.task !== w.dataset.taskId || job.track !== w.dataset.trackId || (editingLocked() && !framePending)) {
+        if (!w || job.task !== w.dataset.taskId || job.track !== w.dataset.trackId || (editingLocked() && !framePending && !historyPending)) {
           projectField('message').textContent = '工作区已变化，请取消后重试。'; return;
         }
-        if (framePending || Date.now() - recentEdit < 400 || (vid() && vid().seeking)) {
+        if (framePending || historyPending || Date.now() - recentEdit < 400 || (vid() && vid().seeking)) {
           projectField('message').textContent = '正在同步最后一次编辑…';
           setTimeout(collect, 75); return;
         }
@@ -278,7 +289,7 @@ PROJECT_JS = r"""
     };
     return el;
   }
-  function showFileDialog(action, origin) {
+  function showFileDialog(action, origin, recovery) {
     if (editorDialog || projectOp || restorePending || drag || processing()) return;
     var w = wrap(), data = w && w.dataset;
     if (action !== 'open' && (!data || !data.taskId)) return;
@@ -289,12 +300,16 @@ PROJECT_JS = r"""
     projectOp = {action:action, origin:origin, folder:'', ready:false, task:(data && data.taskId) || '', track:(data && data.trackId) || '',
       bounds:w ? edlOf(w).map(function (c) {return [c.start,c.end];}) : []};
     var opening = action === 'open';
+    projectOp.recovery = recovery;
+    q('.project-directory',el).hidden = !!recovery;
     projectField('title').textContent = operations[action];
     projectField('root').title = '';
     projectField('root').textContent = '工作目录';
     projectField('filename').hidden = opening; projectField('files').hidden = !opening;
     projectField('choices').replaceChildren();
-    projectField('other').hidden = !['edl','video','monitor'].includes(action);
+    projectField('other').hidden = !['edl','video','monitor'].includes(action) && !(opening && workspace.pending());
+    projectField('other').textContent = opening ? '临时项目' : '另存到其他位置';
+    projectField('cancel').textContent = '取消';
     projectField('cancel').disabled = false;
     projectControls(projectOp, true);
     projectField('confirm').textContent = opening ? '打开' : '保存';
@@ -302,6 +317,19 @@ PROJECT_JS = r"""
     var input = projectField('name'); input.disabled = opening;
     input.value = action === 'save' ? (lastProject || nleSrcBase()) : nleSrcBase() + (action === 'monitor' ? '' : '_clip');
     projectField('suffix').textContent = extensions[action] || '';
+    if (recovery) {
+      projectOp.ready = true;
+      projectField('title').textContent = '恢复临时项目？';
+      projectField('files').hidden = true;
+      projectField('choices').add(new Option('临时项目','临时项目',true,true));
+      projectField('message').textContent = '暂存于 ' + new Date(recovery.saved*1000).toLocaleString()
+        + '。保留至 ' + new Date(recovery.expires*1000).toLocaleString() + '。';
+      projectField('confirm').textContent = '恢复项目';
+      projectField('other').textContent = '放弃暂存';
+      projectField('cancel').textContent = '稍后';
+      projectControls(projectOp, false);
+      el.showModal(); projectField('confirm').focus(); return;
+    }
     el.showModal();
     if (!opening) { input.focus(); input.select(); }
     sendCommand({action:'list'});
@@ -353,10 +381,13 @@ PROJECT_JS = r"""
     if (job.pending === 'open') {
       if (data.error) return openError(job, data.error);
       if (!data.ticket || !data.view || !Number.isFinite(data.view.t) || !Number.isFinite(data.duration) ||
-          typeof data.url !== 'string' || !data.url.startsWith('/gradio_api/file=/')) {
+          typeof data.url !== 'string' || (data.duration === 0
+            ? data.url !== '' || data.view.t !== 0 || data.view.track_id !== 'source'
+            : data.duration < 0 || !/^\/gradio_api\/file=(?:\/|[a-z]%3A(?:%5C|\/))/i.test(data.url))) {
         return openError(job, '项目预检数据无效，请重试。');
       }
       job.pending = 'probe'; job.sent = Date.now(); job.prepared = data;
+      if (!data.url) return checkProbe(job);
       projectField('message').textContent = '正在验证视频与保存的帧位置…';
       var probe = job.probe = document.createElement('video');
       probe.muted = true; probe.preload = 'auto'; probe.src = data.url;
@@ -395,7 +426,7 @@ PROJECT_JS = r"""
       }
       return;
     }
-    if (pending === 'save') lastProject = data.saved.replace(/\.hproj$/i,'');
+    if (pending === 'save') { workspace.clean(); lastProject = data.saved.replace(/\.hproj$/i,''); }
     noteFile(operations[pending] + '完成：' + data.saved);
     closeProjectDialog();
   }

@@ -31,7 +31,7 @@ def _fixture():
                             set_num_threads=lambda n: None, set_num_interop_threads=lambda n: None)
     owner = os.getpid()
     prefetch = sys.argv[2] == 'prefetch'
-    w._CpuBudget._require_ram = staticmethod(lambda gib: None)
+    w._CpuBudget._require_ram = staticmethod(lambda gib: 12 << 30)
     root = Path.cwd().parent
     if sys.argv[2] == 'prefetch' and (root / 'unsafe').exists():
         condition = (root / 'unsafe').read_text()

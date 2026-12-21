@@ -99,6 +99,8 @@ def _fixture():
         model = SimpleNamespace(device='cpu', dtype=opts['dtype'], parameters=lambda: (),
                                 config=SimpleNamespace(_attn_implementation=opts['attn_implementation']),
                                 generate=lambda **kw: np.array([[0, 0, 0, 1]]))
+        model.model = SimpleNamespace(rope_deltas=None)
+        model.modules = lambda: (model, model.model)
         model.eval = lambda: model
         return model
 
@@ -183,6 +185,54 @@ class NativeTests(unittest.TestCase):
             self.assertEqual(other.last_stats, {})
         self.assertEqual(list(self.cache.iterdir()), [])
 
+    @unittest.skipUnless(sys.platform in ('win32', 'darwin'), 'native worker process')
+    def test_two_projects_reuse_cpu_weights_not_media(self):
+        from highlight_agent.agent import wemm_windows_pool as slots
+        self.enterContext(patch.dict(os.environ, HIGHLIGHT_LOCAL_REUSE='1',
+                                     HIGHLIGHT_WIN_WARM='1', HIGHLIGHT_MAC_WARM='1'))
+        pool = slots._Pool()
+        self.addCleanup(pool.shutdown)
+        pool.prefetch()
+        self.assertIsNone(pool.slot, 'Do not preload on a CPU-only machine')
+        paths = [self.root / f'project-{i}.mkv' for i in (1, 2)]
+        for path in paths:
+            _clip(path)
+        with pool.session(self.root / 'one') as first:
+            pid = first.pid
+            self.assertFalse(first.info['model_cache_hit'])
+            self.assertEqual(first.info['task_protocol'], 'native-local-v1')
+            for _ in range(2):
+                first.ask('声音', video=paths[0], start=.25, end=.75)
+            self.assertTrue(first.last_stats['media_reused'])
+        with pool.session(self.root / 'two') as second:
+            self.assertEqual(pid, second.pid)
+            self.assertTrue(second.info['model_cache_hit'])
+            self.assertEqual(second.info['warm_generation'], 2)
+            with self.assertRaises(RuntimeError):
+                first.ask('expired')
+            for path in paths:
+                second.ask('声音', video=path, start=.25, end=.75)
+                self.assertFalse(second.last_stats.get('media_reused'))
+        pool.shutdown()
+        self.assertIsNone(pool.slot)
+        self.assertEqual(list(self.cache.iterdir()), [])
+
+    def test_cpu_budget_depends_on_available_memory(self):
+        with patch.object(native, '_peak_rss', return_value=100 << 20):
+            small = native.CpuBudget(lambda: 10 << 30)
+            big = native.CpuBudget(lambda: 40 << 30)
+        self.assertGreater(big.rss_limit, small.rss_limit)
+        with patch.object(native, '_peak_rss', return_value=17 << 30):
+            with self.assertRaisesRegex(RuntimeError, '预算'):
+                small.stats()
+            stats = dict(big.stats(), device='cpu', dtype='torch.bfloat16')
+            rt._device_stats(stats, 'cpu')
+            with self.assertRaises(RuntimeError):
+                rt._device_stats(dict(stats, peak_rss_mib=stats['rss_limit_mib'] + 1), 'cpu')
+        for invalid in (True, -1, 1 << 64):
+            with self.assertRaises(RuntimeError):
+                native.CpuBudget(lambda: invalid)
+
     def test_reject_changed_sources_before_load(self):
         for name in ('test.py', 'shard.safetensors', 'SHA256SUMS'):
             path = self.model / name
@@ -219,7 +269,7 @@ class NativeTests(unittest.TestCase):
         budget.available_ram = lambda: 512 << 20
         with self.assertRaisesRegex(RuntimeError, '1 GiB'):
             budget.begin()
-        with patch.object(native, '_peak_rss', return_value=17 << 30), self.assertRaisesRegex(RuntimeError, '16 GiB'):
+        with patch.object(native, '_peak_rss', return_value=budget.rss_limit + 1), self.assertRaisesRegex(RuntimeError, '预算'):
             budget.stats()
         mask = 'GPU-12345678-1234-1234-1234-123456789abc'
         flags = SimpleNamespace(isolated=True, dont_write_bytecode=True)

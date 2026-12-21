@@ -1,10 +1,7 @@
 import copy
-import glob
 import html
-import os
 import queue
 import re
-import shutil
 import threading
 import gradio as gr
 from . import scene_ui
@@ -12,7 +9,11 @@ from .agent import acceleration as accel, device_ui
 from .agent.preprocess import ModelPreparationError
 from .clip_notes import _user_note
 from .editor_sessions import _model_session
-from .timeline_state import _active, _cur_task, _local_stamp, _scene_basis
+from .job_cancellation import (
+    BUSY_MESSAGE, _job_finish, _job_register, _retire_source, finish_workers, issue_ticket,
+    job_cancel, on_job_cancel, start_worker,
+)
+from .timeline_state import _active, _cur_task, _local_stamp, _replace_task, _scene_basis
 
 
 TODO_ICON = {"pending": "⬜", "in_progress": "🔄", "done": "✅"}
@@ -77,51 +78,6 @@ def _fmt_event(ev):
     return str(ev)
 
 
-def prune_runs(ui, keep=10):
-    try:
-        exempt = {"thumb_cache", "preprocess_latest"}
-        dirs = [d for d in glob.glob(os.path.join(ui.RUNS_DIR, "*"))
-                if os.path.isdir(d) and os.path.basename(d) not in exempt]
-        dirs.sort(key=os.path.getmtime, reverse=True)
-        for d in dirs[keep:]:
-            shutil.rmtree(d, ignore_errors=True)
-    except Exception:
-        pass
-
-
-def _retire_source(ui, state):
-    """同次上传的浅拷贝共享一个标记。仅注销本会话旧树拥有的作业。"""
-    if state is None:
-        return
-    with ui._job_lock:
-        source = state.setdefault("_source", {})
-        source["expired"] = True
-        for task in state.get("tasks", []):
-            ev = ui._TASK_JOBS.get(task["id"])
-            if ev is not None and ev.source is source:
-                ev.set()
-                ui._job_finish(task["id"])
-
-
-def _job_register(ui, task_id, source=None):
-    with ui._job_lock:
-        if task_id and (task_id in ui._TASK_JOBS or (source and source.get("expired"))):
-            return None  # 重复请求不能替换正在运行的取消事件
-        ev = threading.Event()
-        accel.bind(ev)
-        ev.source = source
-        if task_id:
-            ui._TASK_JOBS[task_id] = ev
-        return ev
-
-
-def _job_finish(ui, task_id):
-    with ui._job_lock:
-        ev = ui._TASK_JOBS.pop(task_id, None)
-        if ev is not None and hasattr(ev, 'ensure_model'):
-            del ev.ensure_model, ev.model_events, ev.model_pending
-
-
 def _bind_models(cancel, session, current):
     """只向已核对的任务注入补齐能力；不把请求对象或权限存入项目。"""
     events = queue.Queue()
@@ -166,7 +122,8 @@ def _bind_models(cancel, session, current):
 def _cancel_drained(cancel, events):
     """取消后仍收完正在下载的里程碑，但不再提交轨道或推进推理。"""
     pending = getattr(cancel, 'model_pending', None)
-    return cancel.is_set() and (pending is None or not pending.is_set()) and events.empty()
+    return (cancel.is_set() and (pending is None or not pending.is_set())
+            and not any(t.is_alive() for t in getattr(cancel, 'workers', ())) and events.empty())
 
 
 def _model_update(value, logs, progress=None, *, log_key='log'):
@@ -215,7 +172,7 @@ def _legacy_wemm_issue(ui, cancel, logs, progress):
             issue = device_ui.device_message(exc) or 'WeMM 检查失败，未修改轨道。'
         events.put(('done', issue))
 
-    threading.Thread(target=check, daemon=True).start()
+    start_worker(cancel, check)
     while True:
         try:
             kind, value = events.get(timeout=.25)
@@ -233,7 +190,8 @@ def _busy(ui, task):
     return bool(task and task["id"] in ui._TASK_JOBS)
 
 
-def _job_stream(ui, tl_state, public, button, worker, *args, progress, error_context="", request=None):
+def _job_stream(ui, tl_state, public, button, worker, *args, progress, error_context="", request=None,
+                allow_models=True):
     """首个 yield 前锁定源、项目、轨道和输入；结束时只释放自己的作业。"""
     task = _cur_task(tl_state)
     track = _active(task) if task else None
@@ -241,23 +199,37 @@ def _job_stream(ui, tl_state, public, button, worker, *args, progress, error_con
     start_track_id = track["id"] if track else None
     source = tl_state.setdefault("_source", {}) if tl_state is not None else {}
     validated = yield from _validate_job_source(
-        ui, tl_state, task, source, button, public, request, args[0], start_task_id, start_track_id)
+        ui, tl_state, task, source, button, public, request if allow_models else None,
+        args[0], start_task_id, start_track_id)
     if validated is None:
         return
     video, session, workspace_video, stamp, basis, input_stamp = validated
     prep = button == "p_run"
     log_key = "p_log" if prep else "log"
+    if not start_task_id:
+        yield {log_key: "⚠️ 请先导入视频"}
+        return
     try:
-        cancel_ev = ui._job_register(start_task_id, source)
+        with ui._job_lock:
+            stale = (tl_state.get('_source') is not source or _cur_task(tl_state) is not task
+                     or task.get('active_track') != start_track_id or source.get('expired'))
+            cancel_ev = None if stale else ui._job_register(start_task_id, source)
+            if cancel_ev is not None:
+                cancel_ev.managed = True
     except accel.DeviceError:
         yield {log_key: "⚠️ " + device_ui.NOT_READY}
         return
     if cancel_ev is None:
-        yield {log_key: gr.skip() if source.get("expired") else "⚠️ 当前项目正在处理"}
+        yield {log_key: gr.skip() if stale else BUSY_MESSAGE}
         return
     latest = tl_state
     last_log = ''
+    started = False
+    cancelled = False
     try:
+        args = (video, *args[1:])
+        original = (task.get('input_path'), task.get('video_path'), start_track_id,
+                    copy.deepcopy(track.get('clips', [])))
         kwargs = dict(tl_state=tl_state, progress=progress, cancel_ev=cancel_ev,
                       start_task_id=start_task_id, start_track_id=start_track_id)
         args, selected = _capture_job_inputs(ui, task, track, prep, cancel_ev, args, kwargs, basis)
@@ -280,32 +252,38 @@ def _job_stream(ui, tl_state, public, button, worker, *args, progress, error_con
 
             _bind_models(cancel_ev, session, current)
         if public:
+            started = True
             other = "start_btn" if prep else "p_run"
-            yield {button: gr.update(value="⏳ 处理中…", interactive=False),
+            ticket = issue_ticket(cancel_ev, _model_session(request), start_task_id, prep)
+            yield {button: gr.update(value="取消预处理" if prep else "取消高级处理", interactive=True),
                    other: gr.update(value="开始高级处理" if prep else "开始预处理", interactive=False),
-                   **ui._btns_upd(None)}
+                   ui.job_ticket: ticket, **ui._btns_upd(None)}
         if not cancel_ev.is_set():
             state_key = ui.tl_state if prep else "tl_state"
             for update in worker(*args, **kwargs):
                 if source.get("expired"):
-                    break  # 旧视频的心跳、错误和结果都不能再写回。
+                    break
+                if state_key in update:
+                    with ui._job_lock:
+                        if cancel_ev.is_set():
+                            break
+                        latest = _commit_job(ui, tl_state, update, state_key, cancel_ev, start_task_id, original)
+                elif tl_state.get('active_task') != start_task_id:
+                    update = {k: v for k, v in update.items() if k in (log_key, 'agent_prog')}
+                    if not update:
+                        continue
                 if isinstance(update.get(log_key), str):
                     last_log = update[log_key]
-                if state_key in update:
-                    if cancel_ev.is_set():
-                        break  # 项目已关闭，不能将迟到结果写到另一个项目
-                    latest = update[state_key]
-                    if tl_state and (source.get("uploading") or any(
-                            ui._busy(t) and t["id"] != start_task_id for t in tl_state["tasks"])):
-                        tl_state.update(latest)
-                        update[state_key] = latest = tl_state
                 yield update
                 if source.get("expired"):
-                    break  # 在 yield 期间换源，不能继续推进尚未启动的 worker。
+                    break
+    except GeneratorExit:
+        cancel_ev.set()
+        raise
     except Exception as exc:
         if not public:
             raise
-        if not source.get("expired"):
+        if not source.get("expired") and not cancel_ev.is_set():
             message = '❌ 预处理失败，未修改轨道。' if ui.SCENE_LAB and prep else f"❌ {error_context}处理失败：{exc}"
             if device_issue := device_ui.device_message(exc):
                 message = "⚠️ " + device_issue
@@ -313,22 +291,51 @@ def _job_stream(ui, tl_state, public, button, worker, *args, progress, error_con
                 message = '🛑 已取消，未修改轨道。'
             yield {log_key: '\n'.join(filter(None, (last_log, message)))}
     finally:
-        cancel_ev.set()
-        with ui._job_lock:
-            if ui._TASK_JOBS.get(start_task_id) is cancel_ev:
-                ui._job_finish(start_task_id)
+        cancelled = cancel_ev.is_set() and not getattr(cancel_ev, 'committed', False)
+        finish_workers(ui, start_task_id, cancel_ev)
     # close() 也会执行 finally，不能在那里 yield，否则会吞掉 GeneratorExit。
-    if public and not source.get("expired"):
-        yield {"p_run": gr.update(value="开始预处理", interactive=True),
-               "start_btn": gr.update(value="开始高级处理", interactive=True),
-               **ui._btns_upd(latest)}
+    if public and started and not source.get("expired"):
+        reset = {"p_run": gr.update(value="开始预处理", interactive=True),
+                 "start_btn": gr.update(value="开始高级处理", interactive=True),
+                 ui.job_ticket: "", **ui._btns_upd(latest)}
+        if cancelled:
+            label = '预处理' if prep else '高级处理'
+            if '已取消' not in last_log:
+                reset[log_key] = _job_log([last_log] if last_log else [], f'🛑 {label}已取消，未修改轨道。')
+            reset['agent_prog'] = ''
+        yield reset
     if public and source.get("expired"):
         # Gradio 流结束会重放末帧。直接 return 可能把旧的「处理中」再次发给新视频。
         yield {log_key: gr.skip()}
 
 
+def _commit_job(ui, state, update, key, ev, tid, original):
+    """持锁核实最后一次耗时操作后的目标；仅合并该项目，取消与提交只能有一个成功。"""
+    live = next((t for t in state['tasks'] if t['id'] == tid), None)
+    result = update[key]
+    after = next((t for t in result['tasks'] if t['id'] == tid), None)
+    if (not live or not after or ui._TASK_JOBS.get(tid) is not ev or ev.is_set()
+            or state.get('_source') is not ev.source or ev.source.get('expired')
+            or (live.get('input_path'), live.get('video_path'), live.get('active_track'),
+                _active(live).get('clips', [])) != original):
+        raise InterruptedError
+    latest = state if ev.source.get('workspace') or ev.source.get('uploading') else dict(state)
+    if 'name' in live:
+        after = dict(after, name=live['name'])
+    update[key] = _replace_task(latest, after)
+    if state['active_task'] != tid:
+        # 不能用发起时的项目副本、监视器、轨道选择和共享预处理缓存覆盖新前台。
+        for field in list(update):
+            if field not in (key, ui.undo_push, 'undo_push', 'log', 'p_log', 'p_stats', 'agent_prog'):
+                del update[field]
+    ev.committed = True
+    return latest
+
+
 def _capture_job_inputs(ui, task, track, prep, cancel_ev, args, kwargs, basis):
     selected = None
+    if prep:
+        cancel_ev.merge_continuity = ui._load_settings().get('merge_continuity') is True
     if ui.SCENE_LAB:
         if prep:
             # 原始上传组件跨标签共用；重跑只能用本标签的输入，不能用别的标签的净片。
@@ -356,18 +363,14 @@ def _capture_job_inputs(ui, task, track, prep, cancel_ev, args, kwargs, basis):
     return args, selected
 
 
-def job_cancel(ui, task_id):
-    ev = ui._TASK_JOBS.get(task_id)
-    if ev:
-        ev.set()
-
-
 def _validate_job_source(ui, tl_state, task, source, button, public, request, video, start_task_id, start_track_id):
     workspace_video = stamp = input_stamp = None
     if isinstance(video, dict):
         video = video.get("path") or video.get("name")
-    wrong_video = source.get("video") and video not in (source["video"], (task or {}).get("video_path"))
-    if source.get("expired") or (public and video and (not task or wrong_video)):
+    # File 是工作区共享上传框；换页后可能仍显示上一个素材，只能作为兼容性校验。
+    known = (source.get('video'), (task or {}).get('input_path'), (task or {}).get('video_path'),
+             (task or {}).get('_scene_input'))
+    if source.get("expired") or (public and video and (not task or video not in known)):
         yield {button: gr.skip()}
         return
     prep = button == "p_run"
@@ -377,10 +380,12 @@ def _validate_job_source(ui, tl_state, task, source, button, public, request, vi
                                   or task.get("active_track") != start_track_id or not task.get("video_path")):
         yield {log_key: "⚠️ 请先导入视频", "agent_prog": ""}
         return
+    if task:
+        video = task.get('input_path') or task.get('video_path') or source.get('video') or video
     if session:
         workspace_video = task['video_path']
         stamp = _local_stamp(workspace_video)
-        if stamp is None or (video and video not in (workspace_video, source.get('video'))):
+        if stamp is None:
             yield {log_key: '⚠️ 当前素材不可用，请重新载入视频。', 'agent_prog': ''}
             return
     basis = None

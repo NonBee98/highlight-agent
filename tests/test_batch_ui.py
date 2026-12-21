@@ -110,7 +110,7 @@ class BatchUI(unittest.TestCase):
             self.assertNotIn('value', updates[box])
             previous = updates[ui.route_mode]
             self.assertIs(load()[box]['value'], False)
-        with patch.object(config, 'RUNS_DIR', str(self.root)):
+        with patch.object(config, 'ROOT_DIR', str(self.root)):
             reopened = self.editor()
             self.assertIs(reopened.wemm_batch.value, False)
             self.assertIs(reopened._restore_route()[reopened.wemm_batch]['value'], False)
