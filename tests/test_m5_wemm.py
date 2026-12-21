@@ -158,6 +158,87 @@ class Client(unittest.TestCase):
             rt._device_stats(dict(_CPU, **_MEM), 'cpu')
 
 
+class _Weight:
+    dtype = 'torch.bfloat16'
+
+    def __init__(self, device='cpu'):
+        self.device = device
+        self.moves = []
+
+    def to(self, device):
+        self.moves.append(device)
+        return _Weight(device)  # Cross-device .to may replace a Parameter, breaking aliases.
+
+
+class _Module:
+    def __init__(self, **children):
+        self.weight = _Weight()
+        self._children = tuple(children.values())
+        self.__dict__.update(children)
+        self.pre = self.post = None
+
+    @property
+    def device(self):
+        return self.weight.device
+
+    @property
+    def dtype(self):
+        return self.weight.dtype
+
+    def children(self):
+        return iter(self._children)
+
+    __iter__ = children
+
+    def modules(self):
+        yield self
+        for child in self.children():
+            yield from child.modules()
+
+    def named_parameters(self, recurse=True):
+        if self.weight is not None:
+            yield 'weight', self.weight
+        if recurse:
+            for child in self.children():
+                yield from child.named_parameters()
+
+    def parameters(self):
+        return (p for _, p in self.named_parameters())
+
+    def _apply(self, fn, recurse=True):
+        if recurse:
+            for child in self.children():
+                child._apply(fn)
+        if self.weight is not None:
+            self.weight = fn(self.weight)
+        return self
+
+    def to(self, device):
+        return self._apply(lambda x: x.to(device))
+
+    def register_forward_pre_hook(self, fn, *, with_kwargs=False):
+        self.pre = fn if with_kwargs else lambda m, args, kwargs: fn(m, args)
+
+    def register_forward_hook(self, fn, *, always_call=False):
+        self.post = fn
+        self.always_call = always_call
+
+
+def _fixture():
+    def layers():
+        return _Module(first=_Module(inner=_Module()), second=_Module())
+
+    audio = _Module(layers=layers(), qformer=_Module(bert=_Module(encoder=_Module(layer=layers()))))
+    language = _Module(embed_tokens=_Module(), layers=layers())
+    core = _Module(visual=_Module(blocks=layers()), audio=audio, language_model=language)
+    model = _Module(model=core, lm_head=_Module())
+    model.config = NS(_attn_implementation='sdpa')
+    model.eval = Mock(return_value=model)
+    model.lm_head.weight = language.embed_tokens.weight
+    model.tie_weights = Mock(side_effect=lambda: setattr(model.lm_head, 'weight', language.embed_tokens.weight))
+    return model
+
+
 class Worker(unittest.TestCase):
     def test_mac_versions_and_seatbelt_profile(self):
         init = Mock(return_value=0)
@@ -205,12 +286,11 @@ class Worker(unittest.TestCase):
         self.assertEqual(worker._native_lease, 17)
 
     def test_load_and_serve(self):
-        torch = NS(__version__='test', device=str, bfloat16='torch.bfloat16',
+        torch = NS(__version__='test', device=str, bfloat16='torch.bfloat16', mps=Mock(),
                    backends=NS(mps=NS(get_name=lambda: _CARD.name)), inference_mode=nullcontext)
-        model = NS(device='mps:0', dtype=torch.bfloat16, config=NS(_attn_implementation='sdpa'),
-                   parameters=lambda: [NS(device='mps:0', dtype=torch.bfloat16)])
-        model.eval = lambda: model
-        output = MagicMock(device=model.device)
+        model = _fixture()
+        vocab = model.lm_head.weight
+        output = MagicMock(device='mps:0')
         output.__getitem__.return_value.cpu.return_value = [5]
         model.generate = Mock(return_value=output)
         processor = Mock()
@@ -231,7 +311,11 @@ class Worker(unittest.TestCase):
         self.shared['configure_mps'].assert_called_once_with(torch)
         self.assertGreaterEqual(self.shared['check_mps'].call_count, 2)
         kwargs = auto.from_pretrained.call_args.kwargs
-        self.assertEqual(kwargs['device_map'], {'': 'mps:0'})
+        self.assertEqual(kwargs['device_map'], {'': 'cpu'})
+        model.tie_weights.assert_called_once_with()
+        self.assertIs(model.lm_head.weight, model.model.language_model.embed_tokens.weight)
+        self.assertEqual(vocab.moves, ['mps:0'])
+        self.assertEqual(kwargs['attn_implementation'], 'sdpa')
         self.assertEqual(kwargs['dtype'], 'torch.bfloat16')
         self.assertTrue(kwargs['use_safetensors'] and kwargs['local_files_only'] and kwargs['token'] is False)
         ready = sent[0]['ready']
@@ -241,6 +325,102 @@ class Worker(unittest.TestCase):
         rt._device_stats(sent[1]['stats'], 'mps')
         inputs.to.assert_called_once_with(device='mps:0', dtype='torch.bfloat16')
         model.generate.assert_called_once()
+        self.assertIs(model.generate.call_args.kwargs['disable_compile'], True)
+
+    def test_mps_layer_residency_and_prefill(self):
+        model = _fixture()
+        core = model.model
+        torch = NS(mps=Mock(), device=str, bfloat16=_MPS['dtype'])
+        layers = [*core.audio.layers, *core.audio.qformer.bert.encoder.layer, *core.visual.blocks]
+        original = [layer.weight for layer in layers]
+        worker._stage_mps(torch, model)
+        self.assertFalse(any('mps:0' in w.moves for w in original))
+        parked = {p for layer in layers for p in layer.parameters()}
+        for p in model.parameters():
+            self.assertEqual(p.device, 'cpu' if p in parked else 'mps:0')
+        for layer in layers:
+            for _ in range(2):
+                self.assertIsNone(layer.pre(layer, (), {}))
+                for other in layers:
+                    expected = 'mps:0' if other is layer else 'cpu'
+                    self.assertTrue(all((p.device, p.dtype) == (expected, torch.bfloat16) for p in other.parameters()))
+                self.assertIsNone(layer.post(layer, (), object()))
+                self.assertTrue(all(p.device == 'cpu' for p in layer.parameters()))
+            self.assertTrue(layer.always_call)
+        torch.mps.reset_mock()
+        core.visual.pre(core.visual, (), {})
+        core.audio.pre(core.audio, (), {})
+        core.audio.post(core.audio, (), object())
+        self.assertEqual(torch.mps.empty_cache.call_count, 3)
+        language = core.language_model
+        for length, count in [(1, 3), (5, 6)]:
+            x = NS(shape=(1, length, 64))
+            language.pre(language, (), {'inputs_embeds': x})
+            for layer in language.layers:
+                layer.pre(layer, (x,), {})
+                self.assertEqual(layer.device, 'mps:0')
+            self.assertEqual(torch.mps.empty_cache.call_count, count)
+            self.assertEqual(torch.mps.synchronize.call_count, count)
+
+    def test_mps_reject_bad_weights_and_failed_transfers(self):
+        torch = NS(mps=Mock(), device=str, bfloat16=_MPS['dtype'])
+        for key, value in [('device', 'mps:1'), ('dtype', 'torch.float16')]:
+            model = _fixture()
+            setattr(model.model.audio.layers.first.inner.weight, key, value)
+            with self.assertRaises(RuntimeError):
+                worker._stage_mps(torch, model)
+            model = _fixture()
+            worker._stage_mps(torch, model)
+            layer = model.model.visual.blocks.first
+
+            def corrupt(device):
+                moved = _Weight(device)
+                setattr(moved, key, value)
+                return moved
+
+            layer.inner.weight.to = corrupt
+            with self.assertRaises(RuntimeError):
+                layer.pre(layer, (), {})
+        model = _fixture()
+        worker._stage_mps(torch, model)
+        layer = model.model.audio.qformer.bert.encoder.layer.first
+        layer.pre(layer, (), {})
+        layer.to = Mock(return_value=layer)
+        with self.assertRaises(RuntimeError):
+            layer.post(layer, (), object())
+
+    def test_mps_staging_error_is_typed_once(self):
+        torch = NS(mps=Mock(), device=str, bfloat16=_MPS['dtype'])
+        torch.mps.synchronize.side_effect = NotImplementedError('MPS operator private detail')
+        model = _fixture()
+        auto = Mock()
+        auto.from_pretrained.return_value = model
+        libs = dict(torch=torch, av=NS(), transformers=NS(AutoProcessor=Mock(), AutoModelForImageTextToText=auto))
+        sent = []
+        with patch.dict(sys.modules, libs), patch.object(worker, '_isolate'), patch.object(worker, '_MpsBudget'), \
+                patch.object(worker, '_verified_snapshot', return_value=.1):
+            self.assertEqual(worker._serve(sent.append), 1)
+        self.assertEqual(sent[0].get('device_error'), 'mps')
+        self.assertNotIn('private', str(sent) + self.args.stderr.getvalue())
+        auto.from_pretrained.assert_called_once()
+
+    def test_other_devices_load_directly_without_staging(self):
+        torch = Mock(device=str, bfloat16=_MPS['dtype'])
+        auto = Mock()
+        libs = dict(torch=torch, av=NS(), transformers=NS(AutoProcessor=Mock(), AutoModelForImageTextToText=auto))
+        for target in ('cpu', 'cuda:0'):
+            model = _fixture().to(target)
+            auto.from_pretrained.return_value = model
+            with self.subTest(target=target), patch.dict(sys.modules, libs), \
+                    patch.multiple(worker, _launch_device=lambda: target, _cuda_budget=Mock(), _stage_mps=Mock(),
+                                   _verified_snapshot=Mock(return_value=.1), _native={'CpuBudget': Mock()},
+                                   _shared={'available_ram': Mock()}, os=NS(cpu_count=lambda: 1)):
+                self.assertIs(worker._load()[2], model)
+                self.assertEqual(auto.from_pretrained.call_args.kwargs['device_map'], {'': target})
+                worker._stage_mps.assert_not_called()
+                model.model.language_model.embed_tokens.weight.device = 'mps:0'
+                with self.assertRaisesRegex(RuntimeError, '设备或精度'):
+                    worker._load()
 
     def test_shared_preload_check_has_live_device_tensor(self):
         # The shared checker rejects zero allocated bytes. The probe must live until pre-load admission.
@@ -328,6 +508,9 @@ class Worker(unittest.TestCase):
                                 (RuntimeError('MPS 校验失败'), None), (PermissionError('denied'), None)]:
             sent = []
             with patch.object(worker, '_isolate'), patch.object(worker, '_load', side_effect=error), \
-                    patch.object(worker.traceback, 'print_exc'):
+                    patch.object(worker.traceback, 'print_exc') as trace:
                 self.assertEqual(worker._serve(sent.append), 1)
+                trace.assert_not_called()
             self.assertEqual(sent[0].get('device_error'), expected)
+            if expected is None:
+                self.assertNotIn(str(error), sent[0]['error'])

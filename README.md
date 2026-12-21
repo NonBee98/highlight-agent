@@ -4,7 +4,7 @@
 
 ## 安装或升级
 
-**M 系列 Mac（含 M5）**：请先按[原生 Python 3.12 指南](docs/apple-silicon.md)安装或升级，用 `~/.highlight-m5/bin/python -I -m highlight_agent` 启动，避免误开旧的 Intel 版。Mac 真机尚未实测。
+**M 系列 Mac（含 M5）**：请先按[原生 Python 3.12 指南](docs/apple-silicon.md)安装或升级，用 `~/.highlight-m5/bin/python -I -m highlight_agent` 启动，避免误开旧的 Intel 版。M5 已验证 VideoToolbox 和 WeMM 的 MPS 推理。
 
 已有 64 位 CPython 3.12+ 环境，在该环境中运行以下命令。无需 Git 或手动解压。升级前保存项目、关闭编辑器，在原环境重跑同一条命令：
 

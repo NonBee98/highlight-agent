@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [时间轴](editing.md) · [命令行](cli.md)
 
-编辑器需要 64 位 CPython 3.12 或更高版本。Windows 和 Linux 支持 x86-64。Intel Mac 需 macOS 13+；[M 系列 Mac（含 M5）](apple-silicon.md)需 macOS 15+ 和原生 arm64 Python。Mac 真机尚未实测。
+编辑器需要 64 位 CPython 3.12 或更高版本。Windows 和 Linux 支持 x86-64。Intel Mac 需 macOS 13+；[M 系列 Mac（含 M5）](apple-silicon.md)需 macOS 15+ 和原生 arm64 Python。已用 M5 验证 VideoToolbox 和 WeMM 的 MPS 推理；其他芯片及配置需本机确认。
 
 ## 用 pip 安装或升级
 

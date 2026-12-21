@@ -32,7 +32,7 @@ _RATE = 16000
 _PAIR_PNG_LIMIT = 2 << 20
 _GIB = 1 << 30
 _MIB = 1 << 20
-_MEDIA_CACHE_BYTES = 32 * _MIB  # 仅上一片的 CPU JPEG 包和波形；不保留模型输入、输出或 GPU 对象。
+_MEDIA_CACHE_BYTES = 32 * _MIB  # 每槽仅存 CPU JPEG 包和波形；不保留模型输入、输出或 GPU 对象。
 # 项目峰值按十进制 10 GB 计，至少留 2 GB 给 CUDA 上下文、池外分配和其他进程。
 _MAX_ALLOCATOR_BYTES = 7_775_000_000 if sys.platform == 'win32' else 8_000_000_000
 _NATIVE = sys.platform in ('darwin', 'win32')
@@ -412,6 +412,98 @@ def _cuda_budget(torch):
     return _Budget(cuda)
 
 
+def _parameter_aliases(model):
+    """只记录共享参数所在模块和属性名，不让原始 CPU 大张量延寿。"""
+    owners, aliases = {}, []
+    for module in model.modules():
+        for name, p in module.named_parameters(recurse=False):
+            if id(p) in owners:
+                aliases.append((module, name, *owners[id(p)]))
+            else:
+                owners[id(p)] = module, name
+    return aliases
+
+
+def _stage_mps(torch, model):
+    """CPU 只停放权重。语言塔常驻，音视频各层只在自身前向期间占用 MPS。"""
+    cpu, device = torch.device('cpu'), torch.device('mps:0')
+
+    def check(module, target, parked=()):
+        for p in module.parameters():
+            if p.device != (cpu if id(p) in parked else target) or p.dtype != torch.bfloat16:
+                raise RuntimeError('本地 WeMM 参数设备或精度不匹配')
+
+    check(model, cpu)
+    core = model.model
+    audio = core.audio
+    encoder = audio.qformer.bert.encoder
+    layers = [*audio.layers, *encoder.layer, *core.visual.blocks]
+    parked = {id(p) for layer in layers for p in layer.parameters()}
+    ancestors = {model, core, core.visual, core.visual.blocks, audio, audio.layers,
+                 audio.qformer, audio.qformer.bert, encoder, encoder.layer}
+
+    def move(module):
+        if module in layers:
+            return
+        if module not in ancestors:
+            module.to(device)
+            return
+        # 祖先的直属参数和缓冲区也要迁移，但不能递归搬入已跳过的子层。
+        for child in module.children():
+            move(child)
+        module._apply(lambda x: x.to(device), recurse=False)
+
+    # 跨设备转换可能替换 Parameter。暂时摘下共享引用，避免词嵌入和输出头
+    # 各分配一份大词表，搬完后按原拥有者恢复引用并重绑模型权重。
+    aliases = _parameter_aliases(model)
+    for module, name, _, _ in aliases:
+        setattr(module, name, None)
+    try:
+        move(model)
+    finally:
+        for module, name, owner, attr in aliases:
+            setattr(module, name, getattr(owner, attr))
+    model.tie_weights()
+    if any(getattr(m, name) is not getattr(owner, attr) for m, name, owner, attr in aliases):
+        raise RuntimeError('本地 WeMM 共享权重绑定不匹配')
+
+    def flush(*_):
+        torch.mps.synchronize()
+        torch.mps.empty_cache()
+
+    flush()
+    check(model, device, parked)
+
+    def activate(layer, args):
+        layer.to(device)
+        check(layer, device)
+
+    def park(layer, *_):
+        layer.to(cpu)
+        check(layer, cpu)
+
+    for layer in layers:
+        park(layer)
+        layer.register_forward_pre_hook(activate)
+        layer.register_forward_hook(park, always_call=True)
+    flush()
+    audio.register_forward_pre_hook(flush)
+    core.visual.register_forward_pre_hook(flush)
+    audio.register_forward_hook(flush)
+
+    # 仅长序列预填充逐层归还临时工作区，单 token 解码不逐层同步。
+    def prefill(module, args, kwargs=None):
+        x = kwargs.get('inputs_embeds') if kwargs else None
+        if x is None and args:
+            x = args[0]
+        if x is not None and x.shape[1] > 1:
+            flush()
+
+    core.language_model.register_forward_pre_hook(prefill, with_kwargs=True)
+    for layer in core.language_model.layers:
+        layer.register_forward_pre_hook(prefill)
+
+
 def _load(*, timings=None, snapshot=None, stamps=None):
     device = _launch_device() if snapshot is None else _launch_device(snapshot.parents[2])
     # WSL 挂载盘读取开销较大；与预编译库导入并行，验证通过前不执行模型代码。
@@ -453,16 +545,17 @@ def _load(*, timings=None, snapshot=None, stamps=None):
         try:
             with _model_ops(device):
                 model = AutoModelForImageTextToText.from_pretrained(
-                    str(path), **local, dtype=torch.bfloat16, device_map={'': device},
+                    str(path), **local, dtype=torch.bfloat16, device_map={'': 'cpu' if device == 'mps:0' else device},
                     attn_implementation='sdpa', use_safetensors=True,
                 ).eval()
+                if device == 'mps:0':
+                    _stage_mps(torch, model)
         except RuntimeError as exc:
             if device == 'cuda:0' and ('CUDA out of memory' in str(exc) or 'CUDA error:' in str(exc)):
                 raise _CudaUnavailable('所选显卡加载失败，请检查可用显存与驱动') from exc
             raise
         if (model.device != torch.device(device) or model.dtype != torch.bfloat16
-                or any(p.device != model.device or (device == 'mps:0' and p.dtype != torch.bfloat16)
-                       for p in model.parameters())):
+                or (device != 'mps:0' and any(p.device != model.device for p in model.parameters()))):
             raise RuntimeError('本地 WeMM 实际模型设备或精度不匹配')
         if timings is not None:
             timings.update(processor_s=round(processor_ready - verified, 3),
@@ -584,9 +677,14 @@ def _media(req, stats, *, cache=None):
         initial = os.fstat(fp.fileno())
         stamp = _stamp(initial)
         key = (path, stamp, initial.st_ctime_ns, req['start'], req['end'], req['max_frames'], req['peak_t'])
-        hit = key in cache
+        # 合批预检拒绝后，逐条 A/B 只读原来两槽。未命中则清空整组，恢复单槽。
+        if cache.keys() == {0, 1}:
+            cached = cache[0].get(key) or cache[1].get(key)
+        else:
+            cached = cache.get(key)
+        hit = cached is not None
         if hit:
-            item, evidence = cache[key]
+            item, evidence = cached
         else:
             cache.clear()
             evidence = {}
@@ -602,7 +700,8 @@ def _media(req, stats, *, cache=None):
         size = len(item['video']) + (item['audio'][0].nbytes if 'audio' in item else 0)
         if size > _MEDIA_CACHE_BYTES:
             return item
-        cache[key] = item, evidence
+        if not hit:
+            cache[key] = item, evidence
         result = item.copy()
         if 'audio' in item:
             wave, rate = item['audio']
@@ -1016,7 +1115,7 @@ def _serve(send, *, snapshot=None, timings=None):
             generation, active = 0, False
         print(json.dumps(ready, ensure_ascii=False), file=sys.stderr)
         send({'ready': ready})
-        media_cache = {}  # 仅同一任务内连续的同片问题可以复用。
+        media_cache = {}  # 仅同一任务内复用单片或当前双片的媒体证据。
         for line in sys.stdin:
             stage = '推理'
             req = json.loads(line)
@@ -1082,7 +1181,7 @@ def _serve(send, *, snapshot=None, timings=None):
         if isinstance(exc, _CudaUnavailable):
             send({'error': str(exc), 'device_error': 'cuda'})
             return 1
-        if stage == '图片比较':
+        if stage == '图片比较' or sys.argv[2:] == ['mps']:
             detail = type(exc).__name__
         else:
             traceback.print_exc()
