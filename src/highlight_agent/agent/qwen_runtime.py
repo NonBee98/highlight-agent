@@ -40,8 +40,7 @@ _WORKER = Path(__file__).with_name('qwen_worker.py').resolve()
 _NVIDIA = _nvidia_dir()
 _LOCK = Path('/mnt/e/cache/highlight_wemm/runtime/gpu.lock')
 _SMI = '/usr/lib/wsl/lib/nvidia-smi'
-# 整卡空闲量按整数 MiB 采样，十进制 8 GB 增量阈值向下取整，不是进程硬限额。
-_MAX_DELTA_MIB = 8_000_000_000 // (1 << 20)
+_MIB = 1 << 20
 # llama-server 本身只是入口，服务实现及主要原生库也固定版本。
 _FILES = {
     SERVER: '3d3dbd25e75064983ba146f5c886e94dc021a5b5af927666c44fbf2973e3d340',
@@ -134,6 +133,7 @@ def _check(cancel, deadline=None):
 
 def _verify(cancel):
     deadline = now() + _VERIFY_S
+    model_bytes = 0
     for path, expected in _FILES.items():
         if path.resolve(strict=True) != path or not path.is_file():
             raise RuntimeError(f'本地 Qwen 文件路径异常：{path.name}')
@@ -142,10 +142,14 @@ def _verify(cancel):
             while chunk := stream.read(4 << 20):
                 _check(cancel, deadline)
                 digest.update(chunk)
+            if path in (WEIGHTS, MMPROJ):
+                model_bytes += stream.tell()
         if digest.hexdigest() != expected:
             raise RuntimeError(f'本地 Qwen 文件 SHA256 不符：{path.name}')
     if not os.access(SERVER, os.X_OK):
         raise RuntimeError('本地 Qwen 引擎不可执行')
+    # 全层上卡；按已校验的量化权重、视觉投影和单槽 4096 上下文工作区估算准入量。
+    return (model_bytes + _MIB - 1) // _MIB + 512
 
 
 def _environment(home, mask=''):
@@ -176,16 +180,20 @@ def _sample(env, gpu):
     if identity.lower() != mask.lower() or not re.fullmatch(r' *[0-9]+, *[0-9]+', numbers):
         raise accel.DeviceError('本地 Qwen 未返回所选显卡的有效显存数据')
     total, free = map(int, numbers.split(','))
-    if not 0 <= free <= total or total == 0:
+    if not 0 <= free <= total or not 0 < total < 1 << 44 or total != gpu.get('total_mib', total):
         raise RuntimeError('本地 Qwen 显存数据异常')
-    start = 'baseline_free_mib' not in gpu
-    base = gpu.setdefault('baseline_free_mib', free)
+    if 'baseline_free_mib' not in gpu:
+        from .wemm_worker import _cuda_capacity
+        budget = _cuda_capacity(total * _MIB, free * _MIB) // _MIB
+        if budget < gpu['required_mib']:
+            raise _GPUUnavailable('本地 Qwen 所选显卡可用显存不足')
+        gpu.update(total_mib=total, baseline_free_mib=free, budget_mib=budget)
+    # 独立 llama-server 无 PyTorch 分配器回执。整卡空闲量降幅包含其他进程，
+    # 只作保守监测，不当作自身缓存加回；运行中空闲量回升也不放宽初始预算。
     gpu['min_free_mib'] = min(gpu.get('min_free_mib', free), free)
-    gpu['peak_delta_mib'] = base - gpu['min_free_mib']
-    if start and free < 16 * 1024:
-        raise _GPUUnavailable('本地 Qwen 启动需要至少 16 GiB 空闲显存')
-    if free < 6 * 1024 or base - free > _MAX_DELTA_MIB:
-        raise RuntimeError(f'本地 Qwen 触发显存保护，剩余 {free} MiB，增量 {base - free} MiB')
+    gpu['peak_delta_mib'] = gpu['baseline_free_mib'] - gpu['min_free_mib']
+    if gpu['peak_delta_mib'] > gpu['budget_mib']:
+        raise RuntimeError(f'本地 Qwen 触发显存保护，剩余 {free} MiB')
 
 
 def _owns_listener(pid, port):
@@ -335,7 +343,7 @@ def _infer(images, lock_fd, env, cancel, stats, *, auto=False, evaluate=None):
             if watcher.ident is not None:
                 watcher.join()
             # 短会话也要有一次加载后的显存检查，避免与守护线程并发写入统计。
-            if evaluate is not None and results and not problems:
+            if results and not problems:
                 _check(cancel, deadline)
                 _sample(env, gpu)
         finally:
@@ -374,13 +382,13 @@ def _run(pairs, run_dir, cancel_event, *, auto=False, evaluate=None):
                 except BlockingIOError:
                     sleep(.1)
             stats['lock_wait_s'] = round(now() - start, 3)
-            _verify(cancel_event)
+            required_mib = _verify(cancel_event)
             with tempfile.TemporaryDirectory(dir=run_dir, prefix='qwen-') as home:
                 # 只在启动前的单卡准入失败时尝试自动模式下一张卡；不重放请求。
                 for i, (device, mask) in enumerate(devices):
                     _check(cancel_event)
                     env = _environment(home, mask)
-                    gpu = dict(poll_s=_POLL_S)
+                    gpu = dict(poll_s=_POLL_S, required_mib=required_mib)
                     try:
                         _sample(env, gpu)
                     except _GPUUnavailable:

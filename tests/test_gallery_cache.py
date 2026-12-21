@@ -75,6 +75,25 @@ class GalleryCacheTest(unittest.TestCase):
                                 encoding='utf-8', capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_inspect_thumbnail_only_in_folded_live_workspace(self):
+        self.run_js("""
+        let folded=false, shown=[], stopped=0, menuEl;
+        const infoOption='切片信息', hideMenu=()=>{menuEl=null};
+        function mountMenu(x,y,text) { assert.equal(text,infoOption);menuEl={x,y}; }
+        function inspectorTarget(track,i) { return folded ? {block:track.blocks[i],i} : null; }
+        function bindInspector(menu,hit) { shown.push([menu.x,menu.y,hit.i]); }
+        mount('p','t1',A,[one,two],[0]);finish();monitor.pause=()=>stopped++;
+        const ev = {target:button(1),clientX:19,clientY:86,preventDefault(){},stopPropagation(){}};
+        const context = grid.oncontextmenu;
+        context(ev); assert.equal(stopped,0); assert.equal(menuEl,undefined);
+        folded=true; context(ev); assert.deepEqual(shown,[[19,86,1]]);
+        assert.equal(stopped,1); assert.deepEqual(jumps,[]);
+        // Stale thumbnails must never resolve by the old index alone.
+        w.edl[1].end+=.2; context(ev); assert.equal(shown.length,1);
+        mount('p','source',A,[]);tick();assert.equal(grid.oncontextmenu,null);
+        context(ev);assert.equal(shown.length,1);
+        """)
+
     def test_tracks_duplicate_ranges_and_selection(self):
         self.run_js('''
         mount('p','t1',A,[one,two],[0]); finish(); assert.equal(seeks,2);

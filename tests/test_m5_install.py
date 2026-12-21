@@ -35,7 +35,7 @@ class MainInstallation(unittest.TestCase):
     def test_distribution_and_module_entry(self):
         config = tomllib.loads((ROOT / 'pyproject.toml').read_text('utf-8'))
         project = config['project']
-        self.assertEqual(project['version'], '1.5.2')
+        self.assertEqual(project['version'], '1.5.3')
         self.assertEqual(project['scripts']['highlight-agent'], 'highlight_agent.entrypoints:gui')
         packaging = config['tool']['setuptools']
         self.assertIn('highlight_agent', packaging['packages'])
@@ -74,7 +74,7 @@ class MainInstallation(unittest.TestCase):
                 if ' -m highlight_agent.' in line:
                     self.assertTrue(line.startswith('~/.highlight-m5/bin/python -I -m '))
 
-    def test_arm_guards_stop_intel_before_install(self):
+    def test_translated_editor_skips_ai_and_native_ai_stops_before_install(self):
         # Run only isolated Python preflights, not the shell, installer, or printed startup commands.
         guard = shlex.split(commands(MAC)[0].split(' &&\n')[0])[-1]
         for name in ('install.sh', 'install-ai.sh'):
@@ -85,16 +85,25 @@ class MainInstallation(unittest.TestCase):
             code = script.split(probe, 1)[1].split("-IB -c '", 1)[1].split("'", 1)[0]
             self.check_arch(code, 'arm64', 12, 0)
             self.check_arch(code, 'arm64', 13, 0)  # Do not cap editor Python at 3.12.
-            self.check_arch(code, 'x86_64', 12, 1)
+            if name == 'install-ai.sh':
+                self.check_arch(code, 'x86_64', 12, 1)
+            else:
+                self.check_arch(code, 'x86_64', 12, 1, diagnostic=False)
+                self.assertIn('只安装编辑器。使用 Apple GPU 请选原生 arm64 Python', script)
+                self.assertIn('! "$python" -IB -c', script.split(probe, 1)[1])
+                self.assertIn('export HIGHLIGHT_AUTO_RUNTIME=0', script.split(probe, 1)[1])
+                self.assertIn('sys.version_info[:2] < (3, 11)', script)
         self.check_arch(guard, 'arm64', 12, 0)
         self.check_arch(guard, 'x86_64', 12, 1)
         self.check_arch(guard, 'arm64', 13, 1)  # Recommended M5 environment also supports AI.
 
-    def check_arch(self, code, machine, minor, expected):
+    def check_arch(self, code, machine, minor, expected, diagnostic=True):
         setup = (f'import platform, sys\nplatform.machine = lambda: {machine!r}\n'
                  f'sys.version_info = (3, {minor}, 0)\n')
         result = subprocess.run([sys.executable, '-IB', '-X', 'utf8', '-c', setup + code],
                                 capture_output=True, timeout=15)
         self.assertEqual(result.returncode, expected, result.stderr)
-        if expected:
+        if expected and diagnostic:
             self.assertIn(b'arm64', result.stderr)
+        else:
+            self.assertEqual(result.stderr, b'')

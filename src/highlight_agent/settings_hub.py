@@ -179,6 +179,14 @@ HUB_JS = r"""
       if (!root) return false;
       if (editorDialog || projectOp || restorePending || q('.pop-wrap:not(.pop-hidden), dialog[open]')) return true;
       if (!home?.isConnected) build(root);
+      for (const card of qa('.detail-card:not(:has(.detail-card))', root)) {
+        if (q('.detail-symbol', card)) continue;
+        const name = Object.keys(paths).find(k => card.classList.contains('detail-' + k));
+        if (!name) continue;
+        const symbol = icon(name);
+        symbol.classList.add('detail-symbol');
+        card.append(symbol);
+      }
       for (const [page, heading] of pages) {
         const title = q('#' + page + '_pop_wrap .settings-heading');
         if (!title || q('.hub-back', title)) continue;
@@ -266,14 +274,82 @@ HUB_CSS = r"""
 #nle-tab .settings-panel.pop-wrap .modal-card .modal-body:not(:has(.modal-body)) {
   padding: 18px var(--panel-padding) 24px !important; border-radius: 0 0 17px 17px;
 }
-#nle-tab .settings-panel .modal-body :is(#undo_limit_row, #accel_row, #merge_enabled, #advanced_overwrite_track) {
-  border-top: 1px solid var(--hub-edge) !important; padding-top: var(--settings-gap) !important;
+/* Detail pages use the same list surfaces, typography and icon rail as the index.
+   Gradio sometimes emits an extra wrapper with the same class; paint the inner one only. */
+#nle-tab .settings-panel .modal-body .detail-card:has(.detail-card) { display: contents !important; }
+#nle-tab .settings-panel:is(#general_pop_wrap,#prep_pop_wrap,#route_pop_wrap) .modal-body .detail-card:not(:has(.detail-card)) {
+  --panel-field: #1a1e24; --panel-line: #414854; --panel-gap: 12px; --layout-gap: 12px;
+  position: relative; box-sizing: border-box !important; flex: none !important; width: 100%; min-width: 0 !important;
+  padding: 16px 19px 16px 50px !important; border: 0 !important; border-radius: 13px !important;
+  margin: 0 !important; gap: var(--panel-gap) !important; background: #24282f !important;
+  overflow: visible !important; box-shadow: none !important;
 }
-#nle-tab .settings-panel .modal-body .target-option {
-  background: transparent !important; border: none !important; padding: 0 !important; min-width: min(100%, 220px) !important;
+#nle-tab .settings-panel .detail-card > .detail-symbol {
+  position: absolute; left: 17px; top: 18px; width: 20px; height: 20px;
+  color: #bdc6d1; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round;
+  stroke-linejoin: round; pointer-events: none;
 }
-#nle-tab .settings-panel .modal-body .settings-pair:has(.target-option) {
-  border-top: 1px solid var(--hub-edge); padding-top: var(--settings-gap);
+#nle-tab .settings-panel .detail-card:focus-within > .detail-symbol { color: var(--hub-highlight); }
+#nle-tab .settings-panel .detail-card :is(.detail-heading h3,#assess_heading strong,#weight_title b,#merge_enabled label span,#advanced_mode legend,.label-wrap span) {
+  font: 600 15px/23px system-ui, 'PingFang SC', 'Microsoft YaHei UI', sans-serif !important;
+  color: #f0f2f5 !important; margin: 0 !important; padding: 0 !important;
+}
+#nle-tab .settings-panel .detail-card .detail-heading { min-height: 0; }
+#nle-tab .settings-panel .detail-card #weight_title { margin: 0 !important; padding: 0 !important; border: 0 !important; }
+#nle-tab .settings-panel .detail-card :is(.modal-desc p,.block-info,.info) { color: var(--hub-subtle) !important; }
+#nle-tab .settings-panel .modal-body .detail-card .settings-choice .wrap label {
+  background: #1b1f25 !important; border: 1px solid #424852 !important; justify-content: center;
+}
+#nle-tab .settings-panel .modal-body .detail-card .settings-choice .wrap label:has(input:checked) {
+  color: #ffd590 !important; background: #3e3425 !important; border-color: #bf9144 !important;
+}
+#nle-tab .settings-panel .modal-body .detail-card .settings-choice .wrap label:hover { border-color: #aa8a54 !important; }
+#nle-tab .settings-panel .modal-body .detail-card label:has(input[type="checkbox"]) {
+  display: flex !important; flex-flow: row-reverse nowrap !important; align-items: center !important;
+  justify-content: space-between !important; min-height: 27px; width: 100%; padding: 0 !important;
+}
+#nle-tab .settings-panel:is(#general_pop_wrap,#prep_pop_wrap,#route_pop_wrap) .detail-card label input[type="checkbox"] {
+  --dot: #ebeff5; flex: none; cursor: pointer; min-width: 34px !important; width: 34px !important;
+  height: 20px !important; border: 0 !important; border-radius: 12px !important; box-shadow: none !important;
+  background: radial-gradient(circle at 10px 50%, var(--dot) 6px, transparent 7px), #545e6c !important;
+  transition: filter .14s;
+}
+#nle-tab .settings-panel:is(#general_pop_wrap,#prep_pop_wrap,#route_pop_wrap) .detail-card label input[type="checkbox"]:checked {
+  background: radial-gradient(circle at calc(100% - 10px) 50%, #281c09 6px, transparent 7px), var(--studio-gold, #f6b34a) !important;
+}
+#nle-tab .settings-panel .modal-body .detail-card label:hover input[type="checkbox"]:enabled { filter: brightness(1.16); }
+#nle-tab .settings-panel .detail-card label input[type="checkbox"]:disabled { cursor: not-allowed; opacity: .55; }
+#nle-tab .settings-panel .detail-card label input[type="checkbox"]:focus-visible { outline: 2px solid var(--hub-highlight) !important; outline-offset: 3px; }
+#nle-tab .settings-panel .detail-card :is(#accel_row,#model_system_proxy,#merge_encoder,#advanced_overwrite_track) {
+  border-top: 1px solid #3a414a !important; padding-top: 12px !important;
+}
+#nle-tab .settings-panel .detail-card.quality-filters:not(:has(.quality-filters)) > .label-wrap { padding: 0 !important; min-height: 24px; }
+#nle-tab .settings-panel .detail-card.quality-filters .label-wrap[aria-expanded=true] { padding-bottom: 10px !important; border-bottom: 1px solid #3a414a; }
+#nle-tab .settings-panel .detail-card.quality-filters .label-wrap:hover span { color: var(--hub-highlight) !important; }
+#nle-tab .settings-panel .detail-card .settings-pair:has(.target-option) {
+  display: flex; flex-flow: column nowrap !important; align-items: stretch !important; gap: 0 !important;
+}
+#nle-tab .settings-panel .modal-body .detail-card .target-option {
+  position: relative; box-sizing: border-box; flex: none !important; width: 100%; min-width: 0 !important;
+  background: transparent !important; border: 0 !important; border-radius: 0 !important; padding: 12px 0 0 !important;
+  border-top: 1px solid #3a414a !important;
+}
+#nle-tab .settings-panel .modal-body .detail-card .target-option + .target-option { margin-top: 12px !important; }
+#nle-tab .settings-panel .detail-card .target-option :is(#auto_clips,#auto_duration) {
+  position: absolute !important; top: 12px; right: 0; z-index: 2; width: max-content !important;
+}
+#nle-tab .settings-panel .detail-card .target-option .tab-like-container { margin-right: 105px !important; }
+#nle-tab .settings-panel .target-option:has(input[type=checkbox]:checked) .settings-slider :is(.tab-like-container, .slider_input_container) { display: none !important; }
+#nle-tab .settings-panel .target-option:has(input[type=checkbox]:checked) .settings-slider { min-height: 27px; justify-content: center; }
+#nle-tab .settings-panel .detail-card .target-option:has(input[type=checkbox]:checked) .settings-slider::after { content: none; }
+#nle-tab .settings-panel .detail-card .hub-target:focus { outline: none !important; }
+#nle-tab .settings-panel .detail-card:has(.hub-target:focus) { box-shadow: inset 3px 0 var(--hub-highlight) !important; }
+#nle-tab .settings-panel .detail-card .hub-target:focus-visible { outline: 1px solid #b78a49 !important; outline-offset: 2px; }
+@media (max-width: 540px) {
+  #nle-tab .settings-panel:is(#general_pop_wrap,#prep_pop_wrap,#route_pop_wrap) .modal-body .detail-card:not(:has(.detail-card)) { padding: 13px !important; }
+  #nle-tab .settings-panel .detail-card > .detail-symbol { display: none; }
+  #nle-tab .settings-panel .detail-card .target-option .tab-like-container { margin-right: 0 !important; }
+  #nle-tab .settings-panel .detail-card .target-option:not(:has(input[type=checkbox]:checked)) .settings-slider { margin-top: 32px !important; }
 }
 #nle-tab .settings-panel .modal-body .hub-target:focus {
   outline: 2px solid var(--hub-highlight) !important; outline-offset: 3px !important; border-radius: 5px;

@@ -4,10 +4,10 @@
 
 ## 安装或更新
 
-- **首次安装**：使用 64 位 Python 3.12 或更高版本。建议先[创建并激活独立环境](docs/install.md#还没有独立环境)。如果要用本地 AI，建议选 Python 3.12。
+- **首次安装**：使用 Python 3.11 或更高版本。建议先[创建并激活独立环境](docs/install.md#还没有独立环境)。如果要用本地 AI，建议选 Python 3.12。
 - **更新**：保存项目，回到启动编辑器的终端按 `Ctrl+C` 停止服务，激活原来的 Python 环境。
 
-安装和更新用同一条命令，无需 Git 或手动下载源码：
+Windows、macOS 和 Linux 使用同一条命令安装或更新，无需 Git 或手动下载源码：
 
 ```sh
 python -m pip install --upgrade --only-binary=:all: https://github.com/NonBee98/highlight-agent/archive/refs/heads/main.zip
@@ -57,7 +57,10 @@ highlight render input.mp4 --range 0:1.5 --range 3:4 -o sample.mp4
 
 ## 项目结构
 
-- `src/highlight_agent/`：[界面](src/highlight_agent/app.py)、[命令行](src/highlight_agent/highlight_cli.py)、[安装器](src/highlight_agent/bootstrap.py)。
+- [启动入口](src/highlight_agent/app.py)组装编辑器。[布局](src/highlight_agent/editor_layout.py)创建控件，[事件](src/highlight_agent/editor_events.py)绑定操作，[偏好设置](src/highlight_agent/editor_preferences.py)负责保存和恢复。
+- [时间轴状态](src/highlight_agent/timeline_state.py)管理项目、轨道和选区。[图钉与剪点](src/highlight_agent/frame_actions.py)、[切片信息](src/highlight_agent/clip_details.py)、[预览](src/highlight_agent/clip_gallery.py)各自独立。
+- [后台任务](src/highlight_agent/processing_jobs.py)管理取消和并发。[预处理](src/highlight_agent/prep_actions.py)、[高级选片](src/highlight_agent/scene_actions.py)、[工程读写](src/highlight_agent/project_actions.py)、[导出](src/highlight_agent/export_actions.py)分别处理结果。
+- [命令行](src/highlight_agent/highlight_cli.py)和[运行库安装](src/highlight_agent/bootstrap.py)可以单独使用。
 - `src/highlight_agent/agent/`：[切片](src/highlight_agent/agent/preprocess.py)、[选片](src/highlight_agent/agent/scene_highlight.py)、[合成](src/highlight_agent/agent/track_video.py)。
 - `tests/`：安装、编辑、模型与导出测试。`scripts/`：开发环境与离线安装脚本。
 

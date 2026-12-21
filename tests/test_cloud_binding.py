@@ -1,7 +1,7 @@
 """离线走完 Gradio 点击、场景后端和 HTTP 请求构造；不打开模型、视频或套接字。"""
 import asyncio
 from functools import partial
-from importlib import util
+from importlib import import_module, util
 import json
 import os
 from pathlib import Path
@@ -31,7 +31,8 @@ class CloudBinding(unittest.TestCase):
         enter(patch('gradio.utils.safe_get_stop_event', asyncio.Event))
         spec = util.spec_from_file_location('highlight_agent._binding_test', util.find_spec('highlight_agent.app').origin)
         cls.ui = util.module_from_spec(spec)
-        enter(patch.dict(sys.modules, {spec.name: cls.ui}))
+        cls.addClassCleanup(sys.modules.pop, spec.name, None)
+        sys.modules[spec.name] = cls.ui
         spec.loader.exec_module(cls.ui)
         cls.click = next(f for f in cls.ui.app.fns.values() if f.name == 'run_agent')
 
@@ -195,7 +196,7 @@ class CloudBinding(unittest.TestCase):
         return stream
 
     def test_assessment_freezes_page_preset_and_absence_before_first_yield(self):
-        from highlight_agent.agent import clip_assessment as ca
+        ca = import_module('highlight_agent.agent.clip_assessment')
         ui = self.ui
         media = self.enterContext(patch.object(ca, '_media', return_value=(b'image', 'prompt')))
         cloud = self.enterContext(patch.object(ca, '_cloud', side_effect=ca.AssessmentError('offline-stop')))
@@ -229,7 +230,7 @@ class CloudBinding(unittest.TestCase):
         self.check_calls('kimi', 'page-default', 'dummy-A')
 
     def test_missing_or_invalid_selection_never_falls_back(self):
-        from highlight_agent.agent import clip_assessment
+        clip_assessment = import_module('highlight_agent.agent.clip_assessment')
         with self.assertRaisesRegex(clip_assessment.AssessmentError, '通用 → 右键切片评估'):
             clip_assessment._cloud_settings('kimi', 'model')
         self.ui._submit_assess_key('dummy-other', 'kimi', 'cloud', 'kimi', self.other)

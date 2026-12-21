@@ -505,6 +505,104 @@ class _PairCallback:
         return margin
 
 
+def _resolve_scene_client(stack, mode, runtime, cloud, video, ranges, root, cancel_event, run_scene):
+    compare = None
+    if mode == 'wemm':
+        from .scene_pairs import PairPanels
+
+        panels = PairPanels(video, ranges, lambda: _check(cancel_event))
+        client = runtime
+        if client is None:
+            from .wemm_runtime import WeMMRuntime
+            owner = WeMMRuntime(root, cancel_event=cancel_event)
+            client = stack.enter_context(owner)
+        # 只认显式提供的方法，不能让动态属性代理凭空生成一个比较接口。
+        if 'compare_pair' in dir(client) and callable(client.compare_pair):
+            pair_log = stack.enter_context((root / 'pairs.jsonl').open('x', encoding='utf-8'))
+            stack.callback(panels.clear)
+            compare = _PairCallback(client, panels, pair_log)
+        elif runtime is None and (client is owner or 'compare' in signature(run_scene).parameters):
+            # 生产运行时返回自身。仅旧引擎搭配上下文注入的独立旧客户端可沿用旧协议。
+            raise RuntimeError('WeMM 运行时缺少 compare_pair 片对比较能力')
+    else:
+        client = cloud
+        if isinstance(client, BoundSceneCloud):
+            client.connect(stack, cancel_event)
+        elif client is None or _is_highlight_agent(client):
+            client = _SceneCloud(root, cancel_event, client)
+    return client, compare
+
+
+def _run_logged_scene(clips, by_id, video, root, client, compare, log, mode, wemm_batch, options, run_scene):
+    cancel_event = options['cancel_event']
+    if compare is not None:
+        options['compare'] = compare
+    count = 0
+    failed = False
+    batch_method = _batch_method(client) if mode == 'wemm' and wemm_batch is True else None
+
+    def request_row(prompt, ids, stage, max_new_tokens):
+        if compare is not None and compare.failed:
+            raise RuntimeError('片对比较已失败，不能继续')
+        if (type(stage) is not int or stage not in (1, 2, 3)
+                or type(max_new_tokens) is not int or not 1 <= max_new_tokens <= 2048
+                or not isinstance(prompt, str) or not prompt.strip() or _private_text(prompt)
+                or any(type(i) is not int or i not in by_id for i in ids)
+                or len(set(ids)) != len(ids) or len(ids) > _BATCH
+                or (stage == 2 and len(ids) != 1) or (stage == 3 and ids)):
+            raise ValueError('无效的场景模型请求')
+        return dict(mode=mode, stage=stage, ids=list(ids), ranges=[_bounds(by_id[i]) for i in ids],
+                    prompt=_prompt(prompt, ids, stage, mode), max_new_tokens=max_new_tokens,
+                    source_pts=[], answer='', stats={})
+
+    def invoke(rows):
+        nonlocal count, failed
+        started = time.monotonic()
+        declined = False
+        try:
+            _check(cancel_event)
+            if len(rows) == 2:
+                answers = _invoke_batch(batch_method, video, rows, cancel_event)
+                declined = answers is None
+                return answers
+            row, = rows
+            selected = [by_id[i] for i in row['ids']]
+            with tempfile.TemporaryDirectory(dir=root) as tmp:
+                return _invoke(client, video, selected, row, Path(tmp),
+                               f"scene_{row['stage']}_{count+1:04d}", cancel_event)
+        except BaseException as exc:
+            failed = True
+            for row in rows:
+                row['error'] = type(exc).__name__
+            raise
+        finally:
+            if not declined:  # 预检未执行推理；随后两次逐条调用各自记账。
+                count += len(rows)
+                elapsed = (time.monotonic() - started) / len(rows)
+                for row in rows:
+                    row['elapsed_s'] = elapsed
+                    log.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + '\n')
+                log.flush()
+
+    def ask(prompt, *, ids, stage, max_new_tokens):
+        return invoke([request_row(prompt, ids, stage, max_new_tokens)])
+
+    def ask_batch(prompts, *, ids, max_new_tokens):
+        if (len(prompts) != 2 or len(ids) != 2 or ids[0] == ids[1]
+                or max_new_tokens not in (192, 256)):
+            raise ValueError('仅支持两个不同原片的同阶段观察或匹配')
+        return invoke([request_row(prompt, [idx], 2, max_new_tokens)
+                       for prompt, idx in zip(prompts, ids, strict=True)])
+
+    if batch_method is not None:
+        options['ask_batch'] = ask_batch
+
+    result = run_scene(clips, ask, **options)
+    if failed or (compare is not None and compare.failed):
+        raise RuntimeError('存在失败的场景模型调用，不能提交结果')
+    return result
+
+
 def analyze(video, clips, *, mode, run_dir, seams=(), cancel_event=None, progress=None,
             runtime=None, cloud=None, wemm_batch=True):
     """同一 run_scene，单次任务独占一个运行时。注入的已进入运行时由调用方关闭。"""
@@ -529,96 +627,9 @@ def analyze(video, clips, *, mode, run_dir, seams=(), cancel_event=None, progres
     if output.exists():
         raise FileExistsError('请为本次场景分析指定独立输出目录')
     options = dict(seams=seams, progress=progress, cancel_event=cancel_event)
-    compare = None
     with (root / 'calls.jsonl').open('x', encoding='utf-8') as log, ExitStack() as stack:
-        if mode == 'wemm':
-            from .scene_pairs import PairPanels
-
-            panels = PairPanels(video, ranges, lambda: _check(cancel_event))
-            client = runtime
-            if client is None:
-                from .wemm_runtime import WeMMRuntime
-                owner = WeMMRuntime(root, cancel_event=cancel_event)
-                client = stack.enter_context(owner)
-            # 只认显式提供的方法，不能让动态属性代理凭空生成一个比较接口。
-            if 'compare_pair' in dir(client) and callable(client.compare_pair):
-                pair_log = stack.enter_context((root / 'pairs.jsonl').open('x', encoding='utf-8'))
-                stack.callback(panels.clear)
-                compare = _PairCallback(client, panels, pair_log)
-                options['compare'] = compare
-            elif runtime is None and (client is owner or 'compare' in signature(run_scene).parameters):
-                # 生产运行时返回自身。仅旧引擎搭配上下文注入的独立旧客户端可沿用旧协议。
-                raise RuntimeError('WeMM 运行时缺少 compare_pair 片对比较能力')
-        else:
-            client = cloud
-            if isinstance(client, BoundSceneCloud):
-                client.connect(stack, cancel_event)
-            elif client is None or _is_highlight_agent(client):
-                client = _SceneCloud(root, cancel_event, client)
-
-        count = 0
-        failed = False
-        batch_method = _batch_method(client) if mode == 'wemm' and wemm_batch is True else None
-
-        def request_row(prompt, ids, stage, max_new_tokens):
-            if compare is not None and compare.failed:
-                raise RuntimeError('片对比较已失败，不能继续')
-            if (type(stage) is not int or stage not in (1, 2, 3)
-                    or type(max_new_tokens) is not int or not 1 <= max_new_tokens <= 2048
-                    or not isinstance(prompt, str) or not prompt.strip() or _private_text(prompt)
-                    or any(type(i) is not int or i not in by_id for i in ids)
-                    or len(set(ids)) != len(ids) or len(ids) > _BATCH
-                    or (stage == 2 and len(ids) != 1) or (stage == 3 and ids)):
-                raise ValueError('无效的场景模型请求')
-            return dict(mode=mode, stage=stage, ids=list(ids), ranges=[_bounds(by_id[i]) for i in ids],
-                        prompt=_prompt(prompt, ids, stage, mode), max_new_tokens=max_new_tokens,
-                        source_pts=[], answer='', stats={})
-
-        def invoke(rows):
-            nonlocal count, failed
-            started = time.monotonic()
-            declined = False
-            try:
-                _check(cancel_event)
-                if len(rows) == 2:
-                    answers = _invoke_batch(batch_method, video, rows, cancel_event)
-                    declined = answers is None
-                    return answers
-                row, = rows
-                selected = [by_id[i] for i in row['ids']]
-                with tempfile.TemporaryDirectory(dir=root) as tmp:
-                    return _invoke(client, video, selected, row, Path(tmp),
-                                   f"scene_{row['stage']}_{count+1:04d}", cancel_event)
-            except BaseException as exc:
-                failed = True
-                for row in rows:
-                    row['error'] = type(exc).__name__
-                raise
-            finally:
-                if not declined:  # 预检未执行推理；随后两次逐条调用各自记账。
-                    count += len(rows)
-                    elapsed = (time.monotonic() - started) / len(rows)
-                    for row in rows:
-                        row['elapsed_s'] = elapsed
-                        log.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + '\n')
-                    log.flush()
-
-        def ask(prompt, *, ids, stage, max_new_tokens):
-            return invoke([request_row(prompt, ids, stage, max_new_tokens)])
-
-        def ask_batch(prompts, *, ids, max_new_tokens):
-            if (len(prompts) != 2 or len(ids) != 2 or ids[0] == ids[1]
-                    or max_new_tokens not in (192, 256)):
-                raise ValueError('仅支持两个不同原片的同阶段观察或匹配')
-            return invoke([request_row(prompt, [idx], 2, max_new_tokens)
-                           for prompt, idx in zip(prompts, ids, strict=True)])
-
-        if batch_method is not None:
-            options['ask_batch'] = ask_batch
-
-        result = run_scene(clips, ask, **options)
-        if failed or (compare is not None and compare.failed):
-            raise RuntimeError('存在失败的场景模型调用，不能提交结果')
+        client, compare = _resolve_scene_client(stack, mode, runtime, cloud, video, ranges, root, cancel_event, run_scene)
+        result = _run_logged_scene(clips, by_id, video, root, client, compare, log, mode, wemm_batch, options, run_scene)
     _check(cancel_event)
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         pending = Path(tmp) / output.name

@@ -7,11 +7,11 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import urllib.request
 
 from packaging.requirements import Requirement
 from packaging.tags import compatible_tags, cpython_tags, mac_platforms
 from packaging.utils import parse_wheel_filename
-from portable_ffmpeg import Architectures, OperatingSystems, core
 
 from highlight_agent import bootstrap, editor_wheels, entrypoints, media_tools
 
@@ -22,19 +22,20 @@ class AppleEditorTest(unittest.TestCase):
         self.machine = self.enterContext(patch.object(platform, 'machine', return_value='arm64'))
         self.mac = self.enterContext(patch.object(platform, 'mac_ver', return_value=('15.0', (), 'arm64')))
 
-    def test_native_architecture_and_minimum(self):
-        self.assertEqual(media_tools.media_platform(), 'osx-arm64')
+    def test_editor_selects_arm_payload_even_when_version_is_unavailable(self):
+        self.assertEqual(media_tools.editor_payload(), 'osx-arm64')
         self.machine.return_value = 'ARM64'
-        self.mac.return_value = ('26.1.0', (), 'arm64')
-        self.assertEqual(media_tools.media_platform(), 'osx-arm64')
-        with patch.object(entrypoints, 'data_root') as root:
-            for version in ('14.7.1', '', '15.0beta', None):
+        with patch.object(entrypoints, 'data_root', side_effect=FileNotFoundError):
+            for version in ('10.16', '14.7.1', '26.1.0', '', '15.0beta', None):
                 self.mac.return_value = (version, (), 'arm64')
-                with self.subTest(version=version), self.assertRaisesRegex(media_tools.StartupError, 'macOS 15'):
-                    entrypoints._prepare_data()
-            root.assert_not_called()
+                with self.subTest(version=version):
+                    self.assertEqual(media_tools.editor_payload(), 'osx-arm64')
+                    with self.assertRaisesRegex(media_tools.StartupError, 'HIGHLIGHT_HOME'):
+                        entrypoints._prepare_data()
+            self.mac.assert_not_called()
 
-    def test_compatibility_probe_respects_architecture(self):
+    def test_locked_installer_compatibility_probe_respects_architecture(self):
+        self.enterContext(patch.object(sys, 'version_info', (3, 12, 0)))
         self.mac.return_value = ('10.16', (), '')
         with patch.object(subprocess, 'run') as run:
             self.machine.return_value = 'x86_64'
@@ -48,13 +49,15 @@ class AppleEditorTest(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs['env'], {'SYSTEM_VERSION_COMPAT': '0'})
             self.assertEqual(run.call_count, 3)
 
+    @unittest.skipUnless(media_tools.editor_payload(), 'requires portable-ffmpeg dependency')
     def test_manifest_and_cache_id(self):
+        from portable_ffmpeg import Architectures, OperatingSystems, core
         config = core.DOWNLOAD_URLS[OperatingSystems.OSX][Architectures.ARM64]
         self.assertEqual(media_tools._PAYLOADS['osx-arm64'],
                          (config.cache_id, config.sha256, config.binary_sha256))
         self.assertNotEqual(config.cache_id, media_tools._PAYLOADS['osx'][0])
 
-    @unittest.skipUnless(os.name == 'posix', 'POSIX extraction and cache guard')
+    @unittest.skipUnless(os.name == 'posix' and media_tools.editor_payload(), 'POSIX extraction and cache guard')
     def test_bad_archive_never_uses_intel_or_network(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -62,9 +65,9 @@ class AppleEditorTest(unittest.TestCase):
             intel = root / ('osx-amd64-' + media_tools._PAYLOADS['osx'][0])
             intel.mkdir()
             with patch.object(media_tools.resources, 'files', return_value=root), \
-                    patch('urllib.request.urlopen', side_effect=AssertionError('unexpected download')), \
+                    patch.object(urllib.request, 'urlopen', side_effect=AssertionError('unexpected download')), \
                     self.assertRaisesRegex(media_tools.StartupError, 'portable-ffmpeg-full'):
-                media_tools._verified_dir(root)
+                media_tools._verified_dir(root, media_tools.editor_payload())
             self.assertTrue(intel.is_dir())
 
     def test_lock_matches_target_and_direct_requirements(self):

@@ -428,8 +428,7 @@ def _event_range(rows, run, available):
     return None
 
 
-def auto_edit(rows, thumbs, scores, *, count=None, budget=None):
-    """只合并有模型支持的真实相接区间。没有可辨别证据时返回空方案供上层明示失败。"""
+def _grade_event_candidates(rows, scores):
     n = len(rows)
     yes = sum(s > 0 for s in scores)
     # 时间序列与局部放大是两种问题，不拿放大图的 A 偏置给完整动作定门槛。
@@ -461,9 +460,10 @@ def auto_edit(rows, thumbs, scores, *, count=None, budget=None):
         row.update(group=group, raw=raw, vote=vote, confidence=.5 + .5 * math.tanh(abs(raw) / 2),
                    rank=(sum(s < raw for s in scores) + .5 * scores.count(raw)) / n,
                    combined=raw - band['peak'], selection='rejected' if raw <= 0 else 'weak', **band)
-    if 'error' in info:
-        return [], info
+    return layouts, info
 
+
+def _rank_distinct_events(rows, scores, layouts, thumbs, info):
     runs = []
     for i in sorted(_supported(rows, scores)):
         if not runs or rows[runs[-1][-1]]['end'] != rows[i]['start']:
@@ -513,7 +513,15 @@ def auto_edit(rows, thumbs, scores, *, count=None, budget=None):
         kept.append(run)
         for i in run:
             rows[i].update(selection='peak' if i in peaks else 'support', order=len(kept))
+    return kept
 
+
+def auto_edit(rows, thumbs, scores, *, count=None, budget=None):
+    """只合并有模型支持的真实相接区间。没有可辨别证据时返回空方案供上层明示失败。"""
+    layouts, info = _grade_event_candidates(rows, scores)
+    if 'error' in info:
+        return [], info
+    kept = _rank_distinct_events(rows, scores, layouts, thumbs, info)
     # kept 已按模型证据从强到弱排序。在去重之后才限量，不扩展到未入选的邻窗。
     edl = []
     for run in kept:

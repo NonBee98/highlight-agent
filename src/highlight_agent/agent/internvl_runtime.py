@@ -18,8 +18,7 @@ _PNG = b'\x89PNG\r\n\x1a\n'
 
 
 def _gpu_stats(data):
-    keys = ('budget_mib', 'peak_allocated_mib', 'peak_reserved_mib', 'free_after_mib')
-    if any(type(data.get(k)) is not int or data[k] < 0 for k in keys):
+    if not shared._valid_cuda_stats(data, 5 << 30):
         raise RuntimeError(f'本地 {INTERNVL} 显存统计无效')
     return data
 
@@ -46,17 +45,23 @@ class _InternVLRuntime(shared.WeMMRuntime):
         super().__init__(run_dir, cancel_event)
         self._worker = _WORKER
 
+    def _accept_ready(self, ready, mask):
+        self._cuda_window(_gpu_stats(ready))
+        super()._accept_ready(ready, mask)
+
     def _image_request(self, png, prompt, *, deadline=None, **fields):
         self._check()
         request = dict(png=base64.b64encode(png).decode('ascii'), prompt=prompt, **fields)
-        return self._exchange(request, shared._ASK_TIMEOUT if deadline is None else _remaining(deadline))
+        reply = self._exchange(request, shared._ASK_TIMEOUT if deadline is None else _remaining(deadline))
+        self._cuda_window(_gpu_stats(reply['stats']))
+        return reply
 
     def score(self, png, *, auto=False):
         with self._lock:
             reply = self._image_request(png, PAIR_PROMPT if auto else MANUAL_PAIR_PROMPT)
             if not math.isfinite(reply['score']):
                 raise RuntimeError(f'本地 {INTERNVL} 返回非有限分数')
-            self.last_stats = _gpu_stats(reply['stats'])
+            self.last_stats = reply['stats']
             return reply['score']
 
     def finish(self):
@@ -85,7 +90,7 @@ class _ClipRuntime(_InternVLRuntime):
             reply = self._image_request(png, prompt, deadline=deadline, op='describe_clip', **fields)
             if set(reply) != {'text', 'stats'}:
                 raise RuntimeError(f'本地 {INTERNVL} 切片评估响应无效')
-            self.last_stats = _gpu_stats(reply['stats'])
+            self.last_stats = reply['stats']
             return clip_text(reply['text'])
 
 
@@ -93,7 +98,6 @@ def run_clip_session(png, run_dir, evaluate, cancel_event=None):
     """只取一次租约、加载一次模型；所有提问共享原有生成时限。"""
     check_clip_session(png, evaluate)
     with _ClipRuntime(run_dir, cancel_event) as rt:
-        _gpu_stats(rt.info)
         deadline = time.monotonic() + shared._ASK_TIMEOUT
 
         def check():
@@ -129,7 +133,7 @@ def score_pairs(pairs, run_dir, cancel_event=None, *, auto=False) -> list[float]
                  budget_mib=None, peak_allocated_mib=None, peak_reserved_mib=None)
     try:
         with rt:
-            stats.update(_gpu_stats(rt.info))
+            stats.update(rt.info)
             stats['min_budget_mib'] = stats['budget_mib']
             for png in pairs:
                 scores.append(rt.score(png, auto=auto))

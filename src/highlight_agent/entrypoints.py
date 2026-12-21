@@ -5,12 +5,13 @@ from pathlib import Path
 import runpy
 import sys
 
-from .media_tools import StartupError, media_path, media_platform, private_dir
+from .media_tools import StartupError, media_path, private_dir
 from .paths import data_root
 
 
 def _prepare_data() -> Path:
-    media_platform()  # Reject unsupported hosts before creating any directories.
+    if sys.version_info[:2] < (3, 11):
+        raise StartupError('编辑器需要 Python 3.11 或更高版本。')
     try:
         root = data_root()
         if sys.platform in ('win32', 'darwin'):
@@ -36,7 +37,7 @@ def _prepare_data() -> Path:
             raise StartupError('请将 HIGHLIGHT_HOME 指向安装目录外、不含符号链接和冒号的私有目录。')
         for directory in (root, root / 'assets', root / 'runs'):
             private_dir(directory)
-        if sys.platform == 'darwin' or (sys.platform == 'linux' and 'HIGHLIGHT_WEMM_PYTHON' not in os.environ):
+        if sys.platform != 'linux' or 'HIGHLIGHT_WEMM_PYTHON' not in os.environ:
             # Fresh pip installs keep model data and GPU leases under one root.
             # Existing external WSL workers retain their original paths.
             os.environ.setdefault('HIGHLIGHT_RUNTIME_ROOT', str(root))
@@ -85,13 +86,16 @@ def gui() -> int:
     try:
         with media_path(_prepare_data()):
             os.environ.setdefault('GRADIO_ANALYTICS_ENABLED', 'False')
-            # Only a validated GUI launch starts the installer. Importing app,
-            # --help and CLI probes must stay offline and side-effect free.
+            # Check optional AI only after the data and media security checks.
             from . import runtime_setup
             runtime_setup.use_console(sys.stderr)
             try:
-                runtime_setup.start()
-                runpy.run_module('highlight_agent.app', init_globals={'_LISTEN_PORT': port}, run_name='__main__')
+                try:
+                    runtime_setup.start()
+                except (ImportError, OSError, RuntimeError, ValueError, StartupError):
+                    print('本地 AI 运行库检查失败，仍可手工剪辑。', file=sys.stderr)
+                runpy.run_module('highlight_agent.app', init_globals={'_LISTEN_PORT': port},
+                                 run_name='__main__', alter_sys=True)
             finally:
                 runtime_setup.use_console(None)
     except StartupError as exc:

@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 def _fixture():
@@ -74,6 +74,127 @@ if __package__:
 else:
     import test_win_pool as fixture
 from highlight_agent.agent import acceleration as accel, wemm_runtime as rt
+
+
+class CUDABudgetTests(unittest.TestCase):
+    def setUp(self):
+        from highlight_agent.agent import wemm_worker as worker
+        self.worker = worker
+        self.cuda = cuda = Mock()
+        cuda.get_per_process_memory_fraction.side_effect = lambda _: cuda.set_per_process_memory_fraction.call_args.args[0]
+        self.budget = worker._Budget(cuda)
+
+    def measure(self, total, free, own):
+        self.cuda.mem_get_info.return_value = (free << 20, total << 20)
+        self.cuda.memory_reserved.return_value = self.cuda.max_memory_reserved.return_value = own << 20
+        self.cuda.max_memory_allocated.return_value = (own - 10) << 20
+
+    def receipt(self):
+        self.budget.begin()
+        stats = dict(device='cuda:0', dtype='torch.bfloat16', **self.budget.stats())
+        rt._device_stats(stats, 'cuda')
+        return stats
+
+    def test_small_card_and_invalid_receipts(self):
+        self.measure(8192, 7808, 0)
+        self.budget.begin()
+        self.measure(8192, 1152, 6656)  # own pool isn't free, but still part of the same allowance
+        stats = self.receipt()
+        self.assertEqual(stats['budget_mib'], 7808 - 512)
+        self.assertGreater(stats['allocator_fraction'], .8)
+        for key, value in [('free_before_mib', 200), ('free_after_mib', 8193), ('free_after_mib', 0),
+                           ('reserved_before_mib', True), ('reserved_before_mib', 7000), ('budget_mib', 8100),
+                           ('allocator_fraction', float('nan')), ('allocator_fraction', .25),
+                           ('peak_reserved_mib', stats['budget_mib'] + 2), ('peak_allocated_mib', 0)]:
+            with self.subTest(key=key, value=value), self.assertRaises(RuntimeError):
+                rt._device_stats(dict(stats, **{key: value}), 'cuda')
+
+    def test_pressure_only_narrows_even_after_recovery(self):
+        self.measure(49152, 35000, 6900)
+        initial = self.receipt()
+        self.assertGreater(initial['budget_mib'], 10 * 1024)
+        self.measure(49152, 2500, 6900)
+        narrow = self.receipt()
+        self.assertLess(narrow['budget_mib'], initial['budget_mib'])
+        self.measure(49152, 35000, 6900)
+        self.assertEqual(self.receipt()['budget_mib'], narrow['budget_mib'])
+        client = rt.WeMMRuntime(Path.cwd())
+        client._cuda_window(initial)
+        client._cuda_window(narrow)
+        for bad in (initial, dict(narrow, total_mib=50000)):
+            with self.assertRaises(RuntimeError):
+                client._cuda_window(bad)
+        self.measure(49152, 100, 6900)
+        with self.assertRaises(self.worker._CudaUnavailable):
+            self.budget.begin()
+
+    def test_bad_samples_and_allocator_readback(self):
+        for total, free, own in [(0, 0, 0), (24000, -1, 0), (24000, 20000, 6000), (8000, 9000, 0)]:
+            self.measure(total, free, own)
+            with self.assertRaises(RuntimeError):
+                self.budget.begin()
+        self.cuda.set_per_process_memory_fraction.assert_not_called()
+        self.measure(24000, 17000, 0)
+        self.cuda.get_per_process_memory_fraction.side_effect = None
+        self.cuda.get_per_process_memory_fraction.return_value = .01
+        with self.assertRaises(RuntimeError):
+            self.budget.begin()
+
+    def test_internvl_does_not_inherit_wemm_weight_floor(self):
+        from highlight_agent.agent import internvl_runtime as intern
+        self.measure(6144, 5600, 0)
+        with self.assertRaises(self.worker._CudaUnavailable):
+            self.budget.begin()
+        budget = self.worker._Budget(self.cuda, minimum=5 << 30)
+        budget.begin()
+        self.measure(6144, 1000, 4600)
+        stats = budget.stats()
+        self.assertEqual(intern._gpu_stats(stats), stats)
+        with self.assertRaises(RuntimeError):
+            intern._gpu_stats(dict(stats, peak_reserved_mib=5600))
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Qwen uses the Linux llama-server runtime')
+    def test_qwen_full_offload_and_guard(self):
+        from highlight_agent.agent import qwen_runtime as qwen
+        mask = 'GPU-12345678-0000-0000-0000-000000000001'
+        with patch.object(qwen.subprocess, 'run') as run:
+            def sample(gpu, total, free, identity=mask):
+                run.return_value.stdout = f'{identity}, {total}, {free}'
+                qwen._sample({'CUDA_VISIBLE_DEVICES': mask}, gpu)
+
+            with self.assertRaises(qwen._GPUUnavailable):
+                sample(dict(required_mib=4000), 32768, 3100)
+            for total, free in ((6144, 5600), (49152, 40000)):
+                gpu = dict(required_mib=4000)
+                sample(gpu, total, free)
+                self.assertTrue(4000 <= gpu['budget_mib'] < free)
+                sample(gpu, total, free - 4000)
+                self.assertEqual(gpu['peak_delta_mib'], 4000)
+                with self.assertRaises(RuntimeError):
+                    sample(gpu, total, free, mask[:-1] + '2')
+                with self.assertRaises(RuntimeError):
+                    sample(gpu, total + 1, free)
+                with self.assertRaises(RuntimeError):
+                    sample(gpu, total, free - gpu['budget_mib'] - 1)
+            self.assertGreater(gpu['budget_mib'], 10 * 1024)
+
+    @unittest.skipUnless(sys.platform in ('win32', 'linux'), 'CUDA selection')
+    def test_only_auto_may_try_cpu_before_question(self):
+        mask = 'GPU-12345678-0000-0000-0000-000000000001'
+        card = accel.Device(accel._key('cuda', mask), 'Test', 'cuda', 1, mask)
+        for choice in (card.key, 'auto'):
+            event = threading.Event()
+            client = rt.WeMMRuntime(Path.cwd(), event)
+            with patch.object(accel, 'inventory', return_value=(card,)), patch.object(rt, '_WINDOWS', False), \
+                    patch.object(client, '_start', side_effect=[rt._CudaUnavailable('busy'), None]) as start:
+                accel.bind(event, choice)
+                if choice == 'auto':
+                    client._start_wemm()
+                    self.assertEqual([c.args[0] for c in start.call_args_list], [mask, ''])
+                else:
+                    with self.assertRaises(accel.DeviceError):
+                        client._start_wemm()
+                    start.assert_called_once_with(mask)
 
 
 @unittest.skipUnless(sys.platform == 'win32', 'Windows isolated transport fixture')
@@ -244,7 +365,8 @@ class BatchRuntimeTests(unittest.TestCase):
                    {'rows': [good[0], {'text': 'missing'}]}]
         for key, value in (('batch_index', True), ('batch_size', 3), ('pts', [0., .1, .2, .3]),
                            ('input_tokens', 0), ('elapsed_s', float('nan')), ('output_tokens', 193),
-                           ('peak_reserved_mib', 9000), ('device', 'cpu'), ('dtype', 'torch.float16'),
+                           ('peak_reserved_mib', good[0]['stats']['budget_mib'] + 2), ('device', 'cpu'),
+                           ('free_after_mib', good[0]['stats']['free_after_mib'] - 1), ('dtype', 'torch.float16'),
                            ('has_audio', 0), ('skip_reason', 'digital_silence')):
             rows = deepcopy(good)
             rows[1]['stats'][key] = value

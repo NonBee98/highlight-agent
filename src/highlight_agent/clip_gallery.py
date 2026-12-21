@@ -101,7 +101,7 @@ GALLERY_JS = r"""
       if (!active) return;
       release(active);
       if (active.observer) active.observer.disconnect();
-      active.grid.onclick = null;
+      active.grid.onclick = active.grid.oncontextmenu = null;
       active.items.forEach(discard);
       active = null;
     }
@@ -341,12 +341,25 @@ GALLERY_JS = r"""
                       frames:new Set(), items:[], failures:0};
       }
       if (g.grid !== grid) {
-        if (g.grid) g.grid.onclick = null;
+        if (g.grid) g.grid.onclick = g.grid.oncontextmenu = null;
         g.grid = grid;
         g.items.forEach(item => grid.appendChild(item.button));
         grid.scrollTop = g.top || 0;
         q('#clip_gallery .gallery-count').textContent = g.items.length + ' 段';
         grid.onclick = event => jump(g, event);
+        grid.oncontextmenu = function (event) {
+          var b = event.target.closest('.gallery-item');
+          if (!b || !live(g) || drag || wrap() !== g.w) return;
+          var i = Number(b.dataset.idx), item = g.items[i];
+          if (!item || item.button !== b || !currentClip(g, item)) return;
+          var hit = inspectorTarget(g.w, i);
+          if (!hit || hit.block !== item.block) return;
+          event.preventDefault(); event.stopPropagation();
+          g.v.pause();
+          hideMenu();
+          mountMenu(event.clientX, event.clientY, infoOption);
+          bindInspector(menuEl, hit);
+        };
       }
       g.v = v; g.confirmed = confirmed;
       if (g.w !== w) { watch(g, w); g.dirty = true; }

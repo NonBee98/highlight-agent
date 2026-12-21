@@ -34,6 +34,7 @@ class Client(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.event = threading.Event()
         self.client = rt.WeMMRuntime(root, self.event)
+        self.enterContext(patch.object(shared, '_mps_physical_bytes', return_value=256 << 30))
         self.enterContext(patch.multiple(rt, _WINDOWS=False, _NATIVE=True, _ROOT=str(root), _CACHE=root / 'runtime',
                                          _PYTHON=Path(sys.executable), sys=NS(platform='darwin')))
         self.enterContext(patch.object(platform, 'machine', return_value='arm64'))
@@ -130,12 +131,15 @@ class Client(unittest.TestCase):
 
     def test_oom_after_progress_restarts_only_the_failed_question_on_the_same_gpu(self):
         accel.bind(self.event, _CARD.key)
+        fresh = _ready()
+        fresh['ready']['mps_limit_bytes'] = 16 << 30
         self.replies(_ready(), dict(text='first', stats=_MPS), dict(device_error='mps', error='mps_memory'),
-                     _ready(), dict(text='second', stats=_MPS))
+                     fresh, dict(text='second', stats=dict(_MPS, mps_limit_bytes=16 << 30)))
         with self.client as client:
             current = client._proc
             self.assertEqual(client.ask('first'), 'first')
             self.assertEqual(client.ask('second'), 'second')
+            self.assertEqual(client.info['mps_limit_bytes'], 16 << 30)
             current.wait.assert_called_once()
             self.assertIsNot(current, client._proc)
             self.assertEqual(self.modes(), ['mps', 'mps'])
@@ -203,8 +207,8 @@ class Client(unittest.TestCase):
         self.assertEqual(self.modes(), ['mps'])
 
     def test_same_allocation_limit_for_every_question(self):
-        self.replies(_ready(), dict(text='invalid', stats=dict(_MPS, mps_limit_bytes=7_900_000_000)))
-        with self.assertRaisesRegex(RuntimeError, '预算'):
+        self.replies(_ready(), dict(text='invalid', stats=dict(_MPS, mps_limit_bytes=12 << 30)))
+        with self.assertRaisesRegex(RuntimeError, '预算发生变化'):
             with self.client as client:
                 client.ask('question')
         self.assertEqual(self.modes(), ['mps'])
@@ -232,11 +236,17 @@ class Client(unittest.TestCase):
         self.assertEqual(self.modes(), ['mps'])
 
     def test_reject_false_metrics(self):
-        for limit in (7_000_000_000, 8_000_000_000, 8_000_000_001, 9_000_000_000):
-            rt._device_stats(dict(_MPS, mps_allocated_bytes=limit - 1, mps_limit_bytes=limit), 'mps')
+        for limit in (7_000_000_000, 9_000_000_001, 12 << 30, 128 << 30):
+            stats = dict(_MPS, mps_allocated_bytes=limit - 1, mps_driver_bytes=limit * 9 // 8 - 1,
+                         mps_limit_bytes=limit)
+            rt._device_stats(stats, 'mps')
+            with self.assertRaises(RuntimeError):
+                rt._device_stats(dict(stats, mps_driver_bytes=limit * 9 // 8), 'mps')
         for k, v in [('device', 'cpu'), ('device', 'mps:1'), ('dtype', 'torch.float16'),
-                     ('peak_reserved_mib', 0), ('mps_driver_bytes', True), ('mps_allocated_bytes', -1),
-                     ('mps_driver_bytes', 10_000_000_000), ('mps_limit_bytes', 9_000_000_001),
+                     ('peak_reserved_mib', 0), ('reserved_before_mib', 0), ('peak_rss_mib', 0),
+                     ('mps_driver_bytes', True), ('mps_allocated_bytes', -1),
+                     ('mps_driver_bytes', 1 << 64), ('mps_limit_bytes', 256 << 30),
+                     ('mps_limit_bytes', 1 << 64), ('mps_limit_bytes', 12e9), ('mps_limit_bytes', True),
                      ('mps_allocated_bytes', 9_000_000_000), ('mps_limit_bytes', 6_999_999_999),
                      ('mps_driver_bytes', 10), ('mps_limit_bytes', 123)]:
             with self.subTest(k=k, v=v), self.assertRaises(RuntimeError):
@@ -347,6 +357,7 @@ class Worker(unittest.TestCase):
 
     def setUp(self):
         self.root = Path.cwd()
+        self.enterContext(patch.object(shared, '_mps_physical_bytes', return_value=24 << 30))
         self.args = NS(argv=['worker', '42', 'mps'], flags=NS(isolated=True, dont_write_bytecode=True),
                        platform='darwin', stdin=StringIO(), stderr=StringIO())
         self.machine = self.enterContext(patch.object(platform, 'machine', return_value='arm64'))
@@ -537,10 +548,12 @@ class Worker(unittest.TestCase):
         for op in ('conv3d', 'conv1d', 'unfold', 'scaled_dot_product_attention'):
             setattr(ops, op, lambda *a, **kw: NS(device='mps:0', dtype=t.bfloat16))
         t.isfinite.return_value.all.return_value.item.return_value = True
-        with patch.multiple(shared, sys=NS(platform='darwin'), _mps_limit=0, available_ram=lambda: 16 << 30), \
+        ram = NS(total=24 << 30, available=16 << 30)
+        with patch.multiple(shared, sys=NS(platform='darwin'), _mps_limit=0), \
+                patch.dict(sys.modules, psutil=NS(virtual_memory=lambda: ram)), \
                 patch.object(worker, '_shared', vars(shared)), patch.dict(shared.os.environ, PYTORCH_ENABLE_MPS_FALLBACK='0'):
             budget = worker._MpsBudget(t)
-            self.assertEqual(budget.stats()['mps_limit_bytes'], 9_000_000_000)
+            self.assertEqual(budget.stats()['mps_limit_bytes'], 11_453_246_122)
             budget.begin()
 
     def test_lease_timeout_not_an_isolation_error(self):

@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, Mock, call, patch
 
 
 class WarmUITest(unittest.TestCase):
+    """非原生桌面预读；Windows 设备和真实绑定另见 test_win_warm_ui。"""
     @classmethod
     def setUpClass(cls):
         home = cls.enterClassContext(tempfile.TemporaryDirectory())
@@ -21,6 +22,9 @@ class WarmUITest(unittest.TestCase):
         with patch("highlight_agent.agent.device_ui.panel", return_value=(None,) * 3), \
                 patch("gradio.mount_gradio_app"):
             from highlight_agent import app as ui
+        cls.enterClassContext(patch.object(ui, '_NATIVE_DESKTOP', False))
+        cls.enterClassContext(patch.object(ui, '_WIN_WARM', False))
+        cls.enterClassContext(patch.object(ui, 'native_ai_issue', return_value=None))
         cls.ui = ui
         cls.events = {f.name: f for f in ui.app.fns.values()}
 

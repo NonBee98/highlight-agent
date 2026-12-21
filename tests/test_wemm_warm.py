@@ -74,8 +74,8 @@ def _fixture():
 
     def budget(torch):
         assert torch.cuda.is_available() and torch._C._cuda_getDeviceCount() == 1
-        stats = dict(total_mib=19000, budget_mib=7600, allocator_fraction=.4, free_before_mib=17000,
-                     free_after_mib=10000, peak_allocated_mib=6000, peak_reserved_mib=7000)
+        stats = dict(total_mib=19000, budget_mib=7600, allocator_fraction=.4, reserved_before_mib=0,
+                     free_before_mib=17000, free_after_mib=10000, peak_allocated_mib=6000, peak_reserved_mib=7000)
         return SimpleNamespace(stats=stats.copy, begin=lambda: None)
 
     class Auto:

@@ -1,5 +1,6 @@
 """Simulated Apple Silicon self-test. No device, torch, installer or media required."""
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
+import ctypes
 import io
 import os
 from pathlib import Path
@@ -54,7 +55,16 @@ class MacCheckTest(unittest.TestCase):
         self.enterContext(patch.object(bootstrap, '_active_home', return_value=self.home))
         self.verified = self.enterContext(patch.object(bootstrap, '_verified_mode', return_value='cpu'))
         self.run = self.enterContext(patch.object(subprocess, 'run', side_effect=self.child))
-        self.reply = b'MPS1 4096 8192 8000000000\n'
+        self.reply = b'MPS1 4096 8192 10404473514\n'
+        self.capacity = 24 << 30
+
+        def sysctl(name, value, size, new, length):
+            self.assertEqual(name, b'hw.memsize')
+            self.assertEqual(size._obj.value, ctypes.sizeof(ctypes.c_uint64))
+            value._obj.value = self.capacity
+            return 0
+
+        self.enterContext(patch.object(ctypes, 'CDLL')).return_value.sysctlbyname.side_effect = sysctl
         self.status = 0
         self.frames = 12
         self.audio = b'\x01\x02' * 24000
@@ -151,7 +161,7 @@ class MacCheckTest(unittest.TestCase):
         self.assertIn('取消', self.invoke([], 130))
 
     def test_ai_managed_slot_isolated_and_budgeted(self):
-        self.assertIn('8000000000', self.invoke(['--ai'], 0))
+        self.assertIn('10404473514', self.invoke(['--ai'], 0))
         self.verified.assert_called_once_with(self.home)
         cmd, kwargs = self.run.call_args.args[0], self.run.call_args.kwargs
         self.assertEqual(Path(cmd[0]), paths._wemm_at(self.home))
@@ -163,7 +173,9 @@ class MacCheckTest(unittest.TestCase):
         self.assertIn('独占锁', self.invoke(['--ai'], 1))
         self.status = 0
         for reply in (b'', b'private', b'MPS1 0 0 0\n', b'MPS1 1 2 3\n', b'MPS1 4096 8192 1\n',
-                      b'MPS1 1 2 11000000000\n', b'MPS1 1 10000000001 8000000000\n'):
+                      b'MPS1 1 2 110000000000\n', b'MPS1 1 10000000001 8000000000\n',
+                      b'MPS1 2 1 11000000000\n', b'MPS1 1 2 18446744073709551615\n',
+                      b'MPS1 1 2 011000000000\n'):
             with self.subTest(reply=reply):
                 self.reply = reply
                 self.assertIn('MPS', self.invoke(['--ai'], 1))
@@ -181,7 +193,8 @@ class MacCheckTest(unittest.TestCase):
     def test_wemm_managed_only_and_separate_receipt(self):
         device = SimpleNamespace(kind='mps', name='Apple M5 private', index=0, uuid='')
         candidates = Mock(return_value=[device])
-        self.enterContext(patch.object(runpy, 'run_path', return_value={'candidates': candidates}))
+        native = runpy.run_path(str(mac_check._AGENT / 'native_runtime.py'))
+        self.enterContext(patch.object(runpy, 'run_path', return_value=dict(native, candidates=candidates)))
         self.reply = b'WEMM1 4096 8192 7000000000\n'
         text = self.invoke(['--wemm'], 0)
         for word in ('BF16', '设备名', '统一内存', '7000000000', '未加载模型'):
@@ -212,13 +225,17 @@ class MacCheckTest(unittest.TestCase):
         self.assertIn('候选', self.invoke(['--wemm'], 1))
         self.assertFalse(any('-IB' in c.args[0] for c in self.run.call_args_list))
 
-    def test_only_wemm_accepts_higher_mps_bounds(self):
+    def test_both_modes_accept_large_mps_budgets_with_dynamic_guards(self):
         device = SimpleNamespace(kind='mps', name='Apple M5', index=0, uuid='')
-        self.enterContext(patch.object(runpy, 'run_path', return_value={'candidates': lambda **kw: [device]}))
-        for mode, prefix, cap, guard in [('--wemm', 'WEMM1', 9_000_000_000, 10_000_000_000),
-                                         ('--ai', 'MPS1', 8_000_000_000, 9_000_000_000)]:
+        native = runpy.run_path(str(mac_check._AGENT / 'native_runtime.py'))
+        self.enterContext(patch.object(runpy, 'run_path', return_value=dict(native, candidates=lambda **kw: [device])))
+        self.capacity = 256 << 30
+        cap = self.capacity * 4 // 5
+        guard = cap * 9 // 8
+        for mode, prefix in [('--wemm', 'WEMM1'), ('--ai', 'MPS1')]:
             for allocated, driver, limit, rc in [(cap - 1, guard - 1, cap, 0), (1, guard, cap, 1),
-                                                  (1, guard - 1, cap + 1, 1), (cap, guard - 1, cap, 1)]:
+                                                  (1, guard - 1, cap + 1, 1), (cap, guard - 1, cap, 1),
+                                                  (1, 2, 2 << 30, int(mode == '--wemm'))]:
                 with self.subTest(mode=mode, allocated=allocated, driver=driver, limit=limit):
                     self.reply = f'{prefix} {allocated} {driver} {limit}\n'.encode()
                     self.invoke([mode], rc)
@@ -237,11 +254,14 @@ class MacCheckTest(unittest.TestCase):
         query = Mock(return_value='{"SPDisplaysDataType":[{"sppci_model":"Apple M5"}]}')
         self.enterContext(patch.dict(accel['_mac_media'].__globals__, _query=query))
         scripts = {'native_runtime.py': native, 'wemm_native.py': sandbox, 'acceleration.py': accel}
+        for name in ('wemm_devices.py', 'wemm_inputs.py', 'wemm_snapshot.py'):
+            scripts[name] = script(name)
         self.enterContext(patch.object(runpy, 'run_path', side_effect=lambda p: scripts[Path(p).name]))
         self.enterContext(patch.object(sys, 'addaudithook'))
         self.enterContext(patch.object(sys, 'flags', Mock(wraps=sys.flags, isolated=1, dont_write_bytecode=1,
                                                           optimize=sys.flags.optimize, verbose=sys.flags.verbose)))
         psutil = Mock()
+        psutil.virtual_memory.return_value.total = self.capacity
         psutil.virtual_memory.return_value.available = 16_000_000_000
         torch = Mock(device=str, bfloat16='torch.bfloat16', inference_mode=nullcontext)
         self.enterContext(patch.dict(sys.modules, torch=torch, psutil=psutil, transformers=None))
@@ -267,8 +287,8 @@ class MacCheckTest(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, status, out.getvalue().encode())
 
         self.run.side_effect = simulate
-        self.assertIn('9000000000', self.invoke(['--wemm'], 0))
-        torch.mps.set_per_process_memory_fraction.assert_called_once_with(9_000_000_000 / 16_000_000_000)
+        self.assertIn('10404473514', self.invoke(['--wemm'], 0))
+        torch.mps.set_per_process_memory_fraction.assert_called_once_with(10_404_473_514 / 16_000_000_000)
         self.assertEqual(trace[:3], ['lease', 'sandbox', 'available'])
         native['acquire_mps'].assert_called_once_with(self.root, os.getpid(), timeout=10)
         for op in probes:
@@ -287,7 +307,7 @@ class MacCheckTest(unittest.TestCase):
         torch.backends.mps.get_name.return_value = 'Apple M5 private'
         self.assertIn('不匹配', self.invoke(['--wemm'], 1))
         torch.backends.mps.get_name.return_value = 'Apple M5'
-        psutil.virtual_memory.return_value.available = (4 << 30) + 6_999_999_999
+        psutil.virtual_memory.return_value.available = (4 << 30) + 7_874_999_999
         self.assertIn('6999999999 字节，至少需要 7 GB', self.invoke(['--wemm'], 1))
         psutil.virtual_memory.return_value.available = 0
         self.assertIn('初始化', self.invoke(['--wemm'], 1))
@@ -303,6 +323,7 @@ class MacCheckTest(unittest.TestCase):
         native['acquire_mps'] = Mock(side_effect=lambda *a, **kw: trace.append('lease') or 5)
         native['check_mps'] = Mock(wraps=native['check_mps'])
         psutil = Mock()
+        psutil.virtual_memory.return_value.total = self.capacity
         psutil.virtual_memory.return_value.available = 16_000_000_000
         torch = Mock()
         torch.backends.mps.is_available.side_effect = lambda: trace.append('available') or True
@@ -331,13 +352,13 @@ class MacCheckTest(unittest.TestCase):
             self.assertIn('available', trace)
             self.assertLess(trace.index('configure'), trace.index('sync'))
             native['acquire_mps'].assert_called_once_with(self.root, 123, timeout=10)
-            torch.mps.set_per_process_memory_fraction.assert_called_once_with(0.5)
+            torch.mps.set_per_process_memory_fraction.assert_called_once_with(10_404_473_514 / 16_000_000_000)
             native['check_mps'].assert_called_once_with(torch)
             torch.tensor.assert_called_once_with([2.0, 3.0], device='mps')
             psutil.virtual_memory.return_value.available = 0
             self.assertNotEqual(mac_check._worker(123), 0)
             psutil.virtual_memory.return_value.available = 16_000_000_000
-            torch.mps.driver_allocated_memory.return_value = 10_000_000_000
+            torch.mps.driver_allocated_memory.return_value = 11_705_032_703
             self.assertNotEqual(mac_check._worker(123), 0)
             torch.mps.driver_allocated_memory.return_value = 8192
             result.item = lambda: 0.0

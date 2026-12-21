@@ -110,7 +110,7 @@ def _wemm_preflight(native, expected):
         try:
             budget.begin()
         except native['MpsUnavailable']:
-            if stats and stats['mps_limit_bytes'] < 7_000_000_000:
+            if stats and stats['mps_limit_bytes'] < native['WEMM_MPS_MIN_BYTES']:
                 print('WEMM_LOW', stats['mps_limit_bytes'])
             return stage
         print('WEMM1', stats['mps_allocated_bytes'], stats['mps_driver_bytes'], stats['mps_limit_bytes'])
@@ -193,17 +193,13 @@ def _ai(root, tmp, *, wemm=False):
     except Exception:
         print('MPS：受管运行库忙、缺失或未通过校验。请关闭编辑器，运行 python -m highlight_agent.bootstrap --auto。')
         return False
+    native = runpy.run_path(str(_AGENT / 'native_runtime.py'))
     prefix = b'WEMM1' if wemm else b'MPS1'
-    receipt = re.fullmatch(prefix + rb' ([0-9]{1,11}) ([0-9]{1,11}) ([0-9]{1,11})\n', result.stdout)
+    receipt = re.fullmatch(prefix + rb' ([1-9][0-9]{0,15})' * 3 + rb'\n', result.stdout)
     if result.returncode == 0 and receipt:
         allocated, driver, limit = map(int, receipt.groups())
-        # Mirror native_runtime's bounds. Probe tensors are live at measurement.
-        cap, guard = (9_000_000_000, 10_000_000_000) if wemm else (8_000_000_000, 9_000_000_000)
-        if 0 < allocated < limit and (1 << 30) <= limit <= cap and 0 < driver < guard:
+        if native['valid_mps_usage'](allocated, driver, limit, wemm=wemm):
             if wemm:
-                if allocated > driver or limit < 7_000_000_000:
-                    print('WeMM：MPS 统一内存数据或预算无效。')
-                    return False
                 print('WeMM：MPS 初始化通过。\nWeMM：BF16 算子通过（Conv3D、Conv1D、Unfold、SDPA）。\n'
                       'WeMM：PyTorch 与系统设备名一致。\nWeMM：统一内存预算通过（未加载模型或执行推理）。')
             print(f'MPS：张量实算通过。统一内存（字节）：已分配 {allocated}，驱动 {driver}，分配器上限 {limit}。')
@@ -218,7 +214,7 @@ def _ai(root, tmp, *, wemm=False):
                        18: 'WeMM 的 MPS 设备名与系统识别的 Apple GPU 不匹配。',
                        19: 'WeMM 统一内存或同步复核失败，请释放内存后重试。'})
         low = re.fullmatch(rb'WEMM_LOW ([0-9]{10})\n', result.stdout)
-        if low and (1 << 30) <= (limit := int(low[1])) < 7_000_000_000:
+        if low and (1 << 30) <= (limit := int(low[1])) < native['WEMM_MPS_MIN_BYTES']:
             errors[19] = f'WeMM 统一内存预算不足：分配器上限 {limit} 字节，至少需要 7 GB。请释放内存后重试。'
     print('MPS：' + errors.get(result.returncode, '子进程异常或未返回有效的实算与内存数据。'))
     return False

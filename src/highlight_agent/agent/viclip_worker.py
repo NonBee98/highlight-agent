@@ -2,6 +2,7 @@
 from contextlib import nullcontext
 import ctypes
 import errno
+from functools import cache
 import hashlib
 import os
 from pathlib import Path
@@ -25,7 +26,7 @@ _WEIGHTS_SIZE = 598_452_684
 _VISION_SHA = 'd4098f7dce2b572cdab8c02feb4e325e5e1f0891a4243dff5f5ea109c8ff04fd'
 # viclip_vision.py + einops 0.8.1 / timm 1.0.22 的全部 .py，按相对路径排序。
 _SOURCE_SHA = '5074eb19dcb6aca03c73395ab16752a9d117cf9780d59400e4bb4f7df7c08b3c'
-_BUDGET = 3_000_000_000
+_MIN_CUDA = 1 << 30  # FP32 视觉塔、BF16 副本及首批工作区的准入下限。
 _check_visible = runpy.run_path(str(Path(__file__).with_name('model_devices.py')))['check_visible']
 
 
@@ -223,6 +224,12 @@ def _load(code, weights):
     return model.eval()
 
 
+@cache
+def _cuda_policy():
+    # 独立 -IB 进程只加载同包的标准库脚本，不导入应用或初始化 CUDA。
+    return runpy.run_path(str(Path(__file__).with_name('wemm_worker.py')))
+
+
 def _preflight():
     """NVML 不受 CUDA_VISIBLE_DEVICES 重排影响，必须按完整 UUID 查询所选整卡。"""
     target = _check_visible().encode('ascii')
@@ -240,8 +247,8 @@ def _preflight():
                 nv.nvmlDeviceGetMemoryInfo(device, ctypes.byref(memory))):
             raise RuntimeError
         total, free, used = memory
-        if (free > total or max(used, total - free) >= 5_350_000_000
-                or free < _BUDGET + 1_650_000_000):
+        if (max(free, used) > total
+                or _cuda_policy()['_cuda_capacity'](total, min(free, total - used)) < _MIN_CUDA):
             raise RuntimeError
     finally:
         nv.nvmlShutdown()
@@ -250,25 +257,24 @@ def _preflight():
 def _configure(cuda):
     if cuda.device_count() != 1 or not cuda.is_bf16_supported(including_emulation=False):
         raise RuntimeError
-    total = cuda.get_device_properties(0).total_memory
-    # 分数接口有浮点舍入，向下多留一页；绝不向上放宽字节上限。
-    cuda.set_per_process_memory_fraction((_BUDGET - 4096) / total, 0)
-    if not 0 < cuda.get_per_process_memory_fraction(0) * total <= _BUDGET:
-        raise RuntimeError
-    cuda.reset_peak_memory_stats(0)
-    _headroom(cuda)
+    budget = _cuda_policy()['_Budget'](cuda, minimum=_MIN_CUDA)
+    budget.begin()
+    return budget
 
 
 class _GPUUnavailable(RuntimeError):
     pass
 
 
-def _headroom(cuda):
-    free, total = cuda.mem_get_info(0)
-    left = _BUDGET - cuda.memory_reserved(0)
-    if (left < 0 or free < left + 750_000_000 or total - free + left >= 9_250_000_000
-            or cuda.max_memory_reserved(0) > _BUDGET):
-        raise _GPUUnavailable
+def _headroom(budget, *, before=False):
+    try:
+        if before:
+            # ViCLIP 回报整个进程的累计峰值，包括加载和前面各批。
+            budget.begin(reset_peaks=False)
+        allocated, reserved, free, _ = budget.audit()
+        return allocated, reserved, budget.limit, budget.total, budget.free_before, budget.reserved_before, free
+    except (RuntimeError, OSError, AttributeError, AssertionError):
+        raise _GPUUnavailable from None
 
 
 def _require_mps(tensor, torch):
@@ -302,7 +308,7 @@ def _serve(model, fd, gpu, output, *, mps=None):
         if gpu:
             _preflight()
             _check_visible(torch.cuda)
-            _configure(torch.cuda)
+            budget = _configure(torch.cuda)
         if mps is not None:
             mps['configure_mps'](torch)
             model.to(device=device, dtype=torch.float32)
@@ -333,7 +339,7 @@ def _serve(model, fd, gpu, output, *, mps=None):
             elif os.preadv(fd, [pixels], 0) != pixels.nbytes:
                 raise ValueError
             if gpu:
-                _headroom(torch.cuda)
+                _headroom(budget, before=True)
             if mps is not None:
                 mps['check_mps'](torch)
             try:
@@ -352,13 +358,10 @@ def _serve(model, fd, gpu, output, *, mps=None):
                     raise ValueError
                 output.write(struct.pack('<Q8sQQQQ', os.getpid(), b'MPS-F32\x01', sequence, *usage))
             else:
-                peaks = 0, 0
-                if gpu:
-                    _headroom(torch.cuda)
-                    peaks = torch.cuda.max_memory_allocated(0), torch.cuda.max_memory_reserved(0)
+                receipt = struct.pack('<7Q', *_headroom(budget)) if gpu else struct.pack('<QQ', 0, 0)
                 if fd is None:
                     output.write(struct.pack('<Q', os.getpid()))
-                output.write(struct.pack('<QQ', *peaks))
+                output.write(receipt)
             output.write(vectors.tobytes())
             output.flush()
 

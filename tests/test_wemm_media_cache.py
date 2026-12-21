@@ -49,7 +49,7 @@ class CacheTest(unittest.TestCase):
         self.prompts = []
         self.processor = NS(tokenizer=NS(pad_token_id=0, decode=lambda *_a, **_k: self.prompts[-1]),
                             apply_chat_template=self.template)
-        self.budget = NS(begin=Mock(), stats=lambda: {}, limit=1,
+        self.budget = NS(begin=Mock(), stats=lambda: {}, limit=1, total=2 << 30,
                          cuda=NS(memory_reserved=lambda _: 0, memory_allocated=lambda _: 0))
 
     def decode(self, fp, req, stats):
@@ -168,7 +168,8 @@ class CacheTest(unittest.TestCase):
         for generation in (1, 2):
             requests.extend([dict(op='begin_task', generation=generation), dict(op='ask_batch', rows=self.rows),
                              *self.rows, dict(op='end_task', generation=generation)])
-        stream = NS(argv=['worker', '42', 'cuda'], platform='win32', stderr=StringIO(),
+        # Simulate the warm protocol, not the host filesystem's stat fields.
+        stream = NS(argv=['worker', '42', 'cuda'], platform=sys.platform, stderr=StringIO(),
                     stdin=map(json.dumps, requests))
         self.torch.__version__ = 'fixture'
         self.torch.cuda = NS(get_device_name=lambda device: 'test')
@@ -176,10 +177,10 @@ class CacheTest(unittest.TestCase):
         loaded = self.torch, self.processor, self.model, self.budget
         transformers = NS(AutoProcessor=NS(from_pretrained=Mock(return_value=self.processor)))
         sent = []
-        with patch.multiple(worker, sys=stream, _win_warm=lambda: True, _win_guard=(Mock(), lambda: True),
+        with patch.multiple(worker, sys=stream, _win_warm=lambda: True, _win_guard=NS(active=Mock(), exclusive=lambda: True),
                             _isolate=Mock(), _load=Mock(return_value=loaded), _win_check_sources=Mock(),
                             _shared={'available_ram': lambda: 4 << 30}, _win_reset=Mock(),
-                            _native=dict(worker._native, _POLICIES={'win32': 'test'})), \
+                            _native=dict(worker._native, _POLICIES={sys.platform: 'test'})), \
                 patch.object(worker.runpy, 'run_path', return_value={'check_visible': Mock()}), \
                 patch.dict(sys.modules, transformers=transformers):
             self.assertEqual(worker._serve(sent.append), 0)

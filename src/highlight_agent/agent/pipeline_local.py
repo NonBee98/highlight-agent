@@ -75,6 +75,48 @@ class LocalVisualAgent(WeMMAgent):
             raise ValueError('模型评分必须是有限数值')
         return scores
 
+    def _extract_candidates(self, video, segments_path, by_event, count, budget):
+        c = self.ctx
+        t = yield from self._begin('segments', '检查片段')
+        probe = c['probe'] = _probe(video)
+        probe['duration'] = visual.presentation_duration(video, probe['duration'], self._check)
+        segments, original = _candidates(segments_path, probe['duration'], None if by_event else count)
+        c['segments'] = segments
+        black = c['black_intervals'] = _black_intervals(video, segments, probe, self._check)
+        spans = visual.windows(segments, black, auto=by_event)
+        yield from self._end('segments', '检查片段', {'原始窗口': original, '避开黑场': len(black),
+                                                       '待抽帧': len(spans)}, t)
+
+        frame_label = '提取事件序列与局部对照' if by_event else '提取片段前后两帧'
+        t = yield from self._begin('frames', frame_label)
+        windows = []
+        rows, pairs, thumbs = visual.extract(video, spans, probe['duration'], self._check,
+                                             auto=by_event, audit=windows)
+        if budget is not None and not any(b - a <= budget + 1e-9 for r in rows for a, b in pairwise(r['cuts'])):
+            raise ValueError('目标时长不足一帧')
+        c['usable'] = {r['idx']: {k: r[k] for k in ('idx', 'start', 'end')} for r in rows}
+        yield from self._end('frames', frame_label, {'候选': len(rows)}, t)
+        if by_event:
+            events = sum(r['layout'] == 'EVENT' for r in rows)
+            yield self._note(f'在 {len(windows)} 个有效窗口中，按连续动作打包 {events} 个事件，'
+                             f'另有 {len(rows) - events} 个主体细节候选。相邻小图仅作对照。')
+        return rows, pairs, thumbs, windows, black
+
+    def _score_candidates(self, rows, pairs, by_event):
+        t = yield from self._begin('scoring', '本地独立评分', {'模型': self.model, '候选': len(rows)})
+        yield self._note('正在排队加载并逐段评分；分值为模型选择保留与舍弃的对数概率之差。')
+        before = time.perf_counter()
+        scores = self._score(pairs)
+        score_seconds = time.perf_counter() - before
+        same = len(set(scores)) == 1
+        if len(rows) == 1:
+            yield self._note('只有一个有效候选，模型分数无法用于比较。')
+        elif same and not by_event:
+            yield self._note('所有候选的模型分数相同，无法区分；本次排序只依据画面质量、变化和重复程度。')
+        yield from self._end('scoring', '本地独立评分', {'最低': min(scores), '最高': max(scores),
+                                                         '不同分值': len(set(scores))}, t)
+        return scores, same, score_seconds
+
     def run(self, video_path, interval=0, target_clips=4, target_duration=30,
             auto=None, analysis_video=None, render_video=None, mapping=None,
             segments_path=None, motion_path=None):
@@ -103,44 +145,10 @@ class LocalVisualAgent(WeMMAgent):
             self._p.update(remain=dict.fromkeys(self._PROG_NAMES, 1), total=len(self._PROG_NAMES))
             yield self._note(f'{self.model} · 只在本机逐段看画面，不分析声音、不生成镜头标签')
             yield self._set_todo_event()
-            t = yield from self._begin('segments', '检查片段')
-            probe = c['probe'] = _probe(video)
-            probe['duration'] = visual.presentation_duration(video, probe['duration'], self._check)
-            segments, original = _candidates(segments_path, probe['duration'], None if by_event else count)
-            c['segments'] = segments
-            black = c['black_intervals'] = _black_intervals(video, segments, probe, self._check)
-            spans = visual.windows(segments, black, auto=by_event)
-            yield from self._end('segments', '检查片段', {'原始窗口': original, '避开黑场': len(black),
-                                                           '待抽帧': len(spans)}, t)
-
-            frame_label = '提取事件序列与局部对照' if by_event else '提取片段前后两帧'
-            t = yield from self._begin('frames', frame_label)
-            windows = []
-            rows, pairs, thumbs = visual.extract(video, spans, probe['duration'], self._check,
-                                                 auto=by_event, audit=windows)
-            if budget is not None and not any(b - a <= budget + 1e-9 for r in rows for a, b in pairwise(r['cuts'])):
-                raise ValueError('目标时长不足一帧')
-            c['usable'] = {r['idx']: {k: r[k] for k in ('idx', 'start', 'end')} for r in rows}
-            yield from self._end('frames', frame_label, {'候选': len(rows)}, t)
-            if by_event:
-                events = sum(r['layout'] == 'EVENT' for r in rows)
-                yield self._note(f'在 {len(windows)} 个有效窗口中，按连续动作打包 {events} 个事件，'
-                                 f'另有 {len(rows) - events} 个主体细节候选。相邻小图仅作对照。')
-
-            t = yield from self._begin('scoring', '本地独立评分', {'模型': self.model, '候选': len(rows)})
-            yield self._note('正在排队加载并逐段评分；分值为模型选择保留与舍弃的对数概率之差。')
-            before = time.perf_counter()
-            scores = self._score(pairs)
-            score_seconds = time.perf_counter() - before
+            rows, pairs, thumbs, windows, black = yield from self._extract_candidates(
+                video, segments_path, by_event, count, budget)
+            scores, same, score_seconds = yield from self._score_candidates(rows, pairs, by_event)
             del pairs
-            same = len(set(scores)) == 1
-            if len(rows) == 1:
-                yield self._note('只有一个有效候选，模型分数无法用于比较。')
-            elif same and not by_event:
-                yield self._note('所有候选的模型分数相同，无法区分；本次排序只依据画面质量、变化和重复程度。')
-            yield from self._end('scoring', '本地独立评分', {'最低': min(scores), '最高': max(scores),
-                                                             '不同分值': len(set(scores))}, t)
-
             args = {'模式': '自动选片'} if by_event else {}
             if count is not None:
                 args['目标片段数'] = count

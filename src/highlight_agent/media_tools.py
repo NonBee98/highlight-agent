@@ -1,9 +1,10 @@
-"""Verify the offline payload supplied by portable-ffmpeg-full 0.5.0."""
+"""Prefer pinned offline media tools; probe trusted native tools on other hosts."""
 from contextlib import ExitStack, contextmanager, redirect_stdout
 from functools import lru_cache
 import hashlib
 from importlib import metadata, resources
 import io
+import json
 import os
 from pathlib import Path
 import platform
@@ -20,6 +21,10 @@ _PAYLOADS = {
     'linux': ('b6cf22b9a0bf7ff4', 'f78d9e9833dc773cd45ef03f20368b8cd67fd353fd8e85bb61c6aabb69ef0148', {
         'ffmpeg': '384742b75419584d065bbf372613f9f7e8ccf22525b421c16a2ee679a78ee748',
         'ffprobe': 'ae9051af68f52e7ad5706b442577689c74c02da618ca1590caf1ac7199f2931c',
+    }),
+    'linux-arm64': ('6b3d7c7a46f21588', '3caedf22f31b4fbd53e394ec0127d3ba7cae6b891ee5fe7b1c511015dd123077', {
+        'ffmpeg': '091fe4df4902fedd20f4d5accab14d02947a531d14d789cc7e8f18b0a808e6d1',
+        'ffprobe': '8e967d51f1e9e7d1c84423417e68625d267128c5014e0c20ae470f53506631ef',
     }),
     'osx': ('b1da83aa4e7e3c46', '8b28cf14b576fa4485fe50d9f2fbc5d8fdafa14ca4d2adff85a6e52af84f4597', {
         'ffmpeg': 'b25689cf2211c0582d317e849912769a1f1c93904fe102c485b5364a425633d1',
@@ -40,6 +45,9 @@ _PAYLOADS = {
 }
 _REINSTALL = 'FFmpeg 离线包缺失或损坏，请重新安装 portable-ffmpeg-full==0.5.0。'
 _BAD_CACHE = 'FFmpeg/ffprobe 缓存不完整或校验失败。请移走用户数据目录中的 media-tools 后重试。'
+_EXTERNAL = ('找不到可信的 FFmpeg/ffprobe。请将 HIGHLIGHT_FFMPEG_DIR 设为同时包含两者的'
+             '本地可信绝对目录，不能使用工作目录或链接。')
+_SYSTEM_DIRS = ('/usr/bin', '/usr/local/bin', '/opt/local/bin', '/opt/homebrew/bin')
 
 
 class StartupError(Exception):
@@ -81,8 +89,9 @@ def _check_compat_macos(reported: str, minimum: int, run) -> None:
 
 
 def media_platform() -> str:
+    """Strict target of the locked installers and native self-check, not the pip editor."""
     if sys.version_info[:2] < (3, 12):
-        raise StartupError('编辑器需要 Python 3.12 或更高版本。')
+        raise StartupError('离线安装器需要 Python 3.12 或更高版本。')
     machine = platform.machine().lower()
     if sys.platform == 'win32':
         import sysconfig
@@ -109,6 +118,23 @@ def media_platform() -> str:
             _require_macos(version, 'Python ', minimum)
         return 'osx-arm64' if machine == 'arm64' else 'osx'
     raise StartupError(f'此版本需要 Windows x64、WSL2、Linux x86-64 或 Mac。{_MAC_REQUIRED}')
+
+
+def editor_payload() -> str | None:
+    """Select a pinned wheel, never infer editor or AI compatibility from it."""
+    machine = platform.machine().lower()
+    if sys.platform == 'win32':
+        import sysconfig
+        if machine in ('amd64', 'x86_64') and sysconfig.get_platform() == 'win-amd64':
+            return 'windows'
+    if sys.platform == 'linux':
+        if machine in ('arm64', 'aarch64'):
+            return 'linux-arm64'
+        if machine in ('x86_64', 'amd64'):
+            return 'linux'
+    if sys.platform == 'darwin':
+        return {'arm64': 'osx-arm64', 'x86_64': 'osx'}.get(machine)
+    return None
 
 
 def private_dir(path: Path) -> None:
@@ -143,17 +169,14 @@ def _sha256(path: Path) -> str:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def _verified_dir(cache: Path) -> Path:
+def _verified_dir(cache: Path, system: str) -> Path:
     from portable_ffmpeg import Architectures, OperatingSystems, core
 
     if any(metadata.version(p) != '0.5.0' for p in ('portable-ffmpeg-full', 'portable-ffmpeg')):
         raise StartupError(_REINSTALL)
-    system = media_platform()
     cache_id, archive_sha, binaries = _PAYLOADS[system]
-    if system == 'osx-arm64':
-        host, arch = OperatingSystems.OSX, Architectures.ARM64
-    else:
-        host, arch = OperatingSystems(system), Architectures.AMD64
+    host = OperatingSystems(system.removesuffix('-arm64'))
+    arch = Architectures.ARM64 if system.endswith('-arm64') else Architectures.AMD64
     config = core.DOWNLOAD_URLS[host][arch]
     archive = resources.files('portable_ffmpeg_full').joinpath('ffmpeg.tar.xz')
     if (config.cache_id != cache_id or config.sha256 != archive_sha or config.binary_sha256 != binaries
@@ -180,13 +203,77 @@ def _verified_dir(cache: Path) -> Path:
     return directory
 
 
+def _probe_tools(tools) -> None:
+    """Exercise the software export and probe paths with no user media or network."""
+    ffmpeg, ffprobe = (str(tools[name][0]) for name in ('ffmpeg', 'ffprobe'))
+    options = dict(cwd=tools['ffmpeg'][0].parent, check=True, timeout=10, shell=False,
+                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        sample = subprocess.run([
+            ffmpeg, '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'color=s=32x32:r=10',
+            '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=mono', '-t', '0.1', '-c:v', 'libx264',
+            '-threads:v', '1', '-c:a', 'aac', '-movflags', '+frag_keyframe+empty_moov',
+            '-f', 'mp4', 'pipe:1'], stdin=subprocess.DEVNULL, **options).stdout
+        if not sample:
+            raise ValueError
+        result = subprocess.run([
+            ffprobe, '-v', 'error', '-protocol_whitelist', 'pipe', '-show_entries',
+            'stream=codec_name', '-of', 'json', 'pipe:0'], input=sample, **options)
+        if {item['codec_name'] for item in json.loads(result.stdout)['streams']} != {'h264', 'aac'}:
+            raise ValueError
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
+        raise StartupError('FFmpeg/ffprobe 未通过 H.264 (libx264) 和 AAC 的 MP4 读写检查，请检查 HIGHLIGHT_FFMPEG_DIR。') from exc
+
+
+def _posix_tools(stack):
+    explicit = os.environ.get('HIGHLIGHT_FFMPEG_DIR')
+    owners = {0} if explicit is None else {0, os.geteuid()}
+    for candidate in _SYSTEM_DIRS if explicit is None else (explicit,):
+        directory = Path(candidate)
+        if directory.anchor != '/' or '..' in directory.parts or re.search(r'[:\x00-\x1f]', candidate):
+            raise StartupError(_EXTERNAL)
+        try:
+            for parent in (*reversed(directory.parents), directory):
+                info = parent.lstat()
+                sticky = parent != directory and info.st_uid == 0 and info.st_mode & stat.S_ISVTX
+                if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in owners
+                        or (info.st_mode & 0o022 and not sticky)):
+                    raise StartupError(_EXTERNAL)
+            if directory.samefile(Path.cwd()):
+                raise StartupError(_EXTERNAL)
+            tools = {}
+            for name in ('ffmpeg', 'ffprobe'):
+                path = directory / name
+                _executable(path)
+                stream = stack.enter_context(os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb'))
+                info = os.fstat(stream.fileno())
+                if (info.st_uid not in owners or info.st_nlink != 1 or not stat.S_ISREG(info.st_mode)
+                        or info.st_mode & (0o022 | stat.S_ISUID | stat.S_ISGID)):
+                    raise StartupError(_EXTERNAL)
+                tools[name] = path, stream
+            return tools
+        except (OSError, StartupError):
+            continue
+    raise StartupError(_EXTERNAL)
+
+
 @contextmanager
 def media_path(root: Path):
+    system = editor_payload()
     if sys.platform == 'win32':
         from .win_media import windows_media
-        media_platform()
-        with windows_media(root):
+        with windows_media(root, bundled=system is not None):
             yield
+        return
+    if system is None:
+        # Only an unlisted target may use external tools. Never catch a failed
+        # wheel/cache verification here. Pin each subprocess to the probed file.
+        from .win_media import _process_guard
+        with ExitStack() as stack:
+            tools = _posix_tools(stack)
+            with _process_guard(tools):
+                _probe_tools(tools)
+                yield
         return
     import fcntl
 
@@ -203,7 +290,7 @@ def media_path(root: Path):
                 if sys.platform == 'darwin' and not stat.S_ISREG(os.fstat(fd).st_mode):
                     raise StartupError(_BAD_CACHE)
                 fcntl.flock(fd, fcntl.LOCK_EX)
-                directory = _verified_dir(cache)
+                directory = _verified_dir(cache, system)
             finally:
                 os.close(fd)
             # The legacy editor calls tools by name. If one disappears mid-run, stop
@@ -217,7 +304,7 @@ def media_path(root: Path):
                 stop.chmod(0o700)
                 if not os.access(stop, os.X_OK):
                     raise StartupError('无法保护 FFmpeg 的执行路径，请检查数据目录的执行权限。')
-        except (ImportError, ValueError, tarfile.TarError) as exc:
+        except (ImportError, AttributeError, KeyError, ValueError, tarfile.TarError) as exc:
             raise StartupError(_REINSTALL) from exc
         except OSError as exc:
             raise StartupError('无法准备离线 FFmpeg，请检查用户数据目录权限、执行权限及剩余空间。') from exc

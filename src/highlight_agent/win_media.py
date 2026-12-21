@@ -1,4 +1,4 @@
-"""Windows-only offline media cache and process guard for the installed editor."""
+"""Windows media pins and the subprocess guard shared with external tools."""
 from contextlib import ExitStack, contextmanager
 from functools import wraps
 import hashlib
@@ -14,7 +14,7 @@ import sys
 import tarfile
 import tempfile
 
-from .media_tools import StartupError, _BAD_CACHE, _PAYLOADS, _REINSTALL
+from .media_tools import StartupError, _BAD_CACHE, _EXTERNAL, _PAYLOADS, _REINSTALL, _probe_tools
 
 
 _CACHE_ID, _ARCHIVE_SHA, _BINARIES = _PAYLOADS['windows']
@@ -25,7 +25,7 @@ _UNSAFE = '请将 HIGHLIGHT_HOME 指向安装目录外的本地私有目录，�
 def _is_reserved(part: str) -> bool:
     if hasattr(ntpath, 'isreserved'):
         return ntpath.isreserved(part)
-    return PureWindowsPath(part).is_reserved()  # CPython 3.12
+    return PureWindowsPath(part).is_reserved()  # CPython 3.11–3.12
 
 
 def _local_path(path: PureWindowsPath) -> None:
@@ -158,11 +158,25 @@ def _verify_archive(cache, directory):
             _publish(cache, directory, archive)
 
 
-def _verified_tools(pins, root):
+def _verified_tools(pins, root, *, bundled=True):
     cache = root / 'media-tools'
     pin_directory(pins, root)
     for child in ('assets', 'runs', 'media-tools'):
         _folder(pins, root / child, create=True)
+    if not bundled:
+        import ctypes
+
+        directory = Path(os.environ.get('HIGHLIGHT_FFMPEG_DIR', ''))
+        try:
+            _local_path(directory)
+            if ctypes.windll.kernel32.GetDriveTypeW(directory.anchor) not in (2, 3):
+                raise StartupError(_EXTERNAL)
+            pin_directory(pins, directory)
+            if directory.samefile(Path.cwd()):
+                raise StartupError(_EXTERNAL)
+            return {name[:-4]: (directory / name, _reader(pins, directory / name)) for name in _BINARIES}
+        except (OSError, ValueError, StartupError) as exc:
+            raise StartupError(_EXTERNAL) from exc
     directory = cache / f'windows-amd64-{_CACHE_ID}'
     _verify_archive(cache, directory)
     _folder(pins, directory)
@@ -246,13 +260,15 @@ def _process_guard(tools):
 
 
 @contextmanager
-def windows_media(root):
+def windows_media(root, *, bundled=True):
     with ExitStack() as pins:
         try:
-            tools = _verified_tools(pins, root)
+            tools = _verified_tools(pins, root, bundled=bundled)
         except (ImportError, KeyError, AttributeError, ValueError, tarfile.TarError) as exc:
             raise StartupError(_REINSTALL) from exc
         except OSError as exc:
             raise StartupError('无法准备 FFmpeg 缓存，请检查目录权限、文件是否被占用及剩余空间。') from exc
         with _process_guard(tools):
+            if not bundled:
+                _probe_tools(tools)
             yield

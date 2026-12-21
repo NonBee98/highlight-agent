@@ -118,7 +118,8 @@ def _load(budget_cls):
         from transformers import InternVLForConditionalGeneration
         processor, labels = _processor(dest)
         staged.result()
-        budget = budget_cls(torch.cuda)
+        # 唯一 BF16 权重文件约 4.37 GiB，另留单图工作区，不沿用 WeMM 的模型下限。
+        budget = budget_cls(torch.cuda, minimum=5 << 30)
         budget.begin()
         model = InternVLForConditionalGeneration.from_pretrained(
             str(dest), **_LOCAL, dtype=torch.bfloat16, device_map={'': 'cuda:0'},

@@ -4,15 +4,16 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "highlight-agent"
-version = "1.5.2"
+version = "1.5.3"
 description = "Video editing for Windows, Linux, WSL2, Intel Macs and Apple Silicon, with optional AI highlight selection"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.11"
 license-files = ["THIRD_PARTY_NOTICES.txt"]
 classifiers = [
     "Operating System :: POSIX :: Linux",
     "Operating System :: MacOS :: MacOS X",
     "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",

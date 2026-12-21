@@ -7,7 +7,6 @@ import sys
 import time
 
 
-_MAX_ALLOCATOR_BYTES = 7_775_000_000 if sys.platform == 'win32' else 8_000_000_000
 _FIELDS = frozenset('prompt video start end audio audio_only max_frames max_new_tokens peak_t'.split())
 
 
@@ -161,21 +160,23 @@ def _workspace_bytes(cfg, batch, maximum):
 
 
 def _fits(budget, need):
-    limit, cuda = budget.limit, budget.cuda
-    if type(limit) is not int or not 0 < limit <= _MAX_ALLOCATOR_BYTES:
-        raise _Invalid('本地 WeMM 批量显存预算无效')
+    cuda = budget.cuda
     if sys.platform == 'win32':
         need += 64 << 20  # Windows 另留池分块取整及碎片余量。
-    reserved = cuda.memory_reserved(0)
-    if not 0 <= reserved <= limit:
-        raise _Invalid('本地 WeMM 批量显存保留量无效')
-    if need + reserved > limit:
-        # 只在有可能准入时归还闲置池块，不能按“可回收”假设放行。
-        if need + cuda.memory_allocated(0) > limit:
+    for attempt in range(2):
+        limit = budget.limit
+        if type(limit) is not int or type(budget.total) is not int or not 0 < limit < budget.total:
+            raise _Invalid('本地 WeMM 批量显存预算无效')
+        reserved, allocated = cuda.memory_reserved(0), cuda.memory_allocated(0)
+        if type(reserved) is not int or type(allocated) is not int or not 0 <= allocated <= reserved <= limit:
+            raise _Invalid('本地 WeMM 批量显存保留量无效')
+        if need + reserved <= limit:
+            return True
+        if attempt or need + allocated > limit:
             return False
+        # 不假定所有闲置块均可回收，释放后须按当时的整卡空闲量重新收紧预算。
         cuda.empty_cache()
-        reserved = cuda.memory_reserved(0)
-    return need + reserved <= limit
+        budget.begin()
 
 
 def _generate(processor, model, batch, maximum, ends):

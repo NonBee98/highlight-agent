@@ -2,11 +2,11 @@
 
 [返回首页](../README.md) · [时间轴](editing.md) · [命令行](cli.md)
 
-编辑器需要 64 位 CPython 3.12 或更高版本。Windows 和 Linux 支持 x86-64。Intel Mac 需要 macOS 13 或更高版本；[Apple Silicon Mac](apple-silicon.md) 需要 macOS 15 或更高版本及原生 arm64 Python。
+Windows、Linux、macOS 共用同一份 pip 安装包。基础编辑器需要 Python 3.11 或更新版本，没有写死最高版本。能否安装还取决于当前系统、架构和 Python 是否有对应的预编译依赖。手动剪辑和云端选片不要求安装本地 PyTorch。
 
 ## 用 pip 安装或升级
 
-首次安装时，先[创建并激活独立环境](#还没有独立环境)。更新时，保存项目，在启动编辑器的终端按 `Ctrl+C` 停止服务，激活原来的环境。两种情况都用下面的命令安装编辑器和 FFmpeg，无需 Git 或手动解压：
+首次安装时，先[创建并激活独立环境](#还没有独立环境)。更新时，保存项目，在启动编辑器的终端按 `Ctrl+C` 停止服务，激活原来的环境。两种情况都用下面的命令，无需 Git 或手动解压：
 
 ```sh
 python -m pip install --upgrade --only-binary=:all: https://github.com/NonBee98/highlight-agent/archive/refs/heads/main.zip
@@ -32,6 +32,12 @@ python -m highlight_agent
 | --- | --- | --- |
 | Windows PowerShell | `.\.venv\Scripts\Activate.ps1` | `.\.venv\Scripts\python.exe -I -m highlight_agent` |
 | Linux、macOS | `source .venv/bin/activate` | `.venv/bin/python -I -m highlight_agent` |
+
+## FFmpeg 与处理器架构
+
+Windows x64、Linux x86-64 和 ARM64、Intel Mac 和 Apple Silicon 默认安装配套的 FFmpeg 与 ffprobe。编辑器不会因为系统版本号或处理器名称不在测试清单中就退出。
+
+没有对应内置包时，例如原生 Windows ARM64，请准备可信的 FFmpeg 和 ffprobe，将 `HIGHLIGHT_FFMPEG_DIR` 设为同时包含两者的绝对目录。需要支持 H.264、AAC 和 MP4。已安装的内置包校验失败时请修复安装，不会改用 PATH 里的同名程序。
 
 ## 从源码安装
 
@@ -59,7 +65,7 @@ python -V
 python -m pip debug --verbose 2>/dev/null | grep -m1 macosx_
 ```
 
-系统已经达到要求（Intel Mac 13+，M 系列 15+），但 pip 仍显示 `macosx_10_16` 时，换用能识别真实系统版本且与机器架构一致的 Python 3.12+ 环境。不要伪造平台标签。系统和解释器都符合要求、镜像缺包时，可在本次安装中指定官方源：
+如果 pip 仍显示 `macosx_10_16`，请换用能识别真实系统版本且与机器架构一致的 Python。不要伪造平台标签。系统和解释器都符合要求、镜像缺包时，可在本次安装中指定官方源：
 
 ```sh
 SYSTEM_VERSION_COMPAT=0 python -m pip --isolated install --upgrade --index-url https://pypi.org/simple --only-binary=:all: https://github.com/NonBee98/highlight-agent/archive/refs/heads/main.zip
@@ -71,8 +77,8 @@ SYSTEM_VERSION_COMPAT=0 python -m pip --isolated install --upgrade --index-url h
 
 通过 pip 安装的编辑器不含 PyTorch 或模型权重。先关闭编辑器，再按平台和 Python 版本选择安装方式。Apple Silicon 用户也可以参考[本地 AI 安装与自检](apple-silicon.md#另装本地-ai可选)。
 
-- **Windows / Linux / Apple Silicon，编辑器使用 CPython 3.12**，或 **Intel Mac，编辑器使用任意受支持版本**：在编辑器环境运行 `python -m highlight_agent.bootstrap --auto`。
-- **Windows / Linux / Apple Silicon，编辑器使用 Python 3.13 或更新版本**：受管 AI 依赖使用 `cp312-cp312` 二进制包。已有通过校验的运行库可直接复用。需要新建时，另建并激活一个 64 位 CPython 3.12 虚拟环境，依次执行以下两行。不要替换原编辑器的 Python。
+- **Windows x64 / Linux x86-64 / Apple Silicon，编辑器使用 CPython 3.12**，或 **Intel Mac，编辑器使用 CPython 3.12 及以上版本**：在编辑器环境运行 `python -m highlight_agent.bootstrap --auto`。
+- **Windows x64 / Linux x86-64 / Apple Silicon，编辑器使用 Python 3.11 或 3.13 及以上版本**：受管 AI 依赖使用 `cp312-cp312` 二进制包。已有通过校验的运行库可直接复用。需要新建时，另建并激活一个 64 位 CPython 3.12 虚拟环境，依次执行以下两行。不要替换原编辑器的 Python。
 
 ```sh
 python -m pip install --upgrade --only-binary=:all: https://github.com/NonBee98/highlight-agent/archive/refs/heads/main.zip
@@ -81,8 +87,9 @@ python -m highlight_agent.bootstrap --auto
 
 两个环境使用同一用户和数据目录。如果自定义了 `HIGHLIGHT_HOME` 或 `HIGHLIGHT_RUNTIME_ROOT`，请保持两边一致。等运行库校验通过后，保留基础 Python 3.12，切回原编辑器环境启动。以后需要新建、修复或升级运行库，也在上述准备 AI 的环境里操作。
 
-Windows 和 Linux 上，安装器检查可见的 NVIDIA 显卡、驱动和 BF16 支持，再选择 CUDA 或 CPU 版。Intel Mac 上两款模型用 CPU。Apple Silicon 使用同一套 PyTorch 运行库提供 MPS 和 CPU 推理，设备在运行任务时选择。视频能用硬件编码，不代表模型也能用显卡。
+本地 AI 的受管安装包有单独的架构、系统和 Python 要求，并不限制编辑器启动。Windows x64 和 Linux x86-64 上，安装器检查可见的 NVIDIA 显卡、驱动和 BF16 支持，再选择 CUDA 或 CPU 版。Intel Mac 上两款模型用 CPU。Apple Silicon 使用同一套 PyTorch 运行库提供 MPS 和 CPU 推理，设备在运行任务时选择。视频能用硬件编码，不代表模型也能用显卡。
 
+- **显存分配**：按设备容量、当前可用量和工作区需求计算，给系统和其他应用留余量。预算不足时优先缩小批量；自动模式允许按任务回退到 CPU，不会将本地素材转发到云端。
 - **换显卡**：装好驱动，关闭编辑器，在准备 AI 的 3.12 环境再执行 `python -m highlight_agent.bootstrap --auto`。升级成功后保留原 CPU 环境。在「设置 → 通用 → 加速设备」选「自动」。
 - **显卡临时不可用**：自动模式可用 CPU 运行原模型。指定某张卡时不会擅自换卡。
 - **从旧版本升级**：旧安装有时缺少校验标记。`--auto` 能识别旧版安装结构时会另建环境，先用已有依赖缓存，校验通过才切换。原目录不动。

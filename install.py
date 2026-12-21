@@ -4,7 +4,7 @@ import sys
 
 if __name__ == '__main__':
     if sys.version_info[:2] < (3, 12):
-        raise SystemExit('编辑器需要 CPython 3.12 或更高版本。')
+        raise SystemExit('此离线安装器需要 CPython 3.12+。Python 3.11 可在虚拟环境中用 python -m pip install --only-binary=:all: . 安装编辑器。')
     if not (sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode):
         if sys.platform == 'win32':
             # Windows execv neither quotes argv nor waits for the new process.

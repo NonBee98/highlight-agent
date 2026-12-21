@@ -33,9 +33,25 @@ class EditorDependencies(unittest.TestCase):
         self.assertEqual(selected.keys(), DIRECT)
         return selected
 
+    def test_python_311_and_media_wheel_availability(self):
+        for system, machine in [('win32', 'AMD64'), ('linux', 'aarch64'), ('linux', 'x86_64'),
+                                ('darwin', 'x86_64'), ('darwin', 'arm64')]:
+            with self.subTest(system=system, machine=machine):
+                deps = self.selected(system, machine, 11)
+                self.assertNotIn('18.1.0', deps['av'])
+                self.assertIn('18.1.1', deps['av'])
+                self.assertNotIn('19.0.1', deps['av'])
+                self.assertIn('0.5.0', deps['portable-ffmpeg-full'])
+                self.assertIn('19.1.0', self.selected(system, machine, 16)['av'])
+        for system, machine in [('win32', 'ARM64'), ('linux', 'riscv64'), ('freebsd', 'amd64')]:
+            env = {'sys_platform': system, 'platform_machine': machine, 'python_version': '3.12'}
+            for line in TEXT.splitlines():
+                if line.startswith('portable-ffmpeg-full'):
+                    self.assertFalse(Requirement(line).marker.evaluate(env))
+
     def test_editor_versions(self):
         metadata = tomllib.loads((Path(__file__).resolve().parents[1] / 'pyproject.toml').read_text('utf-8'))
-        self.assertEqual(metadata['project']['requires-python'], '>=3.12')
+        self.assertEqual(metadata['project']['requires-python'], '>=3.11')
         for system, machine, lock in [('win32', 'AMD64', None), ('linux', 'x86_64', bootstrap._LINUX),
                                       ('darwin', 'x86_64', bootstrap._MAC),
                                       ('darwin', 'arm64', bootstrap._MAC)]:

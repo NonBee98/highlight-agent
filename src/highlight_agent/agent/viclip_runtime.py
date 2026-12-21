@@ -216,7 +216,7 @@ def _finish(proc, check, *, mps=False, awaiting=False):
         # 写入遇到断管时也要检查读端；不能把残缺或多余的回执解释为硬件错误。
         if proc.stdout.read(1):
             raise accel.DeviceError('ViCLIP MPS 回执异常')
-        raise _MPSUnavailable('ViCLIP MPS 忙碌、不可用、内存不足或缺少所需算子')
+        raise _MPSUnavailable('ViCLIP MPS 忙碌、不可用、统一内存不足或缺少所需算子')
     if not mps and proc.returncode == 21:
         raise _GPUUnavailable('ViCLIP 所选显卡不可用、显存不足或不支持原生 BF16')
     if proc.returncode:
@@ -226,7 +226,24 @@ def _finish(proc, check, *, mps=False, awaiting=False):
         raise RuntimeError('ViCLIP ' + reason)
 
 
-def _exchange(proc, count, check):
+_CUDA_HEADER = struct.Struct('<7Q')  # 峰值、池峰值、预算、总量、前空闲、原有池、后空闲（字节）
+
+
+def _cuda_usage(receipt, previous):
+    from .viclip_worker import _MIN_CUDA
+    from .wemm_worker import _cuda_capacity
+
+    allocated, peak, limit, total, before, own, after = receipt
+    if not (0 < allocated <= peak <= limit and _MIN_CUDA <= limit < total
+            and own <= peak and before + own <= total and 256 << 20 <= after <= total
+            and limit <= _cuda_capacity(total, before, own)
+            and (not previous or (total == previous['total_bytes'] and limit <= previous['budget_bytes']
+                                  and allocated >= previous['peak_allocated'] and peak >= previous['peak_reserved']))):
+        raise accel.DeviceError('ViCLIP 显存统计异常')
+    return dict(peak_allocated=allocated, peak_reserved=peak, budget_bytes=limit, total_bytes=total)
+
+
+def _exchange(proc, count, check, *, cuda=False):
     # 严格一问一答。只写一个字节，读端即使只收到半条消息也能按时取消。
     check()
     try:
@@ -235,7 +252,7 @@ def _exchange(proc, count, check):
         _finish(proc, check)
         raise RuntimeError('ViCLIP 进程提前退出') from None
     packet = bytearray()
-    size = 16 + count * 512 * 4
+    size = (_CUDA_HEADER.size if cuda else 16) + count * 512 * 4
     poll = select.poll()
     poll.register(proc.stdout, select.POLLIN)
     while len(packet) < size:
@@ -247,10 +264,12 @@ def _exchange(proc, count, check):
             _finish(proc, check)
             raise RuntimeError('ViCLIP 响应不完整')
         packet.extend(chunk)
-    return _unpack(packet, count)
+    return _unpack(packet, count, cuda=cuda)
 
 
-def _unpack(packet, count):
+def _unpack(packet, count, *, cuda=False):
+    if cuda:
+        return _vectors(packet, count, _CUDA_HEADER.size), _CUDA_HEADER.unpack_from(packet)
     peaks = struct.unpack_from('<QQ', packet)
     return _vectors(packet, count, 16), peaks
 
@@ -262,7 +281,7 @@ def _vectors(packet, count, offset):
     return vectors
 
 
-def _pipe_batch(proc, batch, *, mps=False):
+def _pipe_batch(proc, batch, *, mps=False, cuda=False):
     # Windows 匿名管道不能 poll；把双向阻塞 I/O 都留给同一个线程。只在
     # 收到完整响应后才提交下一批，不把像素写入工作目录或命令行。
     for part in (bytes([len(batch)]), *batch):
@@ -272,7 +291,8 @@ def _pipe_batch(proc, batch, *, mps=False):
             if not sent:
                 raise BrokenPipeError
             view = view[sent:]
-    size = (_MPS_HEADER.size if mps else 24) + len(batch) * 512 * 4  # venv 启动器 PID 不一定是推理进程 PID
+    header = 8 + _CUDA_HEADER.size if cuda else 24  # 包括实际推理进程 PID。
+    size = (_MPS_HEADER.size if mps else header) + len(batch) * 512 * 4
     packet = bytearray()
     while len(packet) < size:
         try:
@@ -291,10 +311,11 @@ def _pipe_batch(proc, batch, *, mps=False):
     return packet
 
 
-def _native_exchange(pool, proc, batch, check, worker_pid, *, sequence=None):
+def _native_exchange(pool, proc, batch, check, worker_pid, *, sequence=None, cuda=False):
     check()
     mps = sequence is not None
-    future = pool.submit(_pipe_batch, proc, tuple(batch), **({'mps': True} if mps else {}))
+    options = {'cuda': True} if cuda else {'mps': True} if mps else {}
+    future = pool.submit(_pipe_batch, proc, tuple(batch), **options)
     while not future.done():
         check()
         wait((future,), timeout=.05)
@@ -309,14 +330,13 @@ def _native_exchange(pool, proc, batch, check, worker_pid, *, sequence=None):
         raise RuntimeError('ViCLIP 进程编号异常')
     if mps:
         _, tag, seq, allocated, driver, limit = _MPS_HEADER.unpack_from(packet)
-        # 与 native_runtime.configure_mps / check_mps 的字节边界一致。
+        from .native_runtime import valid_mps_usage
         if (tag != _MPS_TAG or seq != sequence or len(batch) != 1
-                or not 1 << 30 <= limit <= 8_000_000_000 or not 0 < allocated < limit
-                or not allocated <= driver < 9_000_000_000):
+                or not valid_mps_usage(allocated, driver, limit)):
             raise accel.DeviceError('ViCLIP MPS 批次或内存统计异常')
         usage = dict(mps_allocated_bytes=allocated, mps_driver_bytes=driver, mps_limit_bytes=limit)
         return _vectors(packet, 1, _MPS_HEADER.size), usage, pid
-    vectors, peaks = _unpack(memoryview(packet)[8:], len(batch))
+    vectors, peaks = _unpack(memoryview(packet)[8:], len(batch), cuda=cuda)
     return vectors, peaks, pid
 
 
@@ -533,11 +553,11 @@ def _run(path, spans, lease, check, selected=None, *, mask='', mps=False):
                                     raise accel.DeviceError('ViCLIP MPS 内存上限发生变化')
                                 usage = receipt
                             elif native:
-                                vectors, peaks, pid = _native_exchange(channel, proc, batch, check, pid)
+                                vectors, peaks, pid = _native_exchange(channel, proc, batch, check, pid, cuda=gpu)
                             else:
-                                vectors, peaks = _exchange(proc, len(indices), check)
-                            if gpu and not 0 < peaks[0] <= peaks[1] <= 3_000_000_000:
-                                raise accel.DeviceError('ViCLIP 显存统计异常')
+                                vectors, peaks = _exchange(proc, len(indices), check, cuda=gpu)
+                            if gpu:
+                                usage = _cuda_usage(peaks, usage)
                             if not mps and not gpu and peaks != (0, 0):
                                 raise accel.DeviceError('ViCLIP CPU 隔离异常')
                             encoded += len(indices)
@@ -555,7 +575,9 @@ def _run(path, spans, lease, check, selected=None, *, mask='', mps=False):
                     raise accel.DeviceError('ViCLIP MPS 回执长度异常')
                 if done != len(spans) or received != len(result):
                     raise RuntimeError('ViCLIP 缺少切片向量')
-                if not mps:
+                if gpu and proc.stdout.read(1):
+                    raise accel.DeviceError('ViCLIP CUDA 回执长度异常')
+                if not mps and not gpu:
                     usage = dict(peak_allocated=peaks[0], peak_reserved=peaks[1])
                 return result, dict(device='mps' if mps else 'cuda' if gpu else 'cpu', pid=pid,
                                     dtype='autocast_bf16' if gpu else 'float32',

@@ -250,11 +250,36 @@ class NativeViCLIPTest(unittest.TestCase):
             self.assertEqual(worker._native_main(), 25)
             self.assertEqual(order, ['watch'])
 
+    def test_cuda_preflight_uses_free_space_not_unrelated_allocations(self):
+        nv = Mock()
+        nv.nvmlInit_v2.return_value = nv.nvmlDeviceGetHandleByUUID.return_value = 0
+
+        def identity(_handle, buf, _size):
+            buf.value = _UUID.encode('ascii')
+            return 0
+
+        def sample(_handle, out):
+            out._obj[:] = total, free, used
+            return 0
+
+        nv.nvmlDeviceGetUUID.side_effect = identity
+        nv.nvmlDeviceGetMemoryInfo.side_effect = sample
+        loader = 'WinDLL' if sys.platform == 'win32' else 'CDLL'
+        with patch.object(worker.ctypes, loader, return_value=nv), patch.dict(os.environ, CUDA_VISIBLE_DEVICES=_UUID):
+            total, free, used = 24 << 30, 4 << 30, 20 << 30
+            worker._preflight()
+            total, free, used = 4 << 30, 3 << 30, 1 << 30
+            worker._preflight()
+            for free, used in [(100 << 20, total - (100 << 20)), (3 << 30, total), (total + 1, 0)]:
+                with self.assertRaises(RuntimeError):
+                    worker._preflight()
+            self.assertEqual(nv.nvmlShutdown.call_count, 5)
+
     def test_gpu_budget_and_identity_without_device(self):
         cuda = Mock()
         cuda.device_count.return_value = 1
         cuda.get_device_properties.return_value = SimpleNamespace(uuid=_UUID, total_memory=12_000_000_000)
-        cuda.get_per_process_memory_fraction.return_value = .24
+        cuda.get_per_process_memory_fraction.side_effect = lambda _: cuda.set_per_process_memory_fraction.call_args.args[0]
         cuda.is_bf16_supported.return_value = True
         cuda.mem_get_info.return_value = (9_000_000_000, 12_000_000_000)
         cuda.memory_reserved.return_value = cuda.max_memory_reserved.return_value = 500_000_000
@@ -269,10 +294,36 @@ class NativeViCLIPTest(unittest.TestCase):
                 patch.object(worker, '_encode', return_value=np.eye(1, 512, dtype='<f4')):
             worker._serve(Mock(), None, True, output)
             self.assertEqual(struct.unpack_from('<QQQ', output.getvalue()), (os.getpid(), 400_000_000, 500_000_000))
-            self.assertLess(cuda.set_per_process_memory_fraction.call_args.args[0], .25)
-            cuda.max_memory_reserved.return_value = worker._BUDGET + 1
+            out = output.getvalue()
+            proc = SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO(out))
+            self.assertEqual(runtime._pipe_batch(proc, [pixels], cuda=True), out)
+            packet = out[8:]
+            if sys.platform == 'linux':
+                reader, writer = os.pipe()
+                with os.fdopen(reader, 'rb') as proc.stdout, os.fdopen(writer, 'wb', buffering=0) as fp:
+                    fp.write(packet)
+                    vectors, receipt = runtime._exchange(proc, 1, lambda: None, cuda=True)
+            else:
+                vectors, receipt = runtime._unpack(packet, 1, cuda=True)
+            self.assertEqual(vectors[0, 0], 1)
+            usage = runtime._cuda_usage(receipt, {})
+            self.assertGreater(usage['budget_bytes'], 3_000_000_000)
+            self.assertLess(usage['budget_bytes'], 9_500_000_000)
+            for i, invalid in ((0, 0), (1, receipt[2] + 1), (2, receipt[3]), (4, 1), (5, receipt[1] + 1), (6, 0)):
+                bad = list(receipt)
+                bad[i] = invalid
+                with self.subTest(field=i), self.assertRaises(accel.DeviceError):
+                    runtime._cuda_usage(bad, {})
+            budget = worker._configure(cuda)
+            cuda.mem_get_info.return_value = (2_000_000_000, 12_000_000_000)
+            narrow = worker._headroom(budget, before=True)
+            narrowed = runtime._cuda_usage(narrow, usage)
+            self.assertLess(narrowed['budget_bytes'], usage['budget_bytes'])
+            with self.assertRaises(accel.DeviceError):
+                runtime._cuda_usage(receipt, narrowed)
+            cuda.max_memory_reserved.return_value = budget.limit + 1
             with self.assertRaises(worker._GPUUnavailable):
-                worker._headroom(cuda)
+                worker._headroom(budget)
             cuda.get_device_properties.return_value.uuid = 'wrong'
             with self.assertRaises(worker._GPUUnavailable):
                 worker._serve(Mock(), None, True, output)

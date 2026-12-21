@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import inspect
 import json
 import math
 import os
@@ -45,8 +46,28 @@ class _MpsMemoryError(_MpsUnavailable):
     """仅接受已验证的 MPS 内存故障回执。"""
 
 
+_CUDA_MIB = ('total_mib', 'budget_mib', 'free_before_mib', 'free_after_mib',
+             'peak_allocated_mib', 'peak_reserved_mib', 'reserved_before_mib')
+
+
+def _valid_cuda_stats(stats, minimum):
+    from .wemm_worker import _cuda_capacity, _MIB
+
+    fraction = stats.get('allocator_fraction')
+    if (any(type(stats.get(k)) is not int or not 0 <= stats[k] < 1 << 44 for k in _CUDA_MIB)
+            or type(fraction) not in (int, float) or not 0 < fraction < 1):
+        return False
+    total, budget, before, after, allocated, peak, own = (stats[k] for k in _CUDA_MIB)
+    if not (before + own <= total and 256 <= after <= total and own <= min(budget, peak)
+            and 0 < allocated <= peak <= budget + 1 and minimum // _MIB <= budget < total):
+        return False
+    # 空闲量与原有池各向下取整一次；峰值向上取整。worker 仍逐字节校验。
+    capacity = _cuda_capacity(total * _MIB, before * _MIB, own * _MIB)
+    return budget <= capacity // _MIB + 2 and abs(fraction * total - budget) <= 1.01
+
+
 def _device_stats(stats, kind):
-    from .wemm_worker import _MAX_ALLOCATOR_BYTES, _MIB
+    from .wemm_worker import _WEMM_MIN_BYTES
 
     cpu = kind == 'cpu'
     keys = ('total_mib', 'budget_mib', 'free_before_mib', 'free_after_mib',
@@ -55,11 +76,10 @@ def _device_stats(stats, kind):
     if kind == 'mps':
         if (stats.get('device') != 'mps:0' or stats.get('dtype') != 'torch.bfloat16'
                 or any(type(stats.get(k)) is not int for k in mps_keys)
-                or any(k in stats for k in (*keys, 'allocator_fraction'))):
+                or any(k in stats for k in (*_CUDA_MIB, 'allocator_fraction', 'peak_rss_mib'))):
             raise RuntimeError('本地 WeMM MPS 设备或内存统计无效')
-        allocated, driver, limit = (stats[k] for k in mps_keys)
-        if not (7_000_000_000 <= limit <= 9_000_000_000 and 0 < allocated < limit
-                and allocated <= driver < 10_000_000_000):
+        from .native_runtime import valid_mps_usage
+        if not valid_mps_usage(*(stats[k] for k in mps_keys), wemm=True):
             raise RuntimeError('本地 WeMM MPS 内存用量或预算异常')
         return
     if kind not in ('cpu', 'cuda') or any(k in stats for k in mps_keys):
@@ -74,13 +94,8 @@ def _device_stats(stats, kind):
             raise RuntimeError('本地 WeMM CPU 任务出现显卡用量')
         if _NATIVE and (type(stats.get('peak_rss_mib')) is not int or not 0 < stats['peak_rss_mib'] <= 16384):
             raise RuntimeError('本地 WeMM CPU 内存统计无效')
-    else:
-        total, budget, before, after, allocated, reserved = (stats[k] for k in keys)
-        # 预算向下、峰值向上取整；精确字节限制仍由 worker 逐次执行。
-        if not (0 < fraction <= .450001 and 7 * 1024 <= budget <= _MAX_ALLOCATOR_BYTES // _MIB
-                and 6 * 1024 <= before <= total and after <= total and 0 < allocated <= reserved <= budget + 1
-                and abs(fraction * total - budget) <= 1.01):
-            raise RuntimeError('本地 WeMM 显卡用量或预算异常')
+    elif not _valid_cuda_stats(stats, _WEMM_MIN_BYTES):
+        raise RuntimeError('本地 WeMM 显卡用量或预算异常')
 
 
 def _local_video(video):
@@ -107,6 +122,8 @@ def _batch_reply(reply, requests):
             raise RuntimeError('本地 WeMM 批量响应字段无效')
         stats = row['stats']
         _device_stats(stats, 'cuda')
+        if i and any(stats[k] != reply['rows'][0]['stats'][k] for k in (*_CUDA_MIB, 'allocator_fraction')):
+            raise RuntimeError('本地 WeMM 同一批次显存统计不一致')
         audio, pts = stats.get('has_audio'), stats.get('pts')
         samples = stats.get('decoded_samples')
         if (type(stats.get('batch_size')) is not int or stats['batch_size'] != 2
@@ -301,8 +318,15 @@ class WeMMRuntime:
         self.run_dir.mkdir(parents=True, exist_ok=True)
         # Windows 常驻槽由 shutdown/close 在实际进程退出后显式 cleanup。不能让
         # TemporaryDirectory 的弱引用退出钩子先删掉仍作为 worker cwd 的私有目录。
-        options = {'delete': False} if self._win_warm else {}
-        self._tmp = tempfile.TemporaryDirectory(dir=_CACHE, prefix='job-', **options)
+        if self._win_warm and 'delete' not in inspect.signature(tempfile.TemporaryDirectory).parameters:
+            # Python 3.11 没有 delete=False；由 _stop_worker 在进程退出后显式回收。
+            import shutil
+            from types import SimpleNamespace
+            folder = tempfile.mkdtemp(dir=_CACHE, prefix='job-')
+            self._tmp = SimpleNamespace(name=folder, cleanup=lambda: shutil.rmtree(folder))
+        else:
+            options = {'delete': False} if self._win_warm else {}
+            self._tmp = tempfile.TemporaryDirectory(dir=_CACHE, prefix='job-', **options)
         home = self._tmp.name
         env = _environment(home)
         cmd = [str(_PYTHON), '-IBu']
@@ -347,9 +371,19 @@ class WeMMRuntime:
         ready = self._exchange(None, timeout)['ready']
         self._accept_ready(ready, mask)
 
+    def _cuda_window(self, stats):
+        previous = getattr(self, '_cuda_limits', None)
+        total, limit = stats.get('total_mib'), stats.get('budget_mib')
+        if (type(total) is not int or type(limit) is not int
+                or previous is not None and (total != previous[0] or limit > previous[1])):
+            raise RuntimeError(f'本地 {self._name} 显存总量变化或预算放宽')
+        self._cuda_limits = total, limit
+
     def _accept_ready(self, ready, mask):
         if self._wemm_device is not None:
             _device_stats(ready, self._wemm_device.kind)
+            if self._wemm_device.kind == 'cuda':
+                self._cuda_limits = ready['total_mib'], ready['budget_mib']
             policy = 'seccomp:socket,execve,execveat'
             if _NATIVE:
                 from .wemm_native import _POLICIES
@@ -416,6 +450,8 @@ class WeMMRuntime:
                 request is not None and (not isinstance(reply.get(key), kind)
                                          or not isinstance(reply.get('stats'), dict))):
             raise RuntimeError(f'本地 {self._name} 响应字段不完整')
+        if self._win_warm and request and request.get('op') in ('begin_task', 'end_task'):
+            self._cuda_window(reply['stats'])  # 预读槽还会检查完整设备、代次和缓存回执。
         return reply
 
     def _windows_transfer(self, proc, pending, deadline, timeout, asking):
@@ -518,6 +554,8 @@ class WeMMRuntime:
             reply = self._exchange(request, _CPU_ASK_TIMEOUT)
         if self._wemm_device is not None and request.get('op') != 'ask_batch':
             _device_stats(reply['stats'], self._wemm_device.kind)
+            if self._wemm_device.kind == 'cuda':
+                self._cuda_window(reply['stats'])
             if (self._wemm_device.kind == 'mps'
                     and reply['stats']['mps_limit_bytes'] != self.info['mps_limit_bytes']):
                 raise RuntimeError('本地 WeMM MPS 任务内存预算发生变化')
@@ -588,6 +626,8 @@ class WeMMRuntime:
                 self._check()
                 reply = self._wemm_request(dict(op='ask_batch', rows=requests))
                 result = _batch_reply(reply, requests)
+                if result:
+                    self._cuda_window(result[0]['stats'])
                 self._check()
                 return result
             except BaseException:

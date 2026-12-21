@@ -4,6 +4,7 @@ No torch import here. Windows venv launchers can create one redirector between
 Popen and the actual interpreter. Hold kernel handles rather than polling PIDs.
 """
 import ctypes as ct
+from functools import cache
 import os
 import platform
 from pathlib import Path
@@ -136,9 +137,10 @@ def acquire_gpu(root, parent_pid, timeout=600):
 # /tmp is a symlink on macOS. HOME, TMPDIR and even the data root vary by
 # worker. Use the real system sticky directory and one persistent inode per uid.
 _MPS_TMP = Path('/private/tmp')
-_MPS_RESERVE = 4 << 30
+_MPS_MIN_BYTES = 1 << 30
+_MPS_EXACT_BYTES = 1 << 53  # Reject oversized counters before conversion to a floating-point ratio.
+WEMM_MPS_MIN_BYTES = 7_000_000_000  # BF16 model admission, not a hardware ceiling.
 _mps_limit = 0
-_mps_driver_limit = 9_000_000_000
 
 
 class MpsUnavailable(RuntimeError):
@@ -226,64 +228,114 @@ def is_mps_error(exc):
                 and any(op in text for op in ('aten::', 'operator', 'conv3d', 'pool3d'))))
 
 
+def _mps_headroom(total):
+    # Leave space for macOS, decoding and CPU-side weights, even on small Macs.
+    return max(2 << 30, min(4 << 30, total // 4))
+
+
+def _mps_budget(recommended, free):
+    # Keep the allocator at <=80% of Metal's working set. An additional 1/8
+    # for the driver still fits both 90% of Metal and the post-reserve RAM.
+    return min(recommended * 4 // 5, free * 8 // 9)
+
+
+def _mps_driver_guard(limit):
+    return limit + limit // 8
+
+
+@cache
+def _mps_physical_bytes():
+    # The editor has neither Torch nor a psutil dependency. Query the static
+    # physical ceiling, not current free memory which already excludes the job.
+    size = ct.c_uint64()
+    length = ct.c_size_t(ct.sizeof(size))
+    query = ct.CDLL(None).sysctlbyname
+    query.argtypes = ct.c_char_p, ct.c_void_p, ct.POINTER(ct.c_size_t), ct.c_void_p, ct.c_size_t
+    query.restype = ct.c_int
+    if query(b'hw.memsize', ct.byref(size), ct.byref(length), None, 0) or length.value != ct.sizeof(size):
+        return 0
+    return size.value
+
+
+def valid_mps_usage(allocated, driver, limit, *, wemm=False):
+    """Check the same three byte counts on JSON, binary and self-test paths."""
+    minimum = WEMM_MPS_MIN_BYTES if wemm else _MPS_MIN_BYTES
+    if (any(type(n) is not int for n in (allocated, driver, limit))
+            or not minimum <= limit < _MPS_EXACT_BYTES or not 0 < allocated < limit
+            or not allocated <= driver < _mps_driver_guard(limit)):
+        return False
+    try:
+        total = _mps_physical_bytes()
+    except (AttributeError, OSError):
+        return False
+    return (type(total) is int and 0 < total < _MPS_EXACT_BYTES
+            and limit <= _mps_budget(total, total - _mps_headroom(total)))
+
+
 def _ram_for_mps():
     try:
-        free = available_ram() - _MPS_RESERVE
+        import psutil
+        ram = psutil.virtual_memory()
+        total, available = ram.total, ram.available
     except (InterruptedError, TimeoutError, PermissionError):
         raise
-    except (ImportError, OSError, RuntimeError) as exc:
+    except (ImportError, AttributeError, OSError, RuntimeError, TypeError, ValueError, OverflowError) as exc:
         raise MpsUnavailable('无法确认可用统一内存。') from exc
+    # Do not coerce floats, booleans or sentinel counters into allocator inputs.
+    if (type(total) is not int or type(available) is not int
+            or not 0 < total < _MPS_EXACT_BYTES or not 0 <= available <= total):
+        raise MpsUnavailable('统一内存统计无效。')
+    free = available - _mps_headroom(total)
     if free <= 0:
         raise MpsMemoryError('统一内存余量不足。')
-    return free
+    return total, free
 
 
 def check_mps(torch):
     if not _arm_mac() or not _mps_limit:
         raise MpsUnavailable('Apple GPU 未就绪。')
     torch.mps.synchronize()
-    _ram_for_mps()
+    total, _ = _ram_for_mps()
     allocated = torch.mps.current_allocated_memory()
     driver = torch.mps.driver_allocated_memory()
-    if type(allocated) is not int or type(driver) is not int or not 0 < allocated <= driver:
+    if type(allocated) is not int or type(driver) is not int or not 0 < allocated <= driver <= total:
         raise MpsUnavailable('Apple GPU 内存统计无效。')
-    if allocated >= _mps_limit or driver >= _mps_driver_limit:
+    if allocated >= _mps_limit or driver >= _mps_driver_guard(_mps_limit):
         raise MpsMemoryError('Apple GPU 内存超出预算。')
     return dict(mps_allocated_bytes=allocated, mps_driver_bytes=driver, mps_limit_bytes=_mps_limit)
 
 
 def configure_mps(torch, *, wemm=False):
     """Called only after acquiring the lease. Probe before loading weights."""
-    global _mps_limit, _mps_driver_limit
+    global _mps_limit
     _mps_limit = 0
     if not _arm_mac():
         raise MpsUnavailable('MPS 需要原生 Apple Silicon。')
     if os.environ.get('PYTORCH_ENABLE_MPS_FALLBACK', '0') not in ('', '0'):
         raise RuntimeError('禁止隐式 MPS 算子降级。')
-    free = _ram_for_mps()
+    total, free = _ram_for_mps()
     try:
         if not torch.backends.mps.is_available():
             raise MpsUnavailable('PyTorch MPS 不可用。')
         recommended = torch.mps.recommended_max_memory()
         # A zero fraction disables the allocator guard. Only accept a Metal byte count.
-        if wemm and (type(recommended) is not int or not 0 < recommended < 1 << 64):
+        if type(recommended) is not int or not 0 < recommended <= total:
             raise MpsUnavailable('无法确认 Metal 建议内存额度。')
-        # Unified memory: leave room for the OS plus driver and video buffers.
-        cap = 9_000_000_000 if wemm else 8_000_000_000
-        limit = min(cap, recommended * 4 // 5, free)
-        if type(limit) is not int or limit < 1 << 30:
+        # WeMM checks its higher model minimum in _MpsBudget.begin(), also
+        # used by the diagnostic to report the actual budget on small Macs.
+        limit = _mps_budget(recommended, free)
+        if limit < _MPS_MIN_BYTES:
             raise MpsMemoryError('Apple GPU 可用内存不足。')
         torch.mps.set_per_process_memory_fraction(limit / recommended)
         test = torch.ones((1,), device='mps')
         if test.device.type != 'mps' or test.add(1).item() != 2:
             raise MpsUnavailable('Apple GPU 计算验证失败。')
-        _mps_driver_limit = 10_000_000_000 if wemm else 9_000_000_000
         _mps_limit = limit
         return check_mps(torch)
     except MpsUnavailable:
         _mps_limit = 0
         raise
-    except (AttributeError, RuntimeError, OSError) as exc:
+    except (AttributeError, RuntimeError, OSError, TypeError, ValueError, OverflowError) as exc:
         _mps_limit = 0
         if isinstance(exc, (InterruptedError, TimeoutError, PermissionError)):
             raise

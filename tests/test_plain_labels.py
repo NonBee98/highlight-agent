@@ -41,7 +41,7 @@ class PlainLabels(unittest.TestCase):
 
     def test_main_buttons_and_export_payload(self):
         ui = self.ui
-        self.assertEqual((ui.p_run.value, ui.start_btn.value), ('开始预处理', '开始运行'))
+        self.assertEqual((ui.p_run.value, ui.start_btn.value), ('开始预处理', '开始高级处理'))
         for button, name, action in [(ui.render_btn, '生成成片', 'render_edited'),
                                      (ui.export_btn, '导出剪辑表', 'on_export_edl')]:
             self.assertEqual(button.value, name)

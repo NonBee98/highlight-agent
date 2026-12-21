@@ -15,16 +15,18 @@ prepare() {
         export PIP_NO_INDEX=1
     fi
     python=${PYTHON:-python3}
-    if [[ -z ${PYTHON:-} ]] && ! "$python" -IB -c 'import sys; sys.exit(sys.version_info[:2] < (3, 12))' 2>/dev/null; then
-        python=python3.12
+    if [[ -z ${PYTHON:-} ]] && ! "$python" -IB -c 'import sys; sys.exit(sys.version_info[:2] < (3, 11))' 2>/dev/null; then
+        for alternative in python3.12 python3.11 python3.13 python3.14 python3.15; do
+            if command -v "$alternative" >/dev/null; then python=$alternative; break; fi
+        done
     fi
-    "$python" -IB -c 'import sys, venv; sys.exit(sys.version_info[:2] < (3, 12))' ||
-        fail '需要带 venv 的 Python 3.12 或更高版本，可用 PYTHON 指定解释器路径。'
-    # 即使终端本身运行在 Rosetta 下，也按硬件检查所选解释器。
-    if [[ $OSTYPE == darwin* ]] && /usr/bin/arch -arm64 /usr/bin/true 2>/dev/null; then
-        "$python" -IB -c 'import platform, sys
-if platform.machine().lower() != "arm64":
-    sys.exit("Apple Silicon 需要原生 arm64 Python，请关闭 Rosetta，用 PYTHON 指定解释器路径。")'
+    "$python" -IB -c 'import sys, venv; sys.exit(sys.version_info[:2] < (3, 11))' ||
+        fail '需要带 venv 的 Python 3.11 或更高版本，可用 PYTHON 指定解释器路径。'
+    # 翻译环境仍能剪辑；独立 AI 安装器才需要原生架构。
+    if [[ $OSTYPE == darwin* ]] && /usr/bin/arch -arm64 /usr/bin/true 2>/dev/null &&
+        ! "$python" -IB -c 'import platform, sys; sys.exit(platform.machine().lower() != "arm64")'; then
+        export HIGHLIGHT_AUTO_RUNTIME=0
+        printf '%s\n' '当前解释器以兼容模式运行，将只安装编辑器。使用 Apple GPU 请选原生 arm64 Python。' >&2
     fi
     # macOS 的 realpath 不支持 GNU -e；从脚本实际位置定位源码（也支持软链接）。
     repo=$("$python" -IB -c 'from pathlib import Path
@@ -103,6 +105,6 @@ except Exception as exc:
     raise SystemExit(safe_error(exc) + "基础剪辑器已保留。")
 if mode != "editor-only":
     print("独立 PyTorch " + runtime_label(mode) + " 运行库已就绪。")'
-    printf '基础安装完成，已包含 FFmpeg。直接运行：\n  %q -I -m highlight_agent\n  %q --help\n' \
+    printf '基础安装完成。直接运行：\n  %q -I -m highlight_agent\n  %q --help\n' \
         "$env_python" "$env_dir/bin/highlight"
 fi

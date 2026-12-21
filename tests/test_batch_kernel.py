@@ -49,7 +49,7 @@ class Budget:
     """Counters only, including a pool where not every unused byte is releasable."""
     def __init__(self):
         self.cuda = self
-        self.limit = 7_775_000_000
+        self.total, self.limit = 8 << 30, 7424 << 20
         self.reserved = self.allocated = 6_600_000_000
         self.reclaim = 0
         self.calls = []
@@ -281,11 +281,11 @@ class BatchKernelTests(unittest.TestCase):
             self.assertIsNone(self.pair())  # fragmented pool, nothing released
             transfer.assert_not_called()
         self.assertFalse(self.model.calls)
-        self.assertEqual(b.calls, ['begin', 'release', 'stats'])
+        self.assertEqual(b.calls, ['begin', 'release', 'begin', 'stats'])
         self.assertIsNone(self.model.model.rope_deltas)
         b.reclaim = b.reserved - b.allocated
         self.assertEqual(len(self.pair()), 2)
-        self.assertEqual(b.calls[-3:], ['begin', 'release', 'stats'])
+        self.assertEqual(b.calls[-4:], ['begin', 'release', 'begin', 'stats'])
         self.assertEqual(self.hits, [False, False, True, True])
         need = kernel['_workspace_bytes'](self.model.config, self.model.calls[0][1], 192)
         self.assertGreater(need, 128 << 20)
@@ -294,7 +294,7 @@ class BatchKernelTests(unittest.TestCase):
         self.assertEqual(b.calls[-2:], ['begin', 'stats'])
         b.allocated = b.reserved = b.reserved - 1
         self.assertEqual(len(self.pair()), 2)
-        b.limit = (7_775_000_000 if sys.platform == 'win32' else 8_000_000_000) + 1
+        b.limit = b.total
         with self.assertRaises(RuntimeError):
             self.pair()
         self.assertEqual(len(self.model.calls), 2)
@@ -385,10 +385,10 @@ class BatchKernelTests(unittest.TestCase):
     def test_worker_entry_and_byte_cap_with_synthetic_allocator(self):
         worker = runpy.run_path(str(_SRC / 'highlight_agent/agent/wemm_worker.py'))
         answer = worker['_batch_answer']
-        cap = 7_775_000_000 if sys.platform == 'win32' else 8_000_000_000
-        total, peak = 24 << 30, cap
+        total, available = 24 << 30, (16 << 30) + 37
+        cap = peak = available - total // 16
         fractions = []
-        cuda = NS(mem_get_info=lambda _: (16 << 30, total),
+        cuda = NS(mem_get_info=lambda _: (available - self.budget.reserved, total),
                   set_per_process_memory_fraction=lambda value, device: fractions.append(value),
                   get_per_process_memory_fraction=lambda _: fractions[-1], reset_peak_memory_stats=lambda _: None,
                   memory_reserved=self.budget.memory_reserved, memory_allocated=self.budget.memory_allocated,

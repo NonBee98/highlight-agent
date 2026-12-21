@@ -141,18 +141,38 @@ class SplitInteraction(unittest.TestCase):
         }
         const title=L.title;
         L.focus(); key('Space'); reflow({});
-        assert(left.hidden && !right.hidden); assert.equal(bar('left'),undefined);
+        assert(left.hidden && !right.hidden); assert.equal(bar('left').dataset.collapsed,'1');
         assert.equal(width(),initial+238-48); assert.equal(L.attrs['aria-expanded'],'false');
         assert.notEqual(L.title,title); assert.equal(L.title,L.attrs['aria-label']);
         assert.equal(doc.activeElement,L); assert.equal(state(),before);
         R.focus(); key('Enter'); reflow({});
-        assert.deepEqual(bars(),[bar('timeline')]); assert.equal(width(),row.getBoundingClientRect().width-48-8);
+        assert.equal(bars().length,3); assert.equal(bar('right').dataset.collapsed,'1'); assert.equal(width(),row.getBoundingClientRect().width-48-8);
         assert.equal(doc.activeElement,R); assert.equal(state(),before);
         L.fire('click'); assert(!left.hidden && right.hidden); assert.equal(bar('left'),original);
         R.fire('click'); assert.equal(width(),initial); assert.equal(saved.size,0);
         assert.equal(row.children[0],left); assert.equal(row.children.at(-1),right);
         assert.equal(s.mounted,track); assert.equal(state(),before);
         doc.activeElement=row; key('Space'); assert.equal(video.pauses,1); // Outside the buttons, normal playback.
+        ''')
+
+    def test_restore_bars_click_drag_cancel_and_keyboard(self):
+        self.run_js(r'''
+        for (const side of ['left','right']) {
+          const p=boot(), b=p.bar(side), fold=p.fold(side), pane=p[side], sign=side==='left'?1:-1;
+          const drag=side==='left'?230:-295;
+          b.fire('pointerdown'); b.fire('pointerup',{clientX:100+8*sign});
+          const width=p.prefs()[side]; fold.click(); assert(pane.hidden);
+          assert.match(b.title,/点击展开/); assert.equal(b.attrs['aria-valuenow'],'0');
+          b.fire('pointerdown'); b.fire('pointerup',{clientX:102});
+          assert(!pane.hidden); assert.equal(+b.attrs['aria-valuenow'],width);
+          fold.click(); b.fire('pointerdown'); b.fire('pointermove',{clientX:100+drag});
+          assert(!pane.hidden); p.key('Escape'); assert(pane.hidden); assert.equal(p.prefs()[side],width);
+          assert(p.prefs()[side+'Folded']); b.fire('pointerdown'); b.fire('pointerup',{clientX:100+drag});
+          assert(!pane.hidden); assert.equal(p.prefs()[side],side==='left'?278:295);
+          assert(!p.prefs()[side+'Folded']); fold.click(); b.focus(); p.key('Space');
+          assert(!pane.hidden); assert.equal(p.video.pauses,0);
+          fold.click(); b.focus(); p.key('Enter'); assert(!pane.hidden);
+        }
         ''')
 
     def test_collapsed_rail_actions_and_native_keyboard_activation(self):
@@ -167,11 +187,13 @@ class SplitInteraction(unittest.TestCase):
           assert(b.title && b.attrs['aria-label']===b.title); assert.match(b.innerHTML,/<svg aria-hidden="true"/);
         }
         assert.equal(doc.activeElement,L); assert.deepEqual(clicked,[]);
+        assert.equal(action('prep').title, '开始预处理');
+        assert.equal(action('advanced').title, '开始高级处理');
         assert(action('save').disabled); action('save').click();
         controls['#save_project'].disabled=false; mutate(); assert(!action('save').disabled);
         action('import').click(); action('prep').focus(); key('Space'); action('advanced').focus(); key('Enter');
         action('open').click(); action('save').click(); action('settings').focus(); key('Space');
-        assert.deepEqual(clicked,['#video_src input[type=file]','#prep_cfg_btn','#route_cfg_btn',
+        assert.deepEqual(clicked,['#video_src input[type=file]','#prep_start','#advanced_start',
           '#open_project','#save_project','#assess_cfg_btn']);
         assert(left.hidden); assert.equal(video.pauses,0);
         action('gallery').focus(); key('Space');
@@ -184,11 +206,11 @@ class SplitInteraction(unittest.TestCase):
     def test_settings_keyboard_focus_returns_after_switching_categories(self):
         self.run_js(r'''
         const {fold,action,doc,controls,clicked,key,video,win}=boot();
-        fold('left').click(); const b=action('advanced'); b.focus();
+        fold('left').click(); const b=action('settings'); b.focus();
         const panels=[{},{}], query=doc.querySelector; doc.body={};
         doc.querySelector=s=>s==='.pop-wrap:not(.pop-hidden)' ? doc.popup : query(s);
         doc.querySelectorAll=s=>s==='.pop-wrap' ? panels : [];
-        controls['#route_cfg_btn'].addEventListener('click',()=>doc.activeElement=doc.popup=panels[0]);
+        controls['#assess_cfg_btn'].addEventListener('click',()=>doc.activeElement=doc.popup=panels[0]);
         let changed,disconnected=false;
         win.MutationObserver=class {
           constructor(fn){changed=fn;}
@@ -198,24 +220,27 @@ class SplitInteraction(unittest.TestCase):
         key('Space'); assert.equal(doc.activeElement,panels[0]);
         doc.activeElement=doc.popup=panels[1]; changed(); assert(!disconnected);
         doc.popup=null; doc.activeElement=doc.body; changed(); assert(disconnected);
-        assert.equal(doc.activeElement,b); assert.equal(video.pauses,0); assert.deepEqual(clicked,['#route_cfg_btn']);
+        assert.equal(doc.activeElement,b); assert.equal(video.pauses,0); assert.deepEqual(clicked,['#assess_cfg_btn']);
         ''')
 
     def test_rail_rechecks_replaced_disabled_and_blocked_targets(self):
         self.run_js(r'''
         const {rail,fold,action,doc,row,bar,controls,control,clicked,mutate}=boot();
         fold('left').click(); const prep=action('prep');
-        controls['#prep_cfg_btn'].disabled=true; prep.click(); assert(prep.disabled);
-        control('#prep_cfg_btn'); mutate(); assert(!prep.disabled);
+        controls['#prep_start'].getAttribute=k=>k==='aria-busy'?'true':null;
+        mutate(); assert.equal(prep.attrs['aria-busy'],'true'); assert(prep.disabled);
+        controls['#prep_start'].getAttribute=()=>null;
+        controls['#prep_start'].disabled=true; prep.click(); assert(prep.disabled);
+        control('#prep_start'); mutate(); assert(!prep.disabled);
         delete controls['#video_src input[type=file]']; control('#video_src button[title=Clear]'); mutate();
         assert(action('import').disabled); action('import').click();
-        delete controls['#route_cfg_btn']; mutate(); assert(action('advanced').disabled);
+        delete controls['#advanced_start']; mutate(); assert(action('advanced').disabled);
         controls['#open_project'].disabled=true; mutate(); assert(action('open').disabled);
         row.inert=true; prep.click(); row.inert=false;
         doc.popup={}; prep.click(); action('gallery').click(); doc.popup=null; assert(rail());
         bar('right').fire('pointerdown'); prep.click(); bar('right').fire('pointercancel');
         assert.deepEqual(clicked,[]);
-        prep.click(); fold('left').click(); prep.click(); assert.deepEqual(clicked,['#prep_cfg_btn']);
+        prep.click(); fold('left').click(); prep.click(); assert.deepEqual(clicked,['#prep_start']);
         ''')
 
     def test_double_fold_reload_breakpoints_dialog_and_manual_sizes(self):
@@ -232,7 +257,7 @@ class SplitInteraction(unittest.TestCase):
           assert.deepEqual(b.timeline.children.filter(x=>x.dataset.haFold),[b.fold('right')]);
           assert.equal(b.rail().children[0],b.fold('left'));
           assert.equal(b.row.children.filter(el=>el.dataset.haRail).length,1);
-          assert.equal(b.bars().length,1); assert(b.bar('timeline'));
+          assert.equal(b.bars().length,3); assert(b.bar('timeline'));
         };
         both(); const stored=b.prefs(); b.resize(960);
         assert(b.left.hidden && b.right.hidden && b.rail()); assert.deepEqual(b.prefs(),stored);
@@ -327,8 +352,8 @@ function boot(saved=new Map(), lateInfo=false) {
     el.addEventListener('click',()=>clicked.push(selector));return el;
   }
   left.querySelector=s=>controls[s]||null;
-  for(const s of ['#video_src input[type=file]','#prep_cfg_btn','#route_cfg_btn','#clip_gallery .gallery-grid',
-      '#open_project','#assess_cfg_btn','#prep_start','#advanced_start','#render_btn'])control(s);
+  for(const s of ['#video_src input[type=file]','#prep_start','#advanced_start','#clip_gallery .gallery-grid',
+      '#open_project','#assess_cfg_btn','#prep_cfg_btn','#route_cfg_btn','#render_btn'])control(s);
   control('#save_project',true);
   const prefs=()=>JSON.parse([...saved.values()][0] || '{}');
   for (const [parent,kids] of [[row,[left,center,right]],[center,[monitor,timeline]]]) {

@@ -844,6 +844,75 @@ class HighlightAgent:
 
     # ---------- 对外：主流程 ----------
 
+    def _cancel_requested(self):
+        return bool(self._cancel and self._cancel.is_set())
+
+    def _prepare_segments(self, segments_path):
+        c = self.ctx
+        yield self._step_begin("segments", "load_segments",
+                               {"segments_path": segments_path})
+        t0 = time.time()
+        c["probe"] = T.probe_video(c["render_video"])
+        r = self._load_segments()
+        self._exclude_black(r)
+        self._load_extra_ctx()     # 运动管线：载入/计算运动采样
+        if c["probe"].get("has_audio") and not self._cancel_requested():
+            self._start_asr()      # 语音转录与视觉描述并行
+        else:
+            self._asr_sents, self._asr_thread = [], None
+        yield self._step_done("segments", "load_segments", r, t0)
+
+    def _describe_segments(self):
+        c = self.ctx
+        yield self._prog_stage("director",
+                               (len(c["segments"]) + 5) // 6)
+        yield self._step_begin("director", "role1_编导",
+                               {"segments": len(c["segments"])})
+        t0 = time.time()
+        for ev in self._role_director():
+            yield ev
+        r = {"described": len(c.get("seg_descs", {}))}
+        yield self._step_done("director", "role1_编导", r, t0)
+
+    def _select_narrative(self):
+        c = self.ctx
+        yield self._prog_stage("narrative", 1)
+        yield self._step_begin("narrative", "role1.5_叙事分析",
+                               {"segments": len(c["segments"])})
+        t0 = time.time()
+        for ev in self._role_narrative():
+            yield ev
+        r = {"picks": c["narrative"]["picks"],
+             "filler": c["narrative"]["filler"]}
+        yield self._step_done("narrative", "role1.5_叙事分析", r, t0)
+        yield self._prog_unit("narrative")
+
+    def _review_candidates(self):
+        c = self.ctx
+        yield self._prog_stage("reviewer",
+                               len(c["director"]["picks"]))
+        yield self._step_begin("reviewer", "role2_评审",
+                               {"picks": len(c["director"]["picks"])})
+        t0 = time.time()
+        for ev in self._role_reviewer():
+            yield ev
+        yield self._step_done("reviewer", "role2_评审",
+                              {"reviewed": len(c["reviews"]),
+                               "top3": sorted(c["reviews"],
+                                              key=lambda x: -x["total"])[:3]},
+                              t0)
+
+    def _assemble_edit(self, target_clips, target_duration):
+        c = self.ctx
+        yield self._prog_stage("editor", 1)
+        yield self._step_begin("editor", "role3_剪辑师",
+                               {"target_clips": target_clips, "target_duration": target_duration})
+        t0 = time.time()
+        self._role_editor(target_clips)
+        yield self._step_done("editor", "role3_剪辑师",
+                              {"edl": c["edl"]}, t0)
+        yield self._prog_unit("editor")
+
     def run(self, video_path, interval=0, target_clips=4, target_duration=30,
             auto=None, analysis_video=None, render_video=None, mapping=None,
             segments_path=None, motion_path=None):
@@ -873,86 +942,20 @@ class HighlightAgent:
                           "params": c["params"]})
         yield self._set_todo_event()
 
-        def _cancelled():
-            return bool(self._cancel and self._cancel.is_set())
         try:
-            if _cancelled():
-                yield self._emit({"type": "error", "message": "项目已关闭，任务取消"})
-                return
-            # 阶段 0：分段
-            yield self._step_begin("segments", "load_segments",
-                                   {"segments_path": segments_path})
-            t0 = time.time()
-            c["probe"] = T.probe_video(c["render_video"])
-            r = self._load_segments()
-            self._exclude_black(r)
-            self._load_extra_ctx()     # 运动管线：载入/计算运动采样
-            if c["probe"].get("has_audio") and not _cancelled():
-                self._start_asr()      # 语音转录与视觉描述并行
-            else:
-                self._asr_sents, self._asr_thread = [], None
-            yield self._step_done("segments", "load_segments", r, t0)
-            if _cancelled():
-                yield self._emit({"type": "error",
-                                  "message": "项目已关闭，任务取消"})
-                return
-            # 角色 1：编导
-            yield self._prog_stage("director",
-                                   (len(c["segments"]) + 5) // 6)
-            yield self._step_begin("director", "role1_编导",
-                                   {"segments": len(c["segments"])})
-            t0 = time.time()
-            r = None
-            for ev in self._role_director():
-                yield ev
-            r = {"described": len(c.get("seg_descs", {}))}
-            yield self._step_done("director", "role1_编导", r, t0)
-            if _cancelled():
-                yield self._emit({"type": "error",
-                                  "message": "项目已关闭，任务取消"})
-                return
-            # 角色 1.5：全片描述和发言 → 内容初选，双模型交叉
-            yield self._prog_stage("narrative", 1)
-            yield self._step_begin("narrative", "role1.5_叙事分析",
-                                   {"segments": len(c["segments"])})
-            t0 = time.time()
-            for ev in self._role_narrative():
-                yield ev
-            r = {"picks": c["narrative"]["picks"],
-                 "filler": c["narrative"]["filler"]}
-            yield self._step_done("narrative", "role1.5_叙事分析", r, t0)
-            yield self._prog_unit("narrative")
-            if _cancelled():
-                yield self._emit({"type": "error",
-                                  "message": "项目已关闭，任务取消"})
-                return
-            # 角色 2：评审
-            yield self._prog_stage("reviewer",
-                                   len(c["director"]["picks"]))
-            yield self._step_begin("reviewer", "role2_评审",
-                                   {"picks": len(c["director"]["picks"])})
-            t0 = time.time()
-            for ev in self._role_reviewer():
-                yield ev
-            yield self._step_done("reviewer", "role2_评审",
-                                  {"reviewed": len(c["reviews"]),
-                                   "top3": sorted(c["reviews"],
-                                                  key=lambda x: -x["total"])[:3]},
-                                  t0)
-            if _cancelled():
-                yield self._emit({"type": "error",
-                                  "message": "项目已关闭，任务取消"})
-                return
-            # 角色 3：剪辑师
-            yield self._prog_stage("editor", 1)
-            yield self._step_begin("editor", "role3_剪辑师",
-                                   {"target_clips": target_clips, "target_duration": target_duration})
-            t0 = time.time()
-            r = self._role_editor(target_clips)
-            yield self._step_done("editor", "role3_剪辑师",
-                                  {"edl": c["edl"]}, t0)
-            yield self._prog_unit("editor")
-            if _cancelled():
+            steps = (
+                self._prepare_segments(segments_path),
+                self._describe_segments(),
+                self._select_narrative(),
+                self._review_candidates(),
+                self._assemble_edit(target_clips, target_duration),
+            )
+            for step in steps:
+                if self._cancel_requested():
+                    yield self._emit({"type": "error", "message": "项目已关闭，任务取消"})
+                    return
+                yield from step
+            if self._cancel_requested():
                 yield self._emit({"type": "error", "message": "项目已关闭，任务取消"})
                 return
         except Exception as e:

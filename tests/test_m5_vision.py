@@ -38,6 +38,7 @@ class VisionProtocol(unittest.TestCase):
         self.clips = [dict(start=i, end=i + 1) for i in range(3)]
         self.cancel = Event()
         accel.bind(self.cancel, 'auto')
+        self.enterContext(patch.object(native_runtime, '_mps_physical_bytes', return_value=256 << 30))
         self.enterContext(patch.object(platform, 'machine', return_value='ARM64'))
         self.enterContext(patch.multiple(vi, sys=NS(platform='darwin'), _ROOT=str(self.root), _PYTHON=self.source,
                                          _samples=lambda *args: iter(enumerate([_PIXELS] * 3)),
@@ -68,6 +69,17 @@ class VisionProtocol(unittest.TestCase):
                                               clips=2, sampled=3, returned=2, **_USAGE))
         self.assertIn('MPS', accel.report(self.cancel)['viclip'])
 
+    def test_mps_large_budget_and_in_range_drift(self):
+        large = dict(_USAGE, mps_driver_bytes=130 << 30, mps_limit_bytes=128 << 30)
+        self.launch.side_effect = [self.process(_packet(usage=large) + _packet(2, usage=large)),
+                                   self.process(_packet() + _packet(2, usage=large))]
+        self.run_vision()
+        self.assertEqual(vi.last_stats()['mps_limit_bytes'], 128 << 30)
+        with self.assertRaisesRegex(accel.DeviceError, '内存上限发生变化'):
+            self.run_vision()
+        self.assertEqual(self.launch.call_count, 2)
+        self.assertEqual(vi.last_stats(), {})
+
     def test_mps_hardware_error_only_retries_in_auto(self):
         cpu = struct.pack('<QQQ', 42, 0, 0) + np.eye(3, 512, dtype='<f4').tobytes()
         self.launch.side_effect = [self.process(_packet(), 26), self.process(cpu)]
@@ -82,7 +94,7 @@ class VisionProtocol(unittest.TestCase):
             accel.bind(self.cancel, _MPS.key)
         self.devices.return_value = _AUTO[:1]
         self.launch.side_effect = [self.process(code=26)]
-        with self.assertRaisesRegex(accel.DeviceError, 'MPS'):
+        with self.assertRaisesRegex(accel.DeviceError, 'MPS.*统一内存'):
             self.run_vision()
         self.assertEqual(self.launch.call_count, 3)
         self.assertEqual(vi.last_stats(), {})
@@ -96,7 +108,8 @@ class VisionProtocol(unittest.TestCase):
                  (_packet(vector=_VECTOR * np.nan), 0), (_packet(vector=2 * _VECTOR), 0)]
         cases.extend((b'', code) for code in (20, 21, 22, 23, 24, 25, -9))
         for key, value in [('mps_allocated_bytes', 0), ('mps_driver_bytes', 1),
-                           ('mps_driver_bytes', 9_000_000_000), ('mps_limit_bytes', 8_000_000_001),
+                           ('mps_driver_bytes', _USAGE['mps_limit_bytes'] * 9 // 8),
+                           ('mps_limit_bytes', (1 << 64) - 1), ('mps_limit_bytes', 256 << 30),
                            ('mps_limit_bytes', 400_000_000)]:
             cases.append((_packet(usage=dict(_USAGE, **{key: value})), 26))
         for index, (data, code) in enumerate(cases):
@@ -244,10 +257,15 @@ class VisionWorker(unittest.TestCase):
                               current_allocated_memory=Mock(return_value=_USAGE['mps_allocated_bytes']),
                               driver_allocated_memory=Mock(return_value=_USAGE['mps_driver_bytes']))
         self.torch.ones = Mock(return_value=NS(device=self.tensor.device, add=lambda n: NS(item=lambda: 1 + n)))
-        with patch.multiple(native_runtime, sys=self.system, available_ram=lambda: 16_000_000_000, _mps_limit=0):
+        ram = NS(total=24 << 30, available=16_000_000_000)
+        with patch.multiple(native_runtime, sys=self.system, _mps_limit=0), \
+                patch.dict(sys.modules, psutil=NS(virtual_memory=lambda: ram)):
             self.assertEqual(worker._native_main(), 0)
             self.assertEqual(self.stream.getvalue(), _packet(usage=dict(_USAGE, mps_limit_bytes=8_000_000_000)))
             self.torch.mps.set_per_process_memory_fraction.assert_called_once_with(.8)
+            ram.available = 4 << 30
+            self.assertEqual(worker._native_main(), 26)
+            ram.available = 16_000_000_000
             self.torch.backends.mps.is_available.return_value = False
             self.assertEqual(worker._native_main(), 26)
 

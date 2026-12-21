@@ -10,18 +10,18 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from portable_ffmpeg import Architectures, OperatingSystems, core
-
 from highlight_agent import entrypoints, media_tools, paths, win_media
 
 
 class WindowsPolicy(unittest.TestCase):
+    @unittest.skipUnless(media_tools.editor_payload(), 'requires portable-ffmpeg dependency')
     def test_manifest(self):
+        from portable_ffmpeg import Architectures, OperatingSystems, core
         config = core.DOWNLOAD_URLS[OperatingSystems.WINDOWS][Architectures.AMD64]
         self.assertEqual(media_tools._PAYLOADS['windows'],
                          (config.cache_id, config.sha256, config.binary_sha256))
 
-    def test_interpreter_gate(self):
+    def test_interpreter_gate_is_only_for_locked_installs(self):
         with patch.object(sys, 'platform', 'win32'), patch.object(os, 'name', 'nt'), \
                 patch.object(platform, 'machine', return_value='AMD64') as machine, \
                 patch.object(sysconfig, 'get_platform', return_value='win-amd64') as tag, \
@@ -30,15 +30,19 @@ class WindowsPolicy(unittest.TestCase):
             for minor in (13, 14, 15, 99):
                 with patch.object(sys, 'version_info', (3, minor, 0)):
                     self.assertEqual(media_tools.media_platform(), 'windows')
-            with patch.object(sys, 'version_info', (3, 11, 0)), self.assertRaises(media_tools.StartupError):
-                media_tools.media_platform()
+            with patch.object(sys, 'version_info', (3, 11, 0)):
+                self.assertEqual(media_tools.editor_payload(), 'windows')
+                with self.assertRaises(media_tools.StartupError):
+                    media_tools.media_platform()
             tag.return_value = 'win32'
+            self.assertIsNone(media_tools.editor_payload())
             with self.assertRaises(media_tools.StartupError):
                 media_tools.media_platform()
-            tag.return_value = 'win-amd64'
+            tag.return_value = 'win-arm64'
             machine.return_value = 'ARM64'
+            self.assertIsNone(media_tools.editor_payload())
             with self.assertRaises(media_tools.StartupError):
-                entrypoints._prepare_data()
+                media_tools.media_platform()
 
     def test_local_data(self):
         local = PureWindowsPath(r'C:\用户 空间\AppData\Local')
@@ -90,7 +94,7 @@ class WindowsPolicy(unittest.TestCase):
                 win_media._command(args, (), {}, {'ffprobe': (path, swapped)})
 
 
-@unittest.skipUnless(sys.platform == 'win32', 'requires installed win_amd64 wheel and NTFS')
+@unittest.skipUnless(sys.platform == 'win32', 'requires Windows and NTFS')
 class NativeWindows(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -106,8 +110,23 @@ class NativeWindows(unittest.TestCase):
             entrypoints._prepare_data()
         self.assertEqual(list(outside.iterdir()), [])
 
+    def test_external_path_rejects_junction_before_probe(self):
+        import _winapi
+        outside = self.home / 'outside'
+        outside.mkdir()
+        link = self.home / 'tools'
+        _winapi.CreateJunction(str(outside), str(link))
+        root = entrypoints._prepare_data()
+        with patch.dict(os.environ, HIGHLIGHT_FFMPEG_DIR=str(link)), \
+                patch.object(sysconfig, 'get_platform', return_value='win-arm64'), \
+                patch.object(subprocess, 'run', side_effect=AssertionError('probe before pinning')), \
+                self.assertRaisesRegex(media_tools.StartupError, 'HIGHLIGHT_FFMPEG_DIR'), media_tools.media_path(root):
+            self.fail('accepted junction')
+
+    @unittest.skipUnless(media_tools.editor_payload() == 'windows', 'requires win_amd64 wheel')
     def test_offline_lock_and_tamper(self):
         root = entrypoints._prepare_data()
+        os.environ['HIGHLIGHT_FFMPEG_DIR'] = str(self.home)
         with patch('urllib.request.urlopen', side_effect=AssertionError('unexpected download')), \
                 media_tools.media_path(root):
             folder = Path(os.get_exec_path()[0])

@@ -20,17 +20,25 @@ from .paths import data_root
 
 
 # No recursive discovery, including inside the two Python packages.
-_PACKAGE = '''__init__ __main__ ai_bundle app bootstrap clip_gallery desktop_layout editor_dialog editor_wheels
-entrypoints frame_tools highlight_cli mac_check manual_physics media_tools mobile_restore model_fetch
-model_guide native_bundle native_bundle_lock nle_assets paths project_folder project_ui runtime_setup
-scene_ui settings_hub ui_scale weight_manager weight_ui weight_win win_media windows_install workspace_split'''
+_PACKAGE = '''__init__ __main__ agent_actions ai_bundle app bootstrap clip_details clip_gallery clip_notes
+clip_review desktop_layout editor_dialog editor_events editor_layout editor_preferences
+editor_sessions editor_wheels entrypoints export_actions frame_actions frame_tools
+highlight_cli installer_cli installer_runtime installer_source mac_check manual_physics
+media_tools mobile_restore model_fetch model_guide native_bundle native_bundle_lock nle_assets
+nle_base_styles nle_controls nle_files nle_inspector nle_menu nle_pins nle_playback
+nle_processing nle_settings nle_state nle_timeline nle_workspace_styles paths prep_actions
+prep_defaults processing_jobs project_actions project_folder project_ui provider_settings
+runtime_setup scene_actions scene_ui settings_hub source_actions timeline_state
+timeline_updates timeline_view ui_scale weight_manager weight_panel_transfer weight_ui
+weight_win win_media windows_install workspace_split'''
 _AGENT = '''__init__ acceleration assessment_runtime clip_assessment config core device_ui event_focus
-hardware_video internvl_runtime internvl_worker local_models local_visual memory model_devices motion
-native_runtime pipeline_local pipeline_motion pipeline_wemm preprocess project_state project_store
-project_store_windows qwen_runtime qwen_worker routes scene_anchor scene_backend scene_highlight
-scene_pairs scene_physics seccomp_loader shot_features shot_merge shot_tags target_merge tools trace
-track_video viclip_runtime viclip_worker wemm_batch wemm_native wemm_pool wemm_runtime
-wemm_windows_pool wemm_worker'''
+hardware_video internvl_runtime internvl_worker local_models local_visual memory model_devices
+motion native_runtime pipeline_local pipeline_motion pipeline_wemm preprocess preprocess_media
+preprocess_merge project_state project_store project_store_windows qwen_runtime qwen_worker
+routes scene_anchor scene_backend scene_highlight scene_pairs scene_physics seccomp_loader
+shot_features shot_merge shot_tags target_merge tools trace track_video viclip_runtime
+viclip_worker wemm_batch wemm_decisions wemm_devices wemm_inputs wemm_native wemm_pool
+wemm_runtime wemm_segments wemm_snapshot wemm_windows_pool wemm_worker'''
 _ICONS = '''check clapperboard download minus pause play plus redo repeat reset scissors settings
 skip-back skip-forward square-plus trash undo x zoom-in zoom-out'''
 _PKG = 'src/highlight_agent'
@@ -62,6 +70,11 @@ _REQUIREMENT = re.compile(
     rf'(?:=={_VERSION}|>={_VERSION},<{_VERSION})'
 )
 _MARKERS = {
+    'python_version < "3.12"',
+    'python_version >= "3.12"',
+    'sys_platform == "win32" and (platform_machine == "AMD64" or platform_machine == "x86_64" or platform_machine == "amd64")',
+    'sys_platform == "linux" and (platform_machine == "x86_64" or platform_machine == "amd64" or platform_machine == "aarch64" or platform_machine == "arm64")',
+    'sys_platform == "darwin" and (platform_machine == "x86_64" or platform_machine == "arm64")',
     'sys_platform == "darwin" and platform_machine == "x86_64" and python_version < "3.14"',
     'sys_platform == "darwin" and platform_machine == "x86_64" and python_version >= "3.14"',
     'sys_platform != "darwin" or platform_machine != "x86_64"',

@@ -10,6 +10,13 @@ SPLIT_CSS = r"""
 #main_row [data-ha-split=left], #main_row [data-ha-split=right] {
   top: 0; bottom: 0; width: var(--ha-gutter); cursor: col-resize;
 }
+/* Keep the hit area inside the gutter, including the outer edge of a folded inspector. */
+#nle-tab #main_row:has(> .nle-side:last-child[hidden]) > .nle-center { margin-right: var(--ha-gutter) !important; }
+#main_row [data-ha-split][data-collapsed] { z-index: 12; }
+#main_row [data-ha-split=left][data-collapsed] { left: 48px !important; }
+#main_row [data-ha-split=right][data-collapsed] { right: 0 !important; }
+#main_row [data-ha-split][data-collapsed]::before { height: calc(100% - 4px); width: 2px; }
+#main_row [data-ha-split][data-collapsed]:is(:hover,:focus-visible,[data-active])::before { width: 3px; }
 #main_row [data-ha-split=timeline] {
   left: 0; right: 0; height: var(--ha-gutter); cursor: row-resize;
 }
@@ -57,6 +64,12 @@ SPLIT_CSS = r"""
 }
 #main_row [data-ha-rail] button[data-ha-fold] { color: var(--studio-gold); background: #f6b34a12; }
 #main_row [data-ha-rail] button[data-ha-action=open] { margin-top: auto; }
+#main_row [data-ha-rail] button:is([data-ha-action=prep],[data-ha-action=advanced]) {
+  color: var(--studio-gold); background: #f6b34a14;
+}
+#main_row [data-ha-rail] button[aria-busy=true] {
+  color: #241907; background: var(--studio-gold); opacity: 1; cursor: progress;
+}
 #main_row [data-ha-rail] button:not(:disabled):is(:hover, :focus-visible) {
   background: #f6b34a20; color: var(--studio-gold, #f6b34a);
 }
@@ -113,6 +126,7 @@ SPLIT_JS = r"""
     function position(p, size) {
       p.size = size;
       p.el.style[p.edge] = p.size + 'px';
+      if (p.el.dataset.collapsed) return;
       p.el.setAttribute('aria-valuenow', Math.round(p.size));
       p.el.setAttribute('aria-valuetext', Math.round(p.size) + ' 像素');
     }
@@ -130,24 +144,31 @@ SPLIT_JS = r"""
     }
     function finish(save) {
       if (!drag) return;
-      const {p, id, start} = drag;
+      const {p, id, start, folded, moved} = drag;
       drag = null;
       delete p.el.dataset.active;
       if (p.el.hasPointerCapture?.(id)) p.el.releasePointerCapture?.(id);
-      if (save && p.size !== start) commit(p, p.size);
+      if (folded) {
+        // Only commit the fold state on release. Escape/capture loss restores both values.
+        if (save) delete prefs[p.fold];
+        if (!save || !moved) apply(p, prefs[p.name]);
+        showPart(p);
+        if (save && moved) commit(p, p.size);
+        else if (save) store();
+      } else if (save && p.size !== start) commit(p, p.size);
       else apply(p, prefs[p.name]);
     }
     const cancel = () => finish(false);
     const blocked = () => row.inert || d.fullscreenElement || d.querySelector('.pop-wrap:not(.pop-hidden), dialog[open]');
-    // Delegate only to existing controls. The two processing shortcuts open settings,
-    // never start a job. A populated Gradio File has no uploader: never click Clear.
+    // Reuse the actual Gradio start buttons and their selected options. Never
+    // trigger the settings gears, submit empty credentials or click File Clear.
     const rail = d.createElement('nav');
     rail.dataset.haRail = 'left';
     rail.setAttribute('aria-label', '左栏快捷操作');
     const shortcuts = [
       ['import', '导入视频', '#video_src input[type=file]', 'M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4M12 16V3m-5 5 5-5 5 5'],
-      ['prep', '预处理设置', '#prep_cfg_btn', 'M3 6h4m4 0h10M3 12h10m4 0h4M3 18h5m4 0h9M7 4h4v4H7zM13 10h4v4h-4zM8 16h4v4H8z'],
-      ['advanced', '高级处理设置', '#route_cfg_btn', 'M10 3c1 6 2 8 8 9-6 1-7 3-8 9-1-6-2-8-8-9 6-1 7-3 8-9ZM19 2v6m-3-3h6M19 16v5m-2.5-2.5h5'],
+      ['prep', '开始预处理', '#prep_start', 'M7.6 7.6 13 13m-5.4 3.4L19 5M9 6a3 3 0 1 1-6 0 3 3 0 0 1 6 0M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0M15 13l6 4-6 4z'],
+      ['advanced', '开始高级处理', '#advanced_start', 'M10 3c1 6 2 8 8 9-6 1-7 3-8 9-1-6-2-8-8-9 6-1 7-3 8-9ZM19 2v6m-3-3h6M19 16v5m-2.5-2.5h5'],
       ['gallery', '切片预览', '#clip_gallery .gallery-grid', 'M3 4h7v6H3zM14 4h7v6h-7zM3 14h7v6H3zM14 14h7v6h-7z'],
       ['open', '打开项目', '#open_project', 'M3 19V5a1 1 0 0 1 1-1h5l2 3h8a1 1 0 0 1 1 1v3M3 19l3-8h16l-3 8H3Z'],
       ['save', '保存项目', '#save_project', 'M4 3h13l4 4v13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1ZM7 3v6h9V3M7 21v-8h10v8'],
@@ -161,7 +182,9 @@ SPLIT_JS = r"""
       rail.appendChild(button);
       function sync() {
         const target = left.querySelector(selector);
-        button.disabled = !target || target.disabled || !!target.closest?.(':disabled, [aria-disabled=true], [inert]');
+        const busy = target?.getAttribute?.('aria-busy') === 'true';
+        button.setAttribute('aria-busy', String(busy));
+        button.disabled = !target || busy || target.disabled || !!target.closest?.(':disabled, [aria-disabled=true], [inert]');
         return button.disabled ? null : target;
       }
       button.addEventListener('click', () => {
@@ -194,9 +217,10 @@ SPLIT_JS = r"""
     const changes = typeof w.MutationObserver === 'function' ? new w.MutationObserver(syncRail) : null;
     function showRail(show) {
       if (show && !rail.parentNode) {
-        row.insertBefore(rail, center);
+        const divider = parts[0].el;
+        row.insertBefore(rail, divider.parentNode === row ? divider : center);
         changes?.observe(left, {subtree:true, childList:true, attributes:true,
-                                attributeFilter:['disabled','aria-disabled','inert']});
+                                attributeFilter:['disabled','aria-disabled','aria-busy','inert']});
         changes?.observe(row, {attributeFilter:['inert']});
         syncRail();
       } else if (!show && rail.parentNode) {
@@ -204,10 +228,10 @@ SPLIT_JS = r"""
         rail.remove();
       }
     }
-    function showPart(p) {
+    function showPart(p, preview = false) {
       const b = p.button;
       if (b) {
-        const folded = prefs[p.fold] === true;
+        const folded = !preview && prefs[p.fold] === true;
         b.title = (folded ? '展开' : '收起') + (p.name === 'left' ? '左栏' : '右栏');
         b.setAttribute('aria-label', b.title);
         b.setAttribute('aria-expanded', String(!folded));
@@ -218,7 +242,18 @@ SPLIT_JS = r"""
         if (!inRail && b.parentNode !== timeline) timeline.appendChild(b);
         p.pane.hidden = folded;
         if (focused && d.activeElement !== b) b.focus({preventScroll:true});
-        if (folded) { p.el.remove(); return; }
+        const side = p.name === 'left' ? '左栏' : '右栏';
+        p.el.title = folded ? '拖动调整宽度 · 点击展开' + side : p.label + '（双击复位）';
+        p.el.setAttribute('aria-label', folded ? '展开' + side : p.label);
+        p.el.setAttribute('aria-valuemin', folded ? 0 : p.min);
+        if (folded) {
+          p.el.dataset.collapsed = '1';
+          p.el.setAttribute('aria-valuenow', 0);
+          p.el.setAttribute('aria-valuetext', '已收起');
+        } else {
+          delete p.el.dataset.collapsed;
+          position(p, p.size);
+        }
       }
       // Absolute siblings in the gaps: never displace either :first/last-child.
       if (!p.el.parentNode) p.before.parentNode.insertBefore(p.el, p.before);
@@ -260,7 +295,9 @@ SPLIT_JS = r"""
         if (drag || e.button !== 0 || e.isPrimary === false || !Number.isFinite(e[axis]) || blocked()) return;
         try { el.setPointerCapture(e.pointerId); } catch (_) { return; }
         el.focus?.({preventScroll:true});
-        drag = {p, id:e.pointerId, origin:e[axis], start:p.size};
+        const folded = !!p.el.dataset.collapsed;
+        drag = {p, id:e.pointerId, origin:e[axis], start:p.size, folded,
+                edge: folded && p.name === 'left' ? rail.offsetWidth || 48 : 0};
         el.dataset.active = '1';
         e.preventDefault();
       });
@@ -268,10 +305,17 @@ SPLIT_JS = r"""
       function move(e) {
         if (!owns(e) || !Number.isFinite(e[axis])) return;
         const delta = (e[axis] - drag.origin) * p.sign;
-        apply(p, Math.abs(delta) < 2 ? prefs[p.name] : drag.start + delta);
+        if (drag.folded) {
+          if (!drag.moved && Math.abs(delta) < 4) return;
+          if (!drag.moved) showPart(p, true);
+          drag.moved = true;
+          apply(p, drag.edge + delta);
+        } else apply(p, Math.abs(delta) < 2 ? prefs[p.name] : drag.start + delta);
       }
       el.addEventListener('pointermove', move);
-      el.addEventListener('pointerup', e => { if (owns(e)) { move(e); finish(true); } });
+      el.addEventListener('pointerup', e => { if (owns(e)) { move(e); finish(!blocked()); } });
+      // Assistive technology can dispatch a click without a pointer sequence.
+      el.addEventListener('click', e => { if (!e.detail && el.dataset.collapsed) p.button.click(); });
       for (const type of ['pointercancel', 'lostpointercapture'])
         el.addEventListener(type, e => { if (owns(e)) cancel(); });
       el.addEventListener('blur', cancel);
@@ -287,11 +331,16 @@ SPLIT_JS = r"""
       const p = parts.find(part => part.el === e.target);
       if (!p || d.activeElement !== p.el || blocked()) return;
       const k = e.key || e.code, reset = k === 'Enter' || k === 'Home';
+      if (!drag && p.el.dataset.collapsed && (reset || k === ' ' || e.code === 'Space' ||
+          k === (p.name === 'left' ? 'ArrowRight' : 'ArrowLeft'))) {
+        e.stopPropagation(); e.preventDefault(); p.button.click(); return;
+      }
       if (!reset && !(drag && k === 'Escape') && !/^Arrow(Left|Right|Up|Down)$/.test(k)) return;
       e.stopPropagation();
       if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
       e.preventDefault();
       if (drag) { if (k === 'Escape') cancel(); return; }
+      if (p.el.dataset.collapsed) return;
       if (reset) return commit(p, null);
       const keys = p.name === 'timeline' ? ['ArrowUp','ArrowDown'] : ['ArrowLeft','ArrowRight'];
       if (keys.includes(k)) commit(p, p.size + (k === keys[0] ? -1 : 1) * p.sign * (e.shiftKey ? 1 : 6));

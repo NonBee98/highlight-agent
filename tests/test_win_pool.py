@@ -71,12 +71,20 @@ def _fixture():
         wrong = w._win_warm() and (root / 'wrong_card').exists()
         return NS(uuid='wrong' if wrong else mask)
 
+    def memory(i):
+        # Load with an empty pool, then retain 7 GiB. External usage can change between borrows.
+        own = getattr(cuda, 'pool', 0)
+        if (root / 'low_vram').exists():
+            return 64 << 20, 24 << 30
+        available = 10 if (root / 'busy_gpu').exists() else 18
+        return (available << 30) - own, 24 << 30
+
     cuda = NS(is_available=lambda: True, device_count=lambda: 1, get_device_properties=properties,
               is_bf16_supported=lambda including_emulation: not including_emulation,
-              get_device_name=lambda i: 'Fake NVIDIA', mem_get_info=lambda i: (18 << 30, 24 << 30),
+              get_device_name=lambda i: 'Fake NVIDIA', mem_get_info=memory,
               set_per_process_memory_fraction=lambda n, device: setattr(cuda, 'fraction', n),
               get_per_process_memory_fraction=lambda i: cuda.fraction,
-              memory_reserved=lambda i: 7 << 30, max_memory_reserved=lambda i: 7 << 30,
+              memory_reserved=lambda i: getattr(cuda, 'pool', 0), max_memory_reserved=lambda i: 7 << 30,
               max_memory_allocated=lambda i: 6 << 30, reset_peak_memory_stats=lambda i: None,
               synchronize=lambda: setattr(cuda, 'synced', True), empty_cache=lambda: setattr(cuda, 'freed', True))
     torch = NS(__version__='fixture', bfloat16='torch.bfloat16', version=NS(cuda='fixture'), cuda=cuda, device=str)
@@ -90,6 +98,7 @@ def _fixture():
         if 'dtype' not in options:
             return NS(calls=0)
         assert options['device_map'] == {'': 'cuda:0'} and options['use_safetensors']
+        cuda.pool = 7 << 30
         model = NS(device='cuda:0', dtype=options['dtype'], parameters=lambda: (), model=NS(rope_deltas=None),
                    config=NS(_attn_implementation=options['attn_implementation']))
         model.eval = lambda: model
@@ -738,11 +747,32 @@ if sys.stdin.buffer.read(1) == b'!':
             if not status:
                 self.gone()
 
+    def test_idle_releases_when_other_programs_need_vram(self):
+        rt.prefetch_wemm()
+        slot = self.idle()
+        wait = self.process_wait(slot.pid)
+        (self.root / 'low_vram').touch()
+        self.assertEqual(wait(4000), 0)
+        self.gone()
+        self.assertFalse((self.root / 'requests').exists())
+
     def test_allocator_and_shutdown(self):
-        self.assertEqual(worker._MAX_ALLOCATOR_BYTES, 7_775_000_000)
+        rt.prefetch_wemm()
+        slot = self.idle()
+        self.assertGreater(slot.info['budget_mib'], 10 * 1024)
+        busy = self.root / 'busy_gpu'
+        busy.touch()
+        with rt.warm_session(self.root) as client:
+            self.assertEqual(client.pid, slot.pid)
+            narrowed = client.info['budget_mib']
+            self.assertLess(narrowed, slot.info['budget_mib'])
+            self.assertEqual(client.info['reserved_before_mib'], 7 * 1024)
+            self.assertEqual(client.ask('busy'), 'busy')
+        busy.unlink()
         with self.assertRaisesRegex(RuntimeError, '关闭'):
             with rt.warm_session(self.root) as client:
-                self.assertEqual(client.info['budget_mib'], 7_775_000_000 // (1 << 20))
+                self.assertEqual(client.pid, slot.pid)
+                self.assertEqual(client.info['budget_mib'], narrowed)
                 self.pool.shutdown()
                 self.gone()
                 with self.assertRaisesRegex(RuntimeError, '关闭'):
