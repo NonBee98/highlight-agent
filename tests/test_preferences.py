@@ -244,7 +244,7 @@ class Preferences(unittest.TestCase):
 
     def test_one_snapshot_including_assessment_without_writes_or_cloud_side_effects(self):
         ui = self.ui
-        saved = dict(self.values, auto=False, route='f', wemm_batch=False, overwrite_track=True,
+        saved = dict(self.values, auto=True, route='f', wemm_batch=False, overwrite_track=True,
                      undo_limit=48, assess_mode='cloud', assess_provider='kimi', assess_model_kimi='test-model')
         with patch.object(ui, '_load_settings', return_value=saved) as read, patch.object(ui, '_save_settings') as write, \
                 patch.object(ui.config, 'set_provider') as switch, patch.object(ui, 'fetch_models') as fetch, \
@@ -255,7 +255,7 @@ class Preferences(unittest.TestCase):
                 mock.assert_not_called()
         self.assertEqual(set(updates), set(self.load.outputs))
         self.assertEqual(len(updates), len(self.load.outputs))
-        self.assertIs(updates[ui.auto]['value'], False)
+        self.assertEqual(updates[ui.route_mode], ('本地小模型', False))
         self.assertIs(updates[ui.wemm_batch]['value'], False)
         self.assertTrue(all(updates[c]['value'] is True for c in ui.overwrite_controls))
         self.assertEqual(updates[ui.undo_limit_value], '48')
@@ -269,7 +269,7 @@ class Preferences(unittest.TestCase):
         ui = self.ui
         with patch.object(ui.config, 'set_provider') as switch, patch.object(ui, 'fetch_models') as fetch, \
                 patch.object(ui, '_write_env') as store:
-            self.events['_select_route'].fn('f', False, ('本地小模型', True))
+            self.events['_select_route'].fn('f', ('本地小模型', False))
             self.listener(ui.wemm_batch).fn(False)
             self.events['_select_local_model'].fn(ui.WEMM)
             self.listener(ui.auto_clips).fn(True)
@@ -285,12 +285,12 @@ class Preferences(unittest.TestCase):
             for action in (switch, fetch, store):
                 action.assert_not_called()
         self.assertEqual(view[ui.assess_model]['value'], 'selected')
-        self.assertIs(view[ui.auto]['value'], False)
+        self.assertNotIn('auto', ui._load_settings())
         self.assertIs(view[ui.auto_clips]['value'], True)
         self.assertIs(view[ui.auto_duration]['value'], False)
         self.assertIs(view[ui.wemm_batch]['value'], False)
         self.assertTrue(all(view[c]['value'] is True for c in ui.overwrite_controls))
-        self.assertEqual(set(ui._load_settings()), {'auto', 'wemm_batch', 'auto_clips', 'auto_duration',
+        self.assertEqual(set(ui._load_settings()), {'wemm_batch', 'auto_clips', 'auto_duration',
                                                    'local_model', 'assess_provider', 'assess_mode',
                                                    'assess_model_kimi', 'overwrite_track'})
 

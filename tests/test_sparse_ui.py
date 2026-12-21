@@ -111,7 +111,7 @@ class SparseUITest(unittest.TestCase):
             return self.result
 
         with patch.object(scene_backend, 'analyze', side_effect=analyze):
-            return list(ui._scene_events('f', ui.WEMM, False, self.prepared, state,
+            return list(ui._scene_events('f', ui.WEMM, self.prepared, state,
                                          'task1', 't2', cancel, None))
 
     def test_log_counts_only_rank_pairs(self):

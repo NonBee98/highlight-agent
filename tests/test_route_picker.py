@@ -61,9 +61,13 @@ class RoutePicker(unittest.TestCase):
         self.assertEqual(radio.choices, ui.route.choices)
         self.assertEqual((radio.value, ui.route.value, ui.local_model.value), ('本地小模型', '本地小模型', ui.WEMM))
         self.assertLess(radio._id, ui.provider._id)
-        self.assertLess(ui.model_refresh._id, ui.auto._id)
-        self.assertEqual(select.inputs, [ui.route, ui.auto, ui.route_mode])
-        self.assertEqual(set(select.targets), {(c._id, 'input') for c in (ui.route, ui.auto, radio)})
+        self.assertLess(ui.model_refresh._id, ui.advanced_overwrite_track._id)
+        self.assertEqual(select.inputs, [ui.route, ui.route_mode])
+        self.assertEqual(set(select.targets), {(c._id, 'input') for c in (ui.route, radio)})
+        self.assertEqual(self.events['run_agent'].inputs,
+                         [ui.video, ui.route, ui.interval, ui.target_clips, ui.target_duration,
+                          ui.prep_state, ui.tl_state, ui.local_model, ui.auto_clips, ui.auto_duration,
+                          ui.provider, ui.model_sel, ui.advanced_overwrite_track, ui.wemm_batch])
         self.assertTrue({ui.route, radio}.isdisjoint(select.outputs))
         listeners = [f for f in ui.app.fns.values() if (radio._id, 'input') in f.targets]
         self.assertTrue(all(f.api_visibility == 'private' or f is select for f in listeners))
@@ -87,7 +91,7 @@ class RoutePicker(unittest.TestCase):
                 for picker in ui.route, ui.advanced_mode:
                     self.assertEqual(view[picker]['value'], 'LLM Agent')
                 self.assertTrue(view[ui.cloud_shown])
-                self.assertFalse(view[ui.auto]['value'])
+                self.assertEqual(view[ui.route_mode], ('LLM Agent', False))
                 self.assertEqual(ui._load_settings(), saved)
                 self.assertTrue(ui._cloud_route(old))
         for invalid in ('B', 'C', 'unknown', None, []):
@@ -97,7 +101,7 @@ class RoutePicker(unittest.TestCase):
         from gradio.state_holder import SessionState
         ui = self.ui
         load, select = self.events['_restore_route'], self.events['_select_route']
-        ui._save_settings(dict(route='E', auto=False, overwrite_track=True, wemm_batch=False))
+        ui._save_settings(dict(route='E', auto=True, overwrite_track=True, wemm_batch=False))
 
         async def exercise():
             state = SessionState(ui.app)
@@ -108,29 +112,29 @@ class RoutePicker(unittest.TestCase):
             for c in (ui.advanced_mode, ui.route):
                 self.assertEqual(restored[c]['value'], 'LLM Agent')
                 self.assertTrue(restored[c]['interactive'])
-            self.assertFalse(restored[ui.auto]['value'])
+            self.assertEqual(state[ui.route_mode._id], ('LLM Agent', False))
             self.assertEqual(ui._load_settings()['route'], 'E')  # 只读迁移，不覆盖旧版路线。
             self.assertTrue(restored[ui.d_box]['visible'])
-            for label, automatic, cloud in [('本地小模型', False, False), ('LLM Agent', True, True),
-                                            ('LLM Agent', False, True)]:
-                view = await call(select, [label, automatic, None])
-                self.assertEqual(state[ui.route_mode._id], (label, automatic))
+            for label, cloud in [('本地小模型', False), ('LLM Agent', True), ('LLM Agent', True)]:
+                view = await call(select, [label, None])
+                self.assertEqual(state[ui.route_mode._id], (label, False))
                 self.assertTrue(view[ui.d_box]['visible'])
                 for c in (ui.provider, ui.model_row, ui.api_key_in):
                     self.assertIs(view[c]['visible'], cloud)
                 for c in (ui.local_model, ui.wemm_batch):
                     self.assertIs(view[c]['visible'], not cloud)
-                for c in (ui.auto, ui.provider, ui.wemm_batch):
+                for c in (ui.provider, ui.wemm_batch):
                     self.assertNotIn('value', view[c])
                 if not cloud:
                     self.assertEqual(view[ui.api_key_in]['value'], '')
                 self.assertEqual(view[ui.route_summary]['value'], ui._route_state(label)['summary'])
         asyncio.run(exercise())
-        self.assertEqual(ui._load_settings(), dict(route='LLM Agent', auto=False, overwrite_track=True, wemm_batch=False))
+        self.assertEqual(ui._load_settings(), dict(route='LLM Agent', auto=True, overwrite_track=True, wemm_batch=False))
         new = self.editor()
         self.assertEqual((new.advanced_mode.value, new.route.value), ('LLM Agent', 'LLM Agent'))
         self.assertTrue(new.provider.visible)
-        self.assertFalse(new.auto.value)
+        self.assertFalse(hasattr(new, 'auto'))
+        self.assertEqual(new.route_mode.value, ('LLM Agent', False))
 
     def test_independent_goals_after_page_load_and_restart(self):
         from gradio.state_holder import SessionState
@@ -152,10 +156,10 @@ class RoutePicker(unittest.TestCase):
             self.assertFalse((await edit(ui.auto_clips, True))[ui.target_clips]['interactive'])
             self.assertTrue((await edit(ui.auto_duration, False))[ui.target_duration]['interactive'])
             await edit(ui.target_duration, 23)
-            await call(self.events['_select_route'], '本地小模型', False, None)
-            await call(self.events['_select_route'], 'LLM Agent', True, None)
+            await call(self.events['_select_route'], '本地小模型', None)
+            await call(self.events['_select_route'], 'LLM Agent', None)
             view = await call(self.events['_restore_route'])
-            self.assertTrue(view[ui.auto]['value'])
+            self.assertNotIn('auto', ui._load_settings())
             self.assertTrue(view[ui.auto_clips]['value'])
             self.assertFalse(view[ui.auto_duration]['value'])
             self.assertEqual((view[ui.target_clips]['value'], view[ui.target_duration]['value']), (1, 23))
@@ -187,12 +191,12 @@ class RoutePicker(unittest.TestCase):
             const [local, cloud] = ['本地小模型', 'LLM Agent'];
             const initial = start(null, local);
             const first = left(cloud);
-            const sent = await save(cloud, true, null);
-            const pending = save(cloud, false, null);
+            const sent = await save(cloud, null, 'extra-output');
+            const pending = save(cloud, null, 'extra-output');
             left(local); radio(cloud);
             const last = radio(local);
-            const next = save(cloud, false, null);
-            const snapshot = start(null, cloud, 0, 4, 30, false, null, null, 'model', false, false, true, false);
+            const next = save(cloud, null, 'extra-output');
+            const snapshot = start(null, cloud, 0, 4, 30, null, null, 'model', false, false, null, null, true, false);
             release(); const second = await pending;
             release(); const third = await next;
             release(); radio(cloud);
@@ -204,9 +208,9 @@ class RoutePicker(unittest.TestCase):
         initial, first, sent, last, second, third, snapshot, cloud = json.loads(run.stdout)
         self.assertEqual(initial, [None, '本地小模型'])
         self.assertEqual(first, ['LLM Agent', ui.gr.skip()])
-        self.assertEqual(sent, ['LLM Agent', True, None])
+        self.assertEqual(sent, ['LLM Agent', None])
         self.assertEqual(last, ['本地小模型', ''])
-        self.assertEqual(second, ['本地小模型', False, None])
+        self.assertEqual(second, ['本地小模型', None])
         self.assertEqual(third, second)
         self.assertEqual(cloud[1], 'LLM Agent')
         args, *_ = special_args(click.fn, snapshot)

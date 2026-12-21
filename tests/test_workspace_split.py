@@ -16,6 +16,9 @@ class SplitAssets(unittest.TestCase):
         for name in ('left', 'right'):
             self.assertIn(f'button[data-ha-fold={name}]', SPLIT_CSS)
         self.assertIn('.nle-side[hidden] { display: none !important;', SPLIT_CSS)
+        self.assertIn('.nle-side[hidden] + [data-ha-rail]', SPLIT_CSS)
+        self.assertIn('flex: 0 0 48px', SPLIT_CSS)
+        self.assertIn('button[data-ha-action=open] { margin-top: auto;', SPLIT_CSS)
         self.assertIn('var(--ha-gutter)', SPLIT_CSS)
         self.assertIn(':focus-visible', SPLIT_CSS)
         self.assertNotRegex(SPLIT_CSS, r'\b(?:zoom|transform)\s*:|position:\s*fixed')
@@ -123,7 +126,7 @@ class SplitInteraction(unittest.TestCase):
         assert.equal(video.currentTime, 8); assert.equal(video.pauses, 1);
         ''')
 
-    def test_fold_controls_return_all_space_and_keep_editor_state(self):
+    def test_fold_controls_keep_rail_space_and_editor_state(self):
         self.run_js(r'''
         const {row,left,center,right,fold,bars,bar,key,win,doc,video,vp,saved,reflow} = boot();
         const s=win.NLE, track=s.mounted, original=bar('left'), L=fold('left'), R=fold('right');
@@ -139,17 +142,80 @@ class SplitInteraction(unittest.TestCase):
         const title=L.title;
         L.focus(); key('Space'); reflow({});
         assert(left.hidden && !right.hidden); assert.equal(bar('left'),undefined);
-        assert.equal(width(),initial+238+8); assert.equal(L.attrs['aria-expanded'],'false');
+        assert.equal(width(),initial+238-48); assert.equal(L.attrs['aria-expanded'],'false');
         assert.notEqual(L.title,title); assert.equal(L.title,L.attrs['aria-label']);
         assert.equal(doc.activeElement,L); assert.equal(state(),before);
         R.focus(); key('Enter'); reflow({});
-        assert.deepEqual(bars(),[bar('timeline')]); assert.equal(width(),row.getBoundingClientRect().width);
+        assert.deepEqual(bars(),[bar('timeline')]); assert.equal(width(),row.getBoundingClientRect().width-48-8);
         assert.equal(doc.activeElement,R); assert.equal(state(),before);
         L.fire('click'); assert(!left.hidden && right.hidden); assert.equal(bar('left'),original);
         R.fire('click'); assert.equal(width(),initial); assert.equal(saved.size,0);
         assert.equal(row.children[0],left); assert.equal(row.children.at(-1),right);
         assert.equal(s.mounted,track); assert.equal(state(),before);
         doc.activeElement=row; key('Space'); assert.equal(video.pauses,1); // Outside the buttons, normal playback.
+        ''')
+
+    def test_collapsed_rail_actions_and_native_keyboard_activation(self):
+        self.run_js(r'''
+        const {rail,fold,action,left,doc,video,key,controls,clicked,win,mutate}=boot();
+        const L=fold('left'); assert(!rail()); L.focus(); key('Enter');
+        assert.equal(rail().tagName,'NAV'); assert(rail().attrs['aria-label']);
+        assert.deepEqual(rail().children.map(b=>b.dataset.haAction || b.dataset.haFold),
+          ['left','import','prep','advanced','gallery','open','save','settings']);
+        for(const b of rail().children){
+          assert.equal(b.type,'button'); assert.equal(b.tagName,'BUTTON');
+          assert(b.title && b.attrs['aria-label']===b.title); assert.match(b.innerHTML,/<svg aria-hidden="true"/);
+        }
+        assert.equal(doc.activeElement,L); assert.deepEqual(clicked,[]);
+        assert(action('save').disabled); action('save').click();
+        controls['#save_project'].disabled=false; mutate(); assert(!action('save').disabled);
+        action('import').click(); action('prep').focus(); key('Space'); action('advanced').focus(); key('Enter');
+        action('open').click(); action('save').click(); action('settings').focus(); key('Space');
+        assert.deepEqual(clicked,['#video_src input[type=file]','#prep_cfg_btn','#route_cfg_btn',
+          '#open_project','#save_project','#assess_cfg_btn']);
+        assert(left.hidden); assert.equal(video.pauses,0);
+        action('gallery').focus(); key('Space');
+        assert(!rail() && !left.hidden); assert.equal(doc.activeElement,controls['#clip_gallery .gallery-grid']);
+        assert.equal(doc.activeElement.scrolled,'nearest'); assert.equal(win.NLE.sel,2);
+        assert.equal(video.currentTime,7); assert.equal(video.pauses,0); assert.equal(clicked.length,6);
+        L.focus(); key('Enter'); key('Space'); assert(!rail()); assert.equal(doc.activeElement,L);
+        ''')
+
+    def test_settings_keyboard_focus_returns_after_switching_categories(self):
+        self.run_js(r'''
+        const {fold,action,doc,controls,clicked,key,video,win}=boot();
+        fold('left').click(); const b=action('advanced'); b.focus();
+        const panels=[{},{}], query=doc.querySelector; doc.body={};
+        doc.querySelector=s=>s==='.pop-wrap:not(.pop-hidden)' ? doc.popup : query(s);
+        doc.querySelectorAll=s=>s==='.pop-wrap' ? panels : [];
+        controls['#route_cfg_btn'].addEventListener('click',()=>doc.activeElement=doc.popup=panels[0]);
+        let changed,disconnected=false;
+        win.MutationObserver=class {
+          constructor(fn){changed=fn;}
+          observe(panel,opts){assert(panels.includes(panel) && opts.attributeFilter.includes('class'));}
+          disconnect(){disconnected=true;}
+        };
+        key('Space'); assert.equal(doc.activeElement,panels[0]);
+        doc.activeElement=doc.popup=panels[1]; changed(); assert(!disconnected);
+        doc.popup=null; doc.activeElement=doc.body; changed(); assert(disconnected);
+        assert.equal(doc.activeElement,b); assert.equal(video.pauses,0); assert.deepEqual(clicked,['#route_cfg_btn']);
+        ''')
+
+    def test_rail_rechecks_replaced_disabled_and_blocked_targets(self):
+        self.run_js(r'''
+        const {rail,fold,action,doc,row,bar,controls,control,clicked,mutate}=boot();
+        fold('left').click(); const prep=action('prep');
+        controls['#prep_cfg_btn'].disabled=true; prep.click(); assert(prep.disabled);
+        control('#prep_cfg_btn'); mutate(); assert(!prep.disabled);
+        delete controls['#video_src input[type=file]']; control('#video_src button[title=Clear]'); mutate();
+        assert(action('import').disabled); action('import').click();
+        delete controls['#route_cfg_btn']; mutate(); assert(action('advanced').disabled);
+        controls['#open_project'].disabled=true; mutate(); assert(action('open').disabled);
+        row.inert=true; prep.click(); row.inert=false;
+        doc.popup={}; prep.click(); action('gallery').click(); doc.popup=null; assert(rail());
+        bar('right').fire('pointerdown'); prep.click(); bar('right').fire('pointercancel');
+        assert.deepEqual(clicked,[]);
+        prep.click(); fold('left').click(); prep.click(); assert.deepEqual(clicked,['#prep_cfg_btn']);
         ''')
 
     def test_double_fold_reload_breakpoints_dialog_and_manual_sizes(self):
@@ -163,12 +229,18 @@ class SplitInteraction(unittest.TestCase):
         const b=boot(a.saved,true);
         const both=()=>{
           assert(b.left.hidden && b.right.hidden); assert.deepEqual(b.sizes,sizes);
-          assert.equal(b.timeline.children.filter(x=>x.dataset.haFold).length,2);
+          assert.deepEqual(b.timeline.children.filter(x=>x.dataset.haFold),[b.fold('right')]);
+          assert.equal(b.rail().children[0],b.fold('left'));
+          assert.equal(b.row.children.filter(el=>el.dataset.haRail).length,1);
           assert.equal(b.bars().length,1); assert(b.bar('timeline'));
         };
-        both(); b.resize(700); assert(!b.left.hidden && !b.right.hidden); assert(!b.fold('left'));
+        both(); const stored=b.prefs(); b.resize(960);
+        assert(b.left.hidden && b.right.hidden && b.rail()); assert.deepEqual(b.prefs(),stored);
+        assert.equal(b.center.getBoundingClientRect().width,b.row.getBoundingClientRect().width-48-8);
+        b.resize(700); assert(!b.left.hidden && !b.right.hidden);
+        assert(!b.fold('left') && !b.rail());
         b.resize(1400); both();
-        b.doc.fullscreenElement=b.center; b.resize(1400); assert(!b.fold('right'));
+        b.doc.fullscreenElement=b.center; b.resize(1400); assert(!b.fold('right') && !b.rail());
         b.doc.fullscreenElement=null; b.resize(1400); both();
         b.doc.popup={}; b.fold('left').fire('click'); both(); b.doc.popup=null;
         for(let i=0;i<3;i++){b.fold('right').fire('click'); b.fold('right').fire('click'); both();}
@@ -215,7 +287,7 @@ const vm = require('node:vm'), assert = require('node:assert/strict');
 const source = JSON.parse(require('node:fs').readFileSync(0,'utf8'));
 function boot(saved=new Map(), lateInfo=false) {
   const sizes = {}, frames = [], natural = {}, observed = new Set();
-  let mounted=false, stacked=false, wait, observe;
+  let mounted=false, stacked=false, wait, observe, onControls;
   class Node {
     listeners = {}; children = []; dataset = {}; style = {}; attrs = {};
     addEventListener(k,fn,cap){ (this.listeners[k] ??= []).push({fn,cap}); }
@@ -226,9 +298,15 @@ function boot(saved=new Map(), lateInfo=false) {
       return e;
     }
     setAttribute(k,v){this.attrs[k]=String(v);}
-    appendChild(el){el.parentNode=this;this.children.push(el);}
-    insertBefore(el, before){el.parentNode=this;this.children.splice(this.children.indexOf(before),0,el);}
-    remove(){if(this.parentNode) this.parentNode.children.splice(this.parentNode.children.indexOf(this),1);this.parentNode=null;}
+    appendChild(el){el.remove();el.parentNode=this;this.children.push(el);}
+    insertBefore(el, before){el.remove();el.parentNode=this;this.children.splice(this.children.indexOf(before),0,el);}
+    remove(){
+      if(!this.parentNode)return;
+      if(doc.activeElement===this || this.children.includes(doc.activeElement))doc.activeElement=null;
+      this.parentNode.children.splice(this.parentNode.children.indexOf(this),1);this.parentNode=null;
+    }
+    click(){if(!this.disabled)this.fire('click');}
+    scrollIntoView(opts){this.scrolled=opts.block;}
     focus(){doc.activeElement=this;}
     setPointerCapture(id){this.pointer=id;} hasPointerCapture(id){return id===this.pointer;}
     releasePointerCapture(){delete this.pointer;}
@@ -240,7 +318,18 @@ function boot(saved=new Map(), lateInfo=false) {
   track.dataset={taskId:'one',trackId:'edit',preview:'1',duration:'20'};
   const bars=()=>[...row.children,...center.children].filter(el=>el.dataset.haSplit);
   const bar=name=>bars().find(el=>el.dataset.haSplit===name);
-  const fold=name=>timeline.children.find(el=>el.dataset.haFold===name);
+  const rail=()=>row.children.find(el=>el.dataset.haRail==='left');
+  const fold=name=>[...timeline.children,...(rail()?.children||[])].find(el=>el.dataset.haFold===name);
+  const action=name=>rail()?.children.find(el=>el.dataset.haAction===name);
+  const controls={}, clicked=[];
+  function control(selector,disabled=false){
+    const el=controls[selector]=new Node();el.disabled=disabled;
+    el.addEventListener('click',()=>clicked.push(selector));return el;
+  }
+  left.querySelector=s=>controls[s]||null;
+  for(const s of ['#video_src input[type=file]','#prep_cfg_btn','#route_cfg_btn','#clip_gallery .gallery-grid',
+      '#open_project','#assess_cfg_btn','#prep_start','#advanced_start','#render_btn'])control(s);
+  control('#save_project',true);
   const prefs=()=>JSON.parse([...saved.values()][0] || '{}');
   for (const [parent,kids] of [[row,[left,center,right]],[center,[monitor,timeline]]]) {
     parent.children=kids; kids.forEach(el=>el.parentNode=parent);
@@ -261,14 +350,24 @@ function boot(saved=new Map(), lateInfo=false) {
   left.getBoundingClientRect=()=>left.hidden ? box(0,0,0,0) : box(0,0,width('left'),740);
   right.getBoundingClientRect=()=>right.hidden ? box(0,0,0,0) : box(win.innerWidth-20-width('right'),stacked?760:0,width('right'),740);
   center.getBoundingClientRect=()=>{
-    const x=left.hidden ? 0 : width('left')+8, end=right.hidden ? 0 : width('right')+8;
+    const x=left.hidden ? (rail()?48+8:0) : width('left')+8, end=right.hidden ? 0 : width('right')+8;
     return box(x,0,win.innerWidth-20-x-end,740);
   };
   const strip=()=>parseFloat(sizes['--ha-timeline-size'])||natural.timeline||260;
   monitor.getBoundingClientRect=()=>box(0,0,800,732-strip());
   timeline.getBoundingClientRect=()=>box(0,740-strip(),800,strip());
   win.innerWidth=1400; win.requestAnimationFrame=fn=>frames.push(fn);
-  win.MutationObserver=class {constructor(fn){wait=fn;} observe(){} disconnect(){wait=null;}};
+  win.MutationObserver=class {
+    constructor(fn){this.fn=fn;}
+    observe(el,opts){
+      if(el===doc)wait=this.fn;
+      if(el===left){
+        assert(opts.childList && opts.subtree && opts.attributes && opts.attributeFilter.includes('disabled'));
+        onControls=this.fn;
+      }
+    }
+    disconnect(){if(wait===this.fn)wait=null;if(onControls===this.fn)onControls=null;}
+  };
   win.ResizeObserver=class {constructor(fn){observe=fn;} observe(el){observed.add(el);}};
   win.localStorage={getItem:k=>saved.get(k),setItem:(k,v)=>saved.set(k,v),removeItem:k=>saved.delete(k)};
   vm.runInNewContext(source,{window:win,document:doc,setInterval(){},clearInterval(){},setTimeout(){},clearTimeout(){}});
@@ -292,8 +391,9 @@ function boot(saved=new Map(), lateInfo=false) {
     const ev=win.fire('keydown',{key:k,code:k,target:doc.activeElement,...extra},true);
     const result=ev.stopped ? ev : doc.fire('keydown',ev,true);
     // Approximate the native click only if the editor did not prevent activation.
-    if(!result.defaultPrevented && ev.target?.tagName==='BUTTON' && ['Enter','Space'].includes(k))ev.target.fire('click');
+    if(!result.defaultPrevented && ev.target?.tagName==='BUTTON' && ['Enter','Space'].includes(k))ev.target.click();
   }
-  return {win,doc,row,left,center,right,timeline,bars,bar,fold,sizes,key,video,vp,resize,reflow,saved,prefs};
+  return {win,doc,row,left,center,right,timeline,bars,bar,fold,sizes,key,video,vp,resize,reflow,saved,prefs,
+          rail,action,controls,clicked,control,mutate:()=>onControls()};
 }
 '''

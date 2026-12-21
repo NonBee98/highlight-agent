@@ -92,8 +92,9 @@ class PlainLabels(unittest.TestCase):
                               (ui.merge_threshold, '0 最宽松'), (ui.repeat_strength, '0 关闭'),
                               (ui.motion_sensitivity, '0 仍筛选'), (ui.interval, '0 自动')]:
             self.assertEqual(control.info, rule)
-        self.assertEqual(ui.auto.label, '选片后自动生成成片')
-        self.assertIsNone(ui.auto.info)
+        for control in ui.app.blocks.values():
+            self.assertNotEqual(getattr(control, 'label', None), '选片后自动生成成片')
+            self.assertNotEqual(getattr(control, 'elem_id', None), 'advanced_auto')
         for box in (ui.general_overwrite_track, ui.advanced_overwrite_track):
             self.assertEqual(box.label, '高级处理替换当前轨全部切片')
             self.assertIsNone(box.info)
@@ -143,7 +144,7 @@ class PlainLabels(unittest.TestCase):
         self.assertEqual([c.label for c in ui.app.blocks.values() if isinstance(c, ui.gr.Accordion)
                           and 'quality-filters' in c.elem_classes], ['质量筛选', '性能'])
         for control in (ui.prep_desc, ui.merge_encoder, ui.route_summary, ui.advanced_overwrite_track,
-                        ui.auto, ui.assess_mode, ui.assess_model, ui.accel_device, ui.accel_status):
+                        ui.auto_clips, ui.auto_duration, ui.assess_mode, ui.assess_model, ui.accel_device, ui.accel_status):
             self.assertIsNone(fold(control))
         self.assertIn('替换', ui.prep_desc.value)
         self.assertIsNone(ui.wemm_batch.info)

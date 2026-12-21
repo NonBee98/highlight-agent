@@ -23,7 +23,7 @@ from .paths import data_root
 _PACKAGE = '''__init__ __main__ ai_bundle app bootstrap clip_gallery desktop_layout editor_dialog editor_wheels
 entrypoints frame_tools highlight_cli mac_check manual_physics media_tools mobile_restore model_fetch
 model_guide native_bundle native_bundle_lock nle_assets paths project_folder project_ui runtime_setup
-scene_ui ui_scale weight_manager weight_ui weight_win win_media windows_install workspace_split'''
+scene_ui settings_hub ui_scale weight_manager weight_ui weight_win win_media windows_install workspace_split'''
 _AGENT = '''__init__ acceleration assessment_runtime clip_assessment config core device_ui event_focus
 hardware_video internvl_runtime internvl_worker local_models local_visual memory model_devices motion
 native_runtime pipeline_local pipeline_motion pipeline_wemm preprocess project_state project_store

@@ -104,7 +104,7 @@ class BatchUI(unittest.TestCase):
         self.assertTrue(load()[box]['interactive'])
         previous = load()[ui.route_mode]
         for route in ('d', 'e', 'f'):
-            updates = self.events['_select_route'].fn(route, True, previous)
+            updates = self.events['_select_route'].fn(route, previous)
             self.assertIs(updates[box]['visible'], route == 'f')
             self.assertIs(updates[ui.route_details]['visible'], route == 'f')
             self.assertNotIn('value', updates[box])
@@ -140,7 +140,7 @@ class BatchUI(unittest.TestCase):
                     session.return_value = nullcontext(client)
                     analyze.reset_mock()
                     inputs = {ui.video: video, ui.tl_state: state, ui.local_model: ui.WEMM, ui.route: route,
-                              ui.auto: False, ui.advanced_overwrite_track: not value, ui.wemm_batch: value}
+                              ui.advanced_overwrite_track: not value, ui.wemm_batch: value}
                     args, *_ = special_args(click.fn, [inputs.get(c, c.value) for c in click.inputs])
                     with patch.object(ui, '_WIN_WARM', warm), patch.object(ui, '_NATIVE_DESKTOP', True):
                         stream = click.fn(*args)

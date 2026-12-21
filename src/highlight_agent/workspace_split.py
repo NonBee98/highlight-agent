@@ -1,4 +1,4 @@
-"""Workspace dividers and fold controls. Responsive CSS owns the default sizes."""
+"""Workspace dividers, fold controls and compact left rail. CSS owns default sizes."""
 
 SPLIT_CSS = r"""
 #main_row, #main_row .nle-center { position: relative; }
@@ -41,6 +41,31 @@ SPLIT_CSS = r"""
 #main_row button[data-ha-fold]:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
 #main_row button[data-ha-fold][aria-expanded=true] .ha-open,
 #main_row button[data-ha-fold][aria-expanded=false] .ha-close { display: none; }
+
+/* A real flex item, not an overlay. Also hide it while measuring unfolded defaults. */
+#main_row > [data-ha-rail] { display: none; }
+#nle-tab #main_row > .nle-side[hidden] + [data-ha-rail] {
+  box-sizing: border-box; display: flex; flex: 0 0 48px; flex-direction: column;
+  align-items: center; gap: clamp(3px, .9dvh, 10px); height: 100%; min-height: 0; min-width: 0;
+  padding: 6px 0; overflow: hidden auto; overscroll-behavior: contain; scrollbar-width: none;
+  border: 1px solid #2c3138; border-radius: 8px; background: var(--studio-surface, #171a1f);
+}
+#main_row [data-ha-rail] button {
+  position: static; display: grid; place-items: center; box-sizing: border-box; flex: none;
+  width: 36px; height: 36px; min-width: 0; min-height: 0; padding: 0; margin: 0;
+  border: 0; border-radius: 7px; background: transparent; color: #b8c0cb; cursor: pointer;
+}
+#main_row [data-ha-rail] button[data-ha-fold] { color: var(--studio-gold); background: #f6b34a12; }
+#main_row [data-ha-rail] button[data-ha-action=open] { margin-top: auto; }
+#main_row [data-ha-rail] button:not(:disabled):is(:hover, :focus-visible) {
+  background: #f6b34a20; color: var(--studio-gold, #f6b34a);
+}
+#main_row [data-ha-rail] button:focus-visible, #main_row #clip_gallery .gallery-grid:focus-visible {
+  outline: 2px solid var(--studio-gold, #f6b34a); outline-offset: -2px;
+}
+#main_row [data-ha-rail] button:disabled { opacity: .38; cursor: not-allowed; }
+#main_row [data-ha-rail] svg { display: block; pointer-events: none; }
+#nle-tab #main_row:has(> [data-ha-rail]) #tl_container .task-tabs-bar { padding-left: 4px !important; }
 """
 
 SPLIT_JS = r"""
@@ -114,6 +139,71 @@ SPLIT_JS = r"""
     }
     const cancel = () => finish(false);
     const blocked = () => row.inert || d.fullscreenElement || d.querySelector('.pop-wrap:not(.pop-hidden), dialog[open]');
+    // Delegate only to existing controls. The two processing shortcuts open settings,
+    // never start a job. A populated Gradio File has no uploader: never click Clear.
+    const rail = d.createElement('nav');
+    rail.dataset.haRail = 'left';
+    rail.setAttribute('aria-label', '左栏快捷操作');
+    const shortcuts = [
+      ['import', '导入视频', '#video_src input[type=file]', 'M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4M12 16V3m-5 5 5-5 5 5'],
+      ['prep', '预处理设置', '#prep_cfg_btn', 'M3 6h4m4 0h10M3 12h10m4 0h4M3 18h5m4 0h9M7 4h4v4H7zM13 10h4v4h-4zM8 16h4v4H8z'],
+      ['advanced', '高级处理设置', '#route_cfg_btn', 'M10 3c1 6 2 8 8 9-6 1-7 3-8 9-1-6-2-8-8-9 6-1 7-3 8-9ZM19 2v6m-3-3h6M19 16v5m-2.5-2.5h5'],
+      ['gallery', '切片预览', '#clip_gallery .gallery-grid', 'M3 4h7v6H3zM14 4h7v6h-7zM3 14h7v6H3zM14 14h7v6h-7z'],
+      ['open', '打开项目', '#open_project', 'M3 19V5a1 1 0 0 1 1-1h5l2 3h8a1 1 0 0 1 1 1v3M3 19l3-8h16l-3 8H3Z'],
+      ['save', '保存项目', '#save_project', 'M4 3h13l4 4v13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1ZM7 3v6h9V3M7 21v-8h10v8'],
+      ['settings', '设置', '#assess_cfg_btn', 'M10 2h4l.5 2.5 2 1 2.5-1 2 3.5-2 1.5v5l2 1.5-2 3.5-2.5-1-2 1L14 22h-4l-.5-2.5-2-1-2.5 1L3 16l2-1.5v-5L3 8l2-3.5 2.5 1 2-1ZM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0']
+    ].map(([action, label, selector, path]) => {
+      const button = d.createElement('button');
+      button.type = 'button'; button.dataset.haAction = action;
+      button.title = label; button.setAttribute('aria-label', label);
+      button.innerHTML = `<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none"
+          stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="${path}"/></svg>`;
+      rail.appendChild(button);
+      function sync() {
+        const target = left.querySelector(selector);
+        button.disabled = !target || target.disabled || !!target.closest?.(':disabled, [aria-disabled=true], [inert]');
+        return button.disabled ? null : target;
+      }
+      button.addEventListener('click', () => {
+        if (drag || blocked() || !rail.parentNode || !left.hidden) return;
+        const target = sync(); // Gradio can replace or disable the control before observer delivery.
+        if (!target) return;
+        if (action === 'gallery') {
+          parts[0].button.click();
+          if (left.hidden) return;
+          target.tabIndex = -1;
+          target.focus({preventScroll:true});
+          target.scrollIntoView({block:'nearest'});
+          return;
+        }
+        target.click();
+        // Settings return focus to their original gear, now inside the hidden pane.
+        // Wait through category switches, then return to the visible shortcut instead.
+        if (selector.endsWith('_cfg_btn') && w.MutationObserver && d.querySelector('.pop-wrap:not(.pop-hidden)')) {
+          const closed = new w.MutationObserver(() => {
+            if (d.querySelector('.pop-wrap:not(.pop-hidden)')) return;
+            closed.disconnect();
+            if (rail.parentNode && !blocked() && d.activeElement === d.body) button.focus({preventScroll:true});
+          });
+          for (const panel of d.querySelectorAll('.pop-wrap')) closed.observe(panel, {attributeFilter:['class']});
+        }
+      });
+      return {button, sync};
+    });
+    const syncRail = () => shortcuts.forEach(item => item.sync());
+    const changes = typeof w.MutationObserver === 'function' ? new w.MutationObserver(syncRail) : null;
+    function showRail(show) {
+      if (show && !rail.parentNode) {
+        row.insertBefore(rail, center);
+        changes?.observe(left, {subtree:true, childList:true, attributes:true,
+                                attributeFilter:['disabled','aria-disabled','inert']});
+        changes?.observe(row, {attributeFilter:['inert']});
+        syncRail();
+      } else if (!show && rail.parentNode) {
+        changes?.disconnect();
+        rail.remove();
+      }
+    }
     function showPart(p) {
       const b = p.button;
       if (b) {
@@ -121,8 +211,13 @@ SPLIT_JS = r"""
         b.title = (folded ? '展开' : '收起') + (p.name === 'left' ? '左栏' : '右栏');
         b.setAttribute('aria-label', b.title);
         b.setAttribute('aria-expanded', String(!folded));
-        if (!b.parentNode) timeline.appendChild(b);
+        const focused = d.activeElement === b;
+        const inRail = p.name === 'left' && folded;
+        if (p.name === 'left') showRail(folded);
+        if (inRail && b.parentNode !== rail) rail.insertBefore(b, shortcuts[0].button);
+        if (!inRail && b.parentNode !== timeline) timeline.appendChild(b);
         p.pane.hidden = folded;
+        if (focused && d.activeElement !== b) b.focus({preventScroll:true});
         if (folded) { p.el.remove(); return; }
       }
       // Absolute siblings in the gaps: never displace either :first/last-child.
@@ -186,7 +281,8 @@ SPLIT_JS = r"""
     // for the focused separator; leave playback, save and undo keys alone.
     w.addEventListener('keydown', e => {
       // Keep native button activation; Space must not also play/pause the video.
-      if (e.code === 'Space' && e.target === d.activeElement && parts.some(p => p.button && p.button === e.target))
+      if (e.code === 'Space' && e.target === d.activeElement &&
+          (e.target?.parentNode === rail || parts.some(p => p.button && p.button === e.target)))
         return e.stopPropagation();
       const p = parts.find(part => part.el === e.target);
       if (!p || d.activeElement !== p.el || blocked()) return;
@@ -215,6 +311,7 @@ SPLIT_JS = r"""
           || !(l.width && c.width && r.width && t.height && m.height && t.bottom <= c.bottom + 1
                && l.right < c.left && c.right < r.left
                && l.top < c.bottom && r.top < c.bottom && c.top < l.bottom && c.top < r.bottom && m.bottom < t.top)) {
+        showRail(false);
         for (const p of parts) { p.el.remove(); p.button?.remove(); }
         return;
       }

@@ -34,16 +34,26 @@ def check_device(cancel, *, model=False):
         accel.candidates(cancel, model=model)
 
 
-def device_error(exc):
+class MpsMemoryError(accel.DeviceError):
+    """WeMM MPS worker reported a memory constraint on the selected device."""
+
+
+def device_message(exc):
     # Some existing workers deliberately wrap errors with `raise ... from None`.
     # Inspect types only; never forward a command, path or device ID.
     for _ in range(8):
+        if isinstance(exc, MpsMemoryError):
+            return 'WeMM：Apple GPU 统一内存不足或超出预算。请关闭其他应用后重试，或在「设置 → 通用 → 加速设备」选 CPU。'
         if isinstance(exc, accel.DeviceError):
-            return True
+            return NOT_READY
         if exc is None:
             break
         exc = exc.__cause__ or exc.__context__
-    return False
+    return None
+
+
+def device_error(exc):
+    return device_message(exc) is not None
 
 
 def add_report(result, cancel):

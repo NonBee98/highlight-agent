@@ -41,6 +41,10 @@ class _MpsUnavailable(RuntimeError):
     """只接受原生 MPS 进程发回的专用设备错误，不猜测日志或普通异常。"""
 
 
+class _MpsMemoryError(_MpsUnavailable):
+    """仅接受已验证的 MPS 内存故障回执。"""
+
+
 def _device_stats(stats, kind):
     from .wemm_worker import _MAX_ALLOCATOR_BYTES, _MIB
 
@@ -54,8 +58,8 @@ def _device_stats(stats, kind):
                 or any(k in stats for k in (*keys, 'allocator_fraction'))):
             raise RuntimeError('本地 WeMM MPS 设备或内存统计无效')
         allocated, driver, limit = (stats[k] for k in mps_keys)
-        if not (7_000_000_000 <= limit <= 8_000_000_000 and 0 < allocated < limit
-                and allocated <= driver < 9_000_000_000):
+        if not (7_000_000_000 <= limit <= 9_000_000_000 and 0 < allocated < limit
+                and allocated <= driver < 10_000_000_000):
             raise RuntimeError('本地 WeMM MPS 内存用量或预算异常')
         return
     if kind not in ('cpu', 'cuda') or any(k in stats for k in mps_keys):
@@ -273,6 +277,9 @@ class WeMMRuntime:
 
         self._check()
         if self._mps_cpu is None:
+            if isinstance(exc, _MpsMemoryError):
+                from .device_ui import MpsMemoryError
+                raise MpsMemoryError('本地 WeMM MPS 统一内存预算不足') from exc
             raise accel.DeviceError(f'本地 WeMM 所选 MPS 不可用：{exc}') from exc
         # 只允许自动模式使用任务开始时冻结的 CPU 候选。先退出并回收 MPS，再重验相同模型。
         self._stop_worker()
@@ -282,7 +289,8 @@ class WeMMRuntime:
         self._start('')
         self._check()
         self.info['fallback'] = f'MPS 转 CPU：{exc}'
-        accel.note(self._cancel, 'wemm', self._wemm_device, 'MPS 不可用，已回退')
+        reason = 'MPS 统一内存不足' if isinstance(exc, _MpsMemoryError) else 'MPS 不可用'
+        accel.note(self._cancel, 'wemm', self._wemm_device, reason + '，已回退')
 
     def _start(self, mask):
         if mask == '' or _NATIVE:
@@ -391,7 +399,11 @@ class WeMMRuntime:
                 if request is None and reply['device_error'] == 'cuda':
                     raise _CudaUnavailable(reply['error'])
                 if reply['device_error'] == 'mps' and _NATIVE and sys.platform == 'darwin':
-                    raise _MpsUnavailable(reply['error'])
+                    if reply['error'] == 'mps_memory':
+                        raise _MpsMemoryError('MPS 统一内存预算不足')
+                    raise _MpsUnavailable('MPS 设备或算子不可用')
+            if self._wemm_device is not None and self._wemm_device.kind == 'mps':
+                raise RuntimeError('本地 WeMM 运行失败，请检查模型校验和运行环境')
             raise RuntimeError(reply['error'])
         if isinstance(request, dict) and request.get('op') == 'ask_batch':
             return reply  # ask_batch 按两行一起校验，整组合法才交付。
@@ -482,11 +494,25 @@ class WeMMRuntime:
                     return result
 
     def _wemm_request(self, request):
-        # 不重放断管、超时、输入或协议错误。唯有 MPS 明确报告硬件失败且未返回结果时，
-        # 自动模式可由独立 CPU 进程完成同一条请求；此前成功的请求不重复。
+        # 只认已经验证的硬件故障回执，不重放断管、超时、输入或协议错误。
+        # 设备选择和自动模式的 CPU 候选在任务开始时就已固定。
         cpu = self._wemm_device is not None and self._wemm_device.kind == 'cpu'
         try:
-            reply = self._exchange(request, _CPU_ASK_TIMEOUT if cpu else _ASK_TIMEOUT)
+            try:
+                reply = self._exchange(request, _CPU_ASK_TIMEOUT if cpu else _ASK_TIMEOUT)
+            except _MpsMemoryError:
+                # 长任务中 Metal 的驱动占用会逐轮增长。仅在这个 worker 已成功
+                # 回答过问题，且当前请求没有结果时，回收它并在原卡冷启一次。
+                # 不能对启动失败、首问失败或同一问题再次失败进行循环重试。
+                if not self.last_stats or self._wemm_device.kind != 'mps':
+                    raise
+                self._check()
+                self._stop_worker()
+                self._check()
+                self.info, self.last_stats = {}, {}
+                self._start('')  # 重验快照、设备身份和新进程的可用内存。
+                self._check()
+                reply = self._exchange(request, _ASK_TIMEOUT)
         except _MpsUnavailable as exc:
             self._fallback_mps(exc)
             reply = self._exchange(request, _CPU_ASK_TIMEOUT)

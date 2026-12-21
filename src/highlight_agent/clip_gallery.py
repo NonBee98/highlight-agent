@@ -64,6 +64,9 @@ GALLERY_CSS = r"""
 GALLERY_JS = r"""
   var galleryTick = (function () {
     var active = null, limit = 64;
+    // 只缓存独立的缩略图像素，不保留旧按钮、选区、视频或轨道。192 张 + 在屏 64 张约 28 MiB RGBA。
+    var cache = new Map(), cacheLimit = 192;
+    var media = new Map(), lastTask = null, mounted = new WeakMap();
 
     function source(v) {
       // Gradio 可能把监视器换成尚未加载的同 URL 节点。媒体身份与可解码状态分开。
@@ -72,18 +75,39 @@ GALLERY_JS = r"""
       if (src && v.currentSrc && v.currentSrc !== src) return '';
       return src || v.currentSrc || '';
     }
+    function aligned(w, v, url) {
+      if (!url || !v.readyState || v.error || v.currentSrc !== url || !w.dataset.taskId) return false;
+      var task = w.dataset.taskId, expected = media.get(task), prior = mounted.get(w);
+      if (lastTask === task && url === expected && prior === url) return true;
+      // Gradio 分别替换监视器和时间轴。已知项目不能拿前一个项目尚未换掉的源来命中缓存，
+      // 反向也不能把先到的新监视器画到仍挂着的旧时间轴上。
+      if (task !== lastTask && url === media.get(lastTask) && url !== expected) {
+        // 新建项目可沿用同一素材。首次遇到该项目，至少等一轮，时长冲突则继续等换源。
+        if (expected || Math.abs(v.duration - Number(w.dataset.duration)) > .25) return false;
+        if (prior !== url) { mounted.set(w, url); return false; }
+      }
+      if (expected && prior === expected && expected !== url && Array.from(media.values()).includes(url)) return false;
+      media.delete(task); media.set(task, url);
+      if (media.size > cacheLimit) media.delete(media.keys().next().value);
+      lastTask = task; mounted.set(w, url);
+      return true;
+    }
     function live(g) {
-      return !restorePending && active === g && g.grid.isConnected && q('.tl-wrap') === g.w && vid() === g.v
+      return !restorePending && active === g && g.confirmed && g.grid.isConnected && q('.tl-wrap') === g.w && vid() === g.v
         && g.w.dataset.track === 'edit' && g.w.dataset.taskId === g.task && g.w.dataset.trackId === g.track
-        && source(g.v) === g.url;
+        && source(g.v) === g.url && g.v.currentSrc === g.url && g.v.readyState;
     }
     function clear() {
       if (!active) return;
       release(active);
       if (active.observer) active.observer.disconnect();
       active.grid.onclick = null;
-      active.items.forEach(item => item.button.remove());
+      active.items.forEach(discard);
       active = null;
+    }
+    function discard(item) {
+      if (item.canvas) item.canvas.width = 0;
+      item.button.remove();
     }
     function release(g) {
       var p = g.player;
@@ -94,7 +118,8 @@ GALLERY_JS = r"""
     }
     function target(c, d) {
       var a = Number(d.firstPts), b = Number(d.lastPts);
-      if (d.noFrame || +d.start !== c.start || +d.end !== c.end || !(c.start <= a && a <= b && b < c.end)) return null;
+      if (d.noFrame || !d.firstPts || !d.lastPts || +d.start !== c.start || +d.end !== c.end
+          || !(c.start <= a && a <= b && b < c.end)) return null;
       // 单帧片只向内避开浏览器的微秒截断，不能按名义 FPS 推算下一帧。
       return a === b ? presentationTime(a, c.end) : a + (b - a) / 2;
     }
@@ -102,7 +127,7 @@ GALLERY_JS = r"""
       var d = block ? block.dataset : {};
       // 不以序号或取样中点作身份。相同中点也可能属于不同帧界；缺帧、未对齐不能沿用旧图。
       var valid = +d.idx === i && target(c, d) !== null;
-      return [c.start, c.end, d.firstPts, d.lastPts, valid].join('|');
+      return JSON.stringify([c.start, c.end, d.firstPts, d.lastPts, valid]);
     }
     function currentClip(g, item) {
       var i = item.idx, c = edlOf(g.w)[i], block = q('.tl-clip[data-idx="' + i + '"]', g.w);
@@ -187,7 +212,7 @@ GALLERY_JS = r"""
       var reordered = g.items.length !== items.length || items.some((item, i) => g.items[i] !== item);
       pool.forEach(rows => rows.forEach(function (item) {
         if (item === g.pending) release(g);
-        g.frames.delete(item); item.button.remove();
+        g.frames.delete(item); discard(item);
       }));
       // 先删过期片，再只插入新增或移动的按钮，不拆下其余节点。
       items.forEach(function (item, i) {
@@ -203,12 +228,10 @@ GALLERY_JS = r"""
       }
       sync(g, reordered);
     }
-    function paint(g, item, p) {
+    function paint(g, item, frame) {
       var canvas = document.createElement('canvas');
-      canvas.width = 224; canvas.height = 126;
-      var scale = Math.min(canvas.width / p.videoWidth, canvas.height / p.videoHeight);
-      var width = p.videoWidth * scale, height = p.videoHeight * scale;
-      canvas.getContext('2d').drawImage(p, (canvas.width - width) / 2, (canvas.height - height) / 2, width, height);
+      canvas.width = frame.width; canvas.height = frame.height;
+      canvas.getContext('2d').drawImage(frame, 0, 0);
       delete item.button.dataset.error;
       item.button.prepend(canvas); item.canvas = canvas; g.frames.add(item);
       if (g.frames.size > limit) {
@@ -216,8 +239,31 @@ GALLERY_JS = r"""
         g.frames.forEach(function (other) {
           if (Math.abs(other.idx - g.center) > Math.abs(far.idx - g.center)) far = other;
         });
-        far.canvas.remove(); far.canvas = null; g.frames.delete(far);
+        far.canvas.width = 0; far.canvas.remove(); far.canvas = null; g.frames.delete(far);
       }
+    }
+    function remember(g, item, p) {
+      // 缓存画布永不挂载；即使两片边界完全相同，也分别复制到自己的显示画布。
+      var frame = document.createElement('canvas');
+      frame.width = 224; frame.height = 126;
+      var scale = Math.min(frame.width / p.videoWidth, frame.height / p.videoHeight);
+      var width = p.videoWidth * scale, height = p.videoHeight * scale;
+      frame.getContext('2d').drawImage(p, (frame.width - width) / 2, (frame.height - height) / 2, width, height);
+      paint(g, item, frame);
+      cache.set(JSON.stringify([g.url, item.key]), frame);
+      if (cache.size > cacheLimit) {
+        var oldest = cache.keys().next().value;
+        cache.get(oldest).width = 0; cache.delete(oldest);
+      }
+    }
+    function restore(g, item) {
+      if (item.at === null || item.canvas) return true;
+      var key = JSON.stringify([g.url, item.key]), frame = cache.get(key);
+      if (!frame) return false;
+      cache.delete(key);
+      try { paint(g, item, frame); } catch (_) { return false; }
+      cache.set(key, frame);
+      return true;
     }
     function decode(g, item, now) {
       var p = g.player || document.createElement('video');
@@ -238,7 +284,7 @@ GALLERY_JS = r"""
         // 渲染先于轮询时先留住已解码的帧。下次对齐仍是同一片才允许画到按钮。
         if (!live(g) || !currentClip(g, item)) { g.resume = done; return; }
         g.resume = null;
-        try { paint(g, item, p); } catch (_) { fail(); return; }
+        try { remember(g, item, p); } catch (_) { fail(); return; }
         g.pending = null; g.failures = 0; g.deadline = Date.now() + 1200;
       };
       p.onerror = fail;
@@ -257,7 +303,7 @@ GALLERY_JS = r"""
         return;
       }
       if (g.failures >= 2 || !g.url || document.hidden) { release(g); return; }
-      if (!g.v.readyState || g.v.currentSrc !== g.url) return;
+      if (!g.confirmed) return;
       var grid = g.grid, items = g.items, height = grid.clientHeight, top = grid.scrollTop;
       if (height && (height !== g.height || top !== g.top || grid.clientWidth !== g.width)) {
         g.height = height; g.top = top; g.width = grid.clientWidth;
@@ -267,15 +313,20 @@ GALLERY_JS = r"""
         g.center = (first + last - 1) / 2;
         g.queue = items.slice(first, last).concat(items.slice(last, last + 4), items.slice(Math.max(0, first - 4), first));
         if (items.length <= limit) g.queue.push(...items);
+        // 同一轮先填齐所有命中，首片需要解码时也不阻塞其余缩略图。
+        g.queue = g.queue.filter(item => !restore(g, item));
       }
       while (height && g.queue.length) {
         var item = g.queue.shift();
-        if (item.at !== null && !item.canvas) { decode(g, item, now); return; }
+        if (!restore(g, item)) { decode(g, item, now); return; }
       }
       if (g.player && now >= g.deadline) release(g);
     }
     return function (w, v, edl) {
       var grid = q('#clip_gallery .gallery-grid');
+      // 源轨和空轨也参与项目与监视器的对齐；工程恢复由 projectTick 单独核对媒体。
+      if (restorePending) { media.clear(); lastTask = null; }
+      var url = source(v), confirmed = !restorePending && w && aligned(w, v, url);
       if (!grid || !grid.children || restorePending || !w || w.dataset.track !== 'edit' || !Array.isArray(edl) || !edl.length) {
         if (active) {
           clear();
@@ -283,7 +334,7 @@ GALLERY_JS = r"""
         }
         return;
       }
-      var g = active, url = source(v);
+      var g = active;
       if (!g || g.url !== url || g.task !== w.dataset.taskId || g.track !== w.dataset.trackId) {
         clear();
         g = active = {url:url, task:w.dataset.taskId, track:w.dataset.trackId,
@@ -297,7 +348,7 @@ GALLERY_JS = r"""
         q('#clip_gallery .gallery-count').textContent = g.items.length + ' 段';
         grid.onclick = event => jump(g, event);
       }
-      g.v = v;
+      g.v = v; g.confirmed = confirmed;
       if (g.w !== w) { watch(g, w); g.dirty = true; }
       if (g.dirty || !g.observer || g.items.length !== edl.length
           || edl.some((c,i) => c.start !== g.items[i].start || c.end !== g.items[i].end)) {

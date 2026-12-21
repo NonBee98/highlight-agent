@@ -11,11 +11,12 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
+from highlight_agent.agent import device_ui, native_runtime as shared
 from highlight_agent.agent import acceleration as accel, wemm_native as native, wemm_runtime as rt, wemm_worker as worker
 
 
 _CARD = accel.Device('gpu_' + '1' * 32, 'Apple M5', 'mps', 0)
-_MEM = dict(mps_allocated_bytes=6_560_000_000, mps_driver_bytes=7_100_000_000, mps_limit_bytes=8_000_000_000)
+_MEM = dict(mps_allocated_bytes=6_560_000_000, mps_driver_bytes=9_999_999_999, mps_limit_bytes=9_000_000_000)
 _MPS = dict(device='mps:0', dtype='torch.bfloat16', **_MEM)
 _CPU = dict(device='cpu', dtype='torch.bfloat16', total_mib=0, budget_mib=0, free_before_mib=0, free_after_mib=0,
             allocator_fraction=0., peak_allocated_mib=0, peak_reserved_mib=0, peak_rss_mib=6800)
@@ -110,11 +111,95 @@ class Client(unittest.TestCase):
             self.client.__enter__()
         self.assertEqual(self.modes(), ['mps'])
 
+    def test_pinned_oom_is_safe_and_distinct_even_when_wrapped(self):
+        accel.bind(self.event, _CARD.key)
+        self.replies(_ready(), dict(device_error='mps', error='mps_memory'))
+        with self.assertRaises(RuntimeError) as wrapped:
+            try:
+                with self.client as client:
+                    client.ask('private prompt')
+            except accel.DeviceError:
+                raise RuntimeError('/private/media') from None
+        self.assertEqual(self.modes(), ['mps'])
+        error = wrapped.exception
+        self.assertTrue(device_ui.device_error(error))
+        self.assertIn('统一内存', device_ui.device_message(error))
+        self.assertNotIn('private', device_ui.device_message(error))
+        self.assertEqual(device_ui.device_message(accel.DeviceError('private')), device_ui.NOT_READY)
+        self.assertIsNone(device_ui.device_message(RuntimeError('MPS backend out of memory')))
+
+    def test_oom_after_progress_restarts_only_the_failed_question_on_the_same_gpu(self):
+        accel.bind(self.event, _CARD.key)
+        self.replies(_ready(), dict(text='first', stats=_MPS), dict(device_error='mps', error='mps_memory'),
+                     _ready(), dict(text='second', stats=_MPS))
+        with self.client as client:
+            current = client._proc
+            self.assertEqual(client.ask('first'), 'first')
+            self.assertEqual(client.ask('second'), 'second')
+            current.wait.assert_called_once()
+            self.assertIsNot(current, client._proc)
+            self.assertEqual(self.modes(), ['mps', 'mps'])
+            calls = self.transfer.call_args_list
+            self.assertEqual(calls[2].args[-1], calls[4].args[-1])
+            self.assertNotEqual(calls[1].args[-1], calls[4].args[-1])
+            self.assertNotIn('fallback', client.info)
+
+    def test_memory_recovery_is_bounded_and_keeps_device_policy(self):
+        accel.bind(self.event, _CARD.key)
+        oom = dict(device_error='mps', error='mps_memory')
+        self.replies(_ready(), dict(text='first', stats=_MPS), oom, _ready(), oom)
+        with self.assertRaises(device_ui.MpsMemoryError), self.client as client:
+            client.ask('first')
+            client.ask('second')
+        self.assertEqual(self.modes(), ['mps', 'mps'])
+
+    def test_recovery_never_replays_a_device_or_protocol_error(self):
+        accel.bind(self.event, _CARD.key)
+        self.replies(_ready(), dict(text='first', stats=_MPS), _ERROR)
+        with self.assertRaises(accel.DeviceError), self.client as client:
+            client.ask('first')
+            client.ask('second')
+        self.assertEqual(self.modes(), ['mps'])
+
+    def test_cancel_during_memory_recovery_does_not_reload(self):
+        self.replies(_ready(), dict(text='first', stats=_MPS), dict(device_error='mps', error='mps_memory'))
+        with self.assertRaisesRegex(RuntimeError, '取消'), self.client as client:
+            client.ask('first')
+            client._proc.wait.side_effect = lambda **kw: self.event.set()
+            client.ask('second')
+        self.assertEqual(self.modes(), ['mps'])
+
+    def test_auto_mode_can_still_fall_back_after_one_fresh_mps_attempt(self):
+        oom = dict(device_error='mps', error='mps_memory')
+        self.replies(_ready(), dict(text='first', stats=_MPS), oom, _ready(), oom,
+                     _ready(False), dict(text='second', stats=_CPU))
+        with self.client as client:
+            client.ask('first')
+            self.assertEqual(client.ask('second'), 'second')
+            self.assertIn('CPU', accel.report(self.event)['wemm'])
+            self.assertEqual(self.modes(), ['mps', 'mps', 'cpu'])
+
+    def test_auto_oom_keeps_explicit_fallback_report(self):
+        self.replies(dict(device_error='mps', error='mps_memory'), _ready(False))
+        with self.client as client:
+            self.assertEqual(self.modes(), ['mps', 'cpu'])
+            self.assertIn('统一内存', client.info['fallback'])
+            self.assertIn('内存', accel.report(self.event)['wemm'])
+
+    def test_device_error_cannot_echo_worker_details(self):
+        accel.bind(self.event, _CARD.key)
+        self.replies(dict(device_error='mps', error='/private/media prompt'))
+        with self.assertRaises(accel.DeviceError) as result:
+            self.client.__enter__()
+        self.assertNotIn('private', str(result.exception))
+        self.assertEqual(device_ui.device_message(result.exception), device_ui.NOT_READY)
+
     def test_malformed_device_error_not_retried(self):
-        self.replies(_ready(), dict(_ERROR, text='unexpected'))
-        with self.assertRaises(RuntimeError):
+        self.replies(_ready(), dict(_ERROR, text='unexpected', error='/private/prompt'))
+        with self.assertRaises(RuntimeError) as result:
             with self.client as client:
                 client.ask('question')
+        self.assertNotIn('private', str(result.exception))
         self.assertEqual(self.modes(), ['mps'])
 
     def test_same_allocation_limit_for_every_question(self):
@@ -147,10 +232,12 @@ class Client(unittest.TestCase):
         self.assertEqual(self.modes(), ['mps'])
 
     def test_reject_false_metrics(self):
-        rt._device_stats(_MPS, 'mps')
+        for limit in (7_000_000_000, 8_000_000_000, 8_000_000_001, 9_000_000_000):
+            rt._device_stats(dict(_MPS, mps_allocated_bytes=limit - 1, mps_limit_bytes=limit), 'mps')
         for k, v in [('device', 'cpu'), ('device', 'mps:1'), ('dtype', 'torch.float16'),
                      ('peak_reserved_mib', 0), ('mps_driver_bytes', True), ('mps_allocated_bytes', -1),
-                     ('mps_driver_bytes', 9_000_000_000), ('mps_limit_bytes', 8_000_000_001),
+                     ('mps_driver_bytes', 10_000_000_000), ('mps_limit_bytes', 9_000_000_001),
+                     ('mps_allocated_bytes', 9_000_000_000), ('mps_limit_bytes', 6_999_999_999),
                      ('mps_driver_bytes', 10), ('mps_limit_bytes', 123)]:
             with self.subTest(k=k, v=v), self.assertRaises(RuntimeError):
                 rt._device_stats(dict(_MPS, **{k: v}), 'mps')
@@ -265,7 +352,8 @@ class Worker(unittest.TestCase):
         self.machine = self.enterContext(patch.object(platform, 'machine', return_value='arm64'))
         self.env = {'CUDA_VISIBLE_DEVICES': ''}
         self.shared = dict(acquire_mps=Mock(return_value=17), configure_mps=Mock(),
-                           check_mps=Mock(return_value=_MEM), MpsUnavailable=type('Unavailable', (RuntimeError,), {}),
+                           check_mps=Mock(return_value=_MEM), MpsUnavailable=shared.MpsUnavailable,
+                           MpsMemoryError=shared.MpsMemoryError, is_mps_memory_error=shared.is_mps_memory_error,
                            is_mps_error=lambda exc: isinstance(exc, NotImplementedError) and 'MPS' in str(exc))
         self.enterContext(patch.multiple(worker, sys=self.args, os=NS(environ=self.env, getpid=lambda: 44),
                                          _NATIVE=True, _ROOT=str(self.root), _shared=self.shared, _native_lease=None,
@@ -303,12 +391,12 @@ class Worker(unittest.TestCase):
         auto.from_pretrained.return_value = model
         libs = dict(torch=torch, av=NS(), transformers=NS(AutoProcessor=processor, AutoModelForImageTextToText=auto))
         sent = []
-        self.shared['configure_mps'].side_effect = lambda t: self.assertEqual(worker._native_lease, 17)
+        self.shared['configure_mps'].side_effect = lambda t, **kw: self.assertEqual(worker._native_lease, 17)
         with patch.dict(sys.modules, libs), patch.object(worker, '_isolate'), \
                 patch.object(worker, '_verified_snapshot', return_value=.1), patch.object(worker, '_probe_mps') as probe:
             self.assertEqual(worker._serve(sent.append), 0)
             probe.assert_called_once_with(torch)
-        self.shared['configure_mps'].assert_called_once_with(torch)
+        self.shared['configure_mps'].assert_called_once_with(torch, wemm=True)
         self.assertGreaterEqual(self.shared['check_mps'].call_count, 2)
         kwargs = auto.from_pretrained.call_args.kwargs
         self.assertEqual(kwargs['device_map'], {'': 'cpu'})
@@ -425,7 +513,6 @@ class Worker(unittest.TestCase):
     def test_shared_preload_check_has_live_device_tensor(self):
         # The shared checker rejects zero allocated bytes. The probe must live until pre-load admission.
         import weakref
-        from highlight_agent.agent import native_runtime as shared
 
         t = Mock(bfloat16='torch.bfloat16', device=str, inference_mode=nullcontext)
         tensors = []
@@ -453,6 +540,7 @@ class Worker(unittest.TestCase):
         with patch.multiple(shared, sys=NS(platform='darwin'), _mps_limit=0, available_ram=lambda: 16 << 30), \
                 patch.object(worker, '_shared', vars(shared)), patch.dict(shared.os.environ, PYTORCH_ENABLE_MPS_FALLBACK='0'):
             budget = worker._MpsBudget(t)
+            self.assertEqual(budget.stats()['mps_limit_bytes'], 9_000_000_000)
             budget.begin()
 
     def test_lease_timeout_not_an_isolation_error(self):
@@ -502,6 +590,21 @@ class Worker(unittest.TestCase):
                 raise error
         with self.assertRaises(NotImplementedError), worker._model_ops('cpu'):
             raise NotImplementedError('MPS op')
+
+    def test_mps_memory_receipt_is_typed_and_redacted(self):
+        def fail(**kw):
+            with worker._model_ops('mps:0'):
+                raise error
+
+        self.shared['is_mps_error'] = shared.is_mps_error
+        for error, reason in [(RuntimeError('MPS backend out of memory: private prompt'), 'mps_memory'),
+                              (shared.MpsMemoryError('/private/media'), 'mps_memory'),
+                              (shared.MpsUnavailable('/private/device'), 'mps_unavailable')]:
+            sent = []
+            with patch.object(worker, '_isolate'), patch.object(worker, '_load', side_effect=fail):
+                self.assertEqual(worker._serve(sent.append), 1)
+            self.assertEqual(sent, [dict(device_error='mps', error=reason)])
+            self.assertNotIn('private', self.args.stderr.getvalue())
 
     def test_typed_error_only(self):
         for error, expected in [(self.shared['MpsUnavailable']('MPS 不可用'), 'mps'),

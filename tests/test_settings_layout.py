@@ -75,7 +75,8 @@ class SettingsLayout(unittest.TestCase):
         self.assertEqual(panel(ui.api_key_in), 'route_pop_wrap')
         self.assertEqual(panel(ui.merge_encoder), 'prep_pop_wrap')
         self.assertEqual((ui.assess_mode.value, ui.assess_local.value), ('local', ui.WEMM))
-        self.assertEqual((ui.route.value, ui.advanced_mode.value, ui.auto.value), ('本地小模型', '本地小模型', True))
+        self.assertEqual((ui.route.value, ui.advanced_mode.value), ('本地小模型', '本地小模型'))
+        self.assertFalse(hasattr(ui, 'auto'))
         self.assertEqual(ui.merge_encoder.value, ui._MERGE_ENCODER_DEFAULT)
         self.assertEqual(self.events['on_clip_assess'].inputs,
                          [ui.clip_assess, ui.tl_state, ui.assess_mode, ui.assess_local, ui.assess_provider,
@@ -95,7 +96,7 @@ class SettingsLayout(unittest.TestCase):
         previous = ui._restore_route()[ui.route_mode]
         for label in ('LLM Agent', '本地小模型', '运动增强 Agent', '本地小模型'):
             cloud = label != '本地小模型'
-            changed = self.events['_select_route'].fn(label, False, previous)
+            changed = self.events['_select_route'].fn(label, previous)
             previous = changed[ui.route_mode]
             for updates in (changed, self.events['_restore_route'].fn()):
                 self.assertIs(updates[ui.route_details]['visible'], not cloud)

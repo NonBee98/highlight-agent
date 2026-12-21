@@ -79,6 +79,7 @@ class EditorDefaults(Isolated):
                 ui = self.launch(platform)
                 self.assertTrue(ui.SCENE_LAB)
                 self.assertEqual(ui.accel_device.value, 'auto')
+                self.assertFalse(hasattr(ui, 'auto'))
                 view = ui._restore_route()
                 for control, value in [(ui.merge_encoder, 'viclip'), (ui.route, '本地小模型'),
                                        (ui.local_model, ui.WEMM), (ui.assess_mode, 'local'),
@@ -103,14 +104,16 @@ class EditorDefaults(Isolated):
                 self.ensure.assert_not_called()
 
     def test_saved_and_invalid_values_do_not_rewrite_preferences(self):
-        saved = dict(merge_encoder='mobilenet', accel_device='cpu', route='E', auto=False,
+        saved = dict(merge_encoder='mobilenet', accel_device='cpu', route='E', auto=True,
                      p_strategy='keyframe_cut', assess_mode='cloud', assess_provider='kimi')
         raw = json.dumps(saved)
         self.settings.write_text(raw, encoding='utf-8')
         ui = self.launch('linux')
         view = ui._restore_route()
+        self.assertEqual(view[ui.route_mode], ('LLM Agent', False))
+        self.assertTrue(view[ui.d_box]['visible'])
         for control, value in [(ui.merge_encoder, 'mobilenet'), (ui.route, 'LLM Agent'),
-                               (ui.p_strategy, 'keyframe_cut'), (ui.auto, False),
+                               (ui.p_strategy, 'keyframe_cut'),
                                (ui.assess_mode, 'cloud'), (ui.assess_provider, 'kimi')]:
             self.assertEqual(control.value, value)
             self.assertEqual(view[control]['value'], value)
@@ -132,6 +135,13 @@ class EditorDefaults(Isolated):
         ui = self.launch('linux')
         self.assertFalse(ui.SCENE_LAB)
         self.assertEqual(ui.route.value, '本地小模型')
+        self.assertTrue(ui.auto.visible and ui.auto.value)
+        events = {f.name: f for f in ui.app.fns.values()}
+        self.assertIn(ui.auto, events['run_agent'].inputs)
+        self.assertEqual(events['_select_route'].inputs, [ui.route, ui.auto, ui.route_mode])
+        changed = events['_select_route'].fn(ui.route.value, False, ui.route_mode.value)
+        self.assertTrue(changed[ui.d_box]['visible'])
+        self.assertFalse(ui._restore_route()[ui.auto]['value'])
         os.environ['HIGHLIGHT_PORTABLE'] = '1'
         portable = self.launch('win32')
         self.assertEqual(portable.merge_encoder.value, 'mobilenet')

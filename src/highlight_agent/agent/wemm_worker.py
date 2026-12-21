@@ -355,7 +355,7 @@ def _probe_mps(torch):
 class _MpsBudget:
     def __init__(self, torch):
         self.torch = torch
-        _shared['configure_mps'](torch)
+        _shared['configure_mps'](torch, wemm=True)
         try:
             # 共享检查要求有活跃的设备分配。保留一个探测张量直到权重加载前的准入复核。
             self._probe = _probe_mps(torch)
@@ -368,7 +368,7 @@ class _MpsBudget:
     def begin(self):
         # 固定 BF16 权重约 6.56 GB，预算过低时不要尝试加载再等分配失败。
         if self.stats()['mps_limit_bytes'] < 7_000_000_000:
-            raise _shared['MpsUnavailable']('WeMM 的 MPS 统一内存预算不足')
+            raise _shared['MpsMemoryError']('WeMM 的 MPS 统一内存预算不足')
         self._probe = None
 
     def stats(self):
@@ -1147,6 +1147,12 @@ def _serve(send, *, snapshot=None, timings=None):
                 if not active:
                     guard.release()
                 continue
+            if device == 'mps:0':
+                # 上一个问题的生成栈已经退出。只在问题边界释放可回收缓存，
+                # 不在逐 token 解码中同步，也不清理 CPU 上的可复用媒体。
+                with _model_ops(device):
+                    torch.mps.synchronize()
+                    torch.mps.empty_cache()
             if _NATIVE and device in ('cpu', 'mps:0'):
                 budget.begin()  # 在解码和处理器分配工作区前也复核物理内存。
             if snapshot is not None and req == {'op': 'end'}:
@@ -1176,7 +1182,10 @@ def _serve(send, *, snapshot=None, timings=None):
             return 1
         if (_NATIVE and sys.argv[2:] == ['mps'] and _shared
                 and isinstance(exc, _shared['MpsUnavailable'])):
-            send({'error': str(exc), 'device_error': 'mps'})
+            # 仅对已经归类的设备故障细分原因，不把普通输入异常升级为可重试错误。
+            memory = _shared['is_mps_memory_error']
+            reason = 'mps_memory' if memory(exc) or memory(exc.__cause__) else 'mps_unavailable'
+            send({'error': reason, 'device_error': 'mps'})
             return 1
         if isinstance(exc, _CudaUnavailable):
             send({'error': str(exc), 'device_error': 'cuda'})
@@ -1189,7 +1198,8 @@ def _serve(send, *, snapshot=None, timings=None):
         if isinstance(exc, ImportError):
             stage = '缺少依赖或依赖版本不匹配，请检查 .venv-wemm'
         elif isinstance(exc, FileNotFoundError) and stage == '加载模型':
-            stage = f'缺少本地模型或运行文件，请检查 {_MODEL}'
+            stage = ('缺少本地模型或运行文件' if sys.argv[2:] == ['mps']
+                     else f'缺少本地模型或运行文件，请检查 {_MODEL}')
         elif sys.argv[2:] == ['cpu'] and (isinstance(exc, MemoryError) or any(
                 s in str(exc).lower() for s in ('out of memory', 'allocate memory', 'not enough memory'))):
             stage = 'CPU 内存不足，已停止本地任务，请释放内存或减少抽帧后再试'

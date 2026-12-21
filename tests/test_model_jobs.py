@@ -175,7 +175,7 @@ class EditorJobs(Media):
     def click(self, name, request, **values):
         from gradio.helpers import special_args
         ui, event = self.ui, self.events[name]
-        items = dict(video=self.video, tl_state=self.state, local_model=ui.WEMM, route='f', auto=False,
+        items = dict(video=self.video, tl_state=self.state, local_model=ui.WEMM, route='f',
                      wemm_batch=False, advanced_overwrite_track=True, assess_mode='local', assess_cursor={},
                      assess_local=ui.WEMM, p_strategy='scene_cut', min_clip_d=1., max_clip_d=0.,
                      merge_encoder='viclip', prep_target_clips=1, repeat_strength=0., use_motion=False,

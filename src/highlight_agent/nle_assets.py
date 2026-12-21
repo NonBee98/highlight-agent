@@ -6,6 +6,7 @@ NLE_CSS：深色主题 CSS。NLE_HEAD 仍在 app.py 组装（依赖 _svg/TRANSPO
 from .editor_dialog import EDITOR_DIALOG_CSS, EDITOR_DIALOG_JS
 from .clip_gallery import GALLERY_CSS, GALLERY_JS
 from .project_ui import PROJECT_CSS, PROJECT_JS
+from .settings_hub import HUB_JS, HUB_CSS
 from .ui_scale import with_ui_scale
 
 NLE_JS = r"""
@@ -1713,6 +1714,7 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
   // 注意：gr.Group(elem_id=...) 会渲染出内外两层同 id 的 div，
   // 所有按 id 的操作必须同时作用于全部同 id 元素，否则内层永远隐藏。
   var settingsOrigin = null;
+""" + HUB_JS + r"""
   // 切换服务商、切页或关闭设置时丢弃未确认的输入；不读值，也不触发 submit。
   window.NLE.clearKey = function (id) {
     var field = q('#' + id + ' input[type="password"]');
@@ -1779,6 +1781,7 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
        || e.target.closest('#assess_cfg_btn'));
     if (gear) {
       if (!gear.disabled) {
+        if (settingsHub.open(gear, e.detail === 0)) return;
         settingsOrigin = gear;
         // 保留总入口的历史 ID，右键切片评估使用通用面板中的同一份设置。
         popToggle(gear.id === 'assess_cfg_btn'
@@ -2429,6 +2432,7 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
     // 遮罩激活时，焦点即使还在齿轮按钮或落到 body，也不操作背后的时间轴。
     var popup = q('.pop-wrap:not(.pop-hidden)');
     if (popup) {
+      if (settingsHub.key(e, popup)) return;
       if (e.key === 'Escape' && !e.isComposing) {
         // 展开的下拉先自行关闭；质量筛选的折叠栏也有 aria-expanded，但不应拦截 Esc。
         if (!q('[role="combobox"][aria-expanded="true"], [aria-haspopup="listbox"][aria-expanded="true"]', popup)) {
@@ -3987,6 +3991,14 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
   color: var(--panel-text); background: transparent !important;
 }
 #nle-tab .settings-panel .panel-title { flex: 1 1 0 !important; min-width: 0 !important; }
+#nle-tab .settings-panel .settings-heading {
+  display: flex; align-items: baseline; gap: 10px; min-width: 0; white-space: nowrap;
+}
+#nle-tab .settings-panel .settings-version {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: #adb6c3; font-size: 13px; line-height: 18px; font-weight: 400; font-variant-numeric: tabular-nums;
+  cursor: text; -webkit-user-select: all; user-select: all;
+}
 #nle-tab .settings-panel .panel-title h2 {
   font-size: 19px !important; line-height: 28px !important; font-weight: 600 !important;
   margin: 0 !important; padding: 0 !important; color: #f4f5f7 !important;
@@ -4225,7 +4237,7 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
 #main_row button.nle-running img {
   transform-origin: 50% 75%; animation: nle-clap 1.35s ease-in-out infinite;
 }
-#main_row .side-box:has(#route_row) button.nle-running img {
+#main_row .side-box button.btn-run.nle-running img {
   animation-name: nle-play;
 }
 @keyframes nle-sheen { 75%,100% { transform: translateX(260%); } }
@@ -4284,16 +4296,15 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
   white-space: nowrap !important; border: 1px solid #414852 !important; border-radius: 6px !important;
   box-shadow: none !important; transition: background-color .14s, border-color .14s, color .14s;
 }
-#main_row :is(#render_btn, #export_btn, #download_track, #assess_cfg_btn):not(.nle-running),
-#main_row .side-box:has(#prep_row) button.btn-run:not(.nle-running) {
+#main_row :is(#render_btn, #export_btn, #download_track, #assess_cfg_btn):not(.nle-running) {
   color: var(--studio-text) !important; background: var(--studio-field) !important;
 }
-#main_row .side-box:has(#route_row) button.btn-run:not(.nle-running) {
+#main_row .side-box button.btn-run:not(.nle-running):not(:disabled) {
   color: #241907 !important; background: var(--studio-gold) !important; border-color: #ffc56d !important;
 }
-#main_row .side-box:has(#route_row) button.btn-run:not(:disabled):hover { background: #ffc568 !important; }
-#main_row :is(#render_btn, #export_btn, #download_track, #assess_cfg_btn):not(:disabled):hover,
-#main_row .side-box:has(#prep_row) button.btn-run:not(:disabled):hover {
+#main_row .side-box button.btn-run:not(.nle-running):not(:disabled):hover { background: #ffc568 !important; cursor: pointer; }
+#main_row .side-box button.btn-run:focus-visible { outline: 2px solid #ffcb78 !important; outline-offset: 2px; }
+#main_row :is(#render_btn, #export_btn, #download_track, #assess_cfg_btn):not(:disabled):hover {
   background: #303740 !important; border-color: #76808d !important; cursor: pointer;
 }
 #main_row :is(#render_btn, #export_btn, #download_track, #assess_cfg_btn, .btn-run):disabled:not(.nle-running) {
@@ -4301,7 +4312,9 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
   opacity: 1 !important; cursor: not-allowed;
 }
 #main_row :is(#render_btn, #export_btn, #download_track, .btn-run) :is(img, svg) { width: 16px !important; height: 16px !important; }
-#main_row :is(#render_btn, #export_btn, .side-box:has(#prep_row) .btn-run):not(.nle-running) img { filter: brightness(0) invert(.88) !important; }
+#main_row :is(#render_btn, #export_btn):not(.nle-running) img { filter: brightness(0) invert(.88) !important; }
+#main_row .side-box button.btn-run img { filter: brightness(0) !important; }
+#main_row .side-box button.btn-run:disabled:not(.nle-running) img { filter: brightness(0) invert(.55) !important; }
 #main_row :is(#render_btn, #export_btn):disabled img { opacity: .6; }
 #main_row #output_row { display: grid !important; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px !important; }
 #main_row #output_row .download-slot { min-width: 0 !important; padding: 0 !important; border: 0 !important; background: transparent !important; }
@@ -4807,5 +4820,5 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
 #general_pop_wrap #weight_actions { gap: 8px; flex-wrap: wrap !important; }
 """ + PROJECT_CSS + EDITOR_DIALOG_CSS + GALLERY_CSS
 
-NLE_JS, NLE_CSS = with_ui_scale(NLE_JS, NLE_CSS)
+NLE_JS, NLE_CSS = with_ui_scale(NLE_JS, NLE_CSS + HUB_CSS)
 

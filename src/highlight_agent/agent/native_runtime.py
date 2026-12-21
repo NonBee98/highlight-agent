@@ -138,10 +138,20 @@ def acquire_gpu(root, parent_pid, timeout=600):
 _MPS_TMP = Path('/private/tmp')
 _MPS_RESERVE = 4 << 30
 _mps_limit = 0
+_mps_driver_limit = 9_000_000_000
 
 
 class MpsUnavailable(RuntimeError):
     """Only a hardware failure; never an isolation, input or validation error."""
+
+
+class MpsMemoryError(MpsUnavailable):
+    """Unified memory is insufficient, not an unsupported device or operator."""
+
+
+def is_mps_memory_error(exc):
+    return isinstance(exc, MpsMemoryError) or (
+        isinstance(exc, RuntimeError) and str(exc).lower().startswith(('mps backend out of memory', 'mps out of memory')))
 
 
 def _arm_mac():
@@ -202,13 +212,12 @@ def acquire_mps(root, parent_pid, timeout=600):
 
 
 def is_mps_error(exc):
-    if isinstance(exc, MpsUnavailable):
+    if isinstance(exc, MpsUnavailable) or is_mps_memory_error(exc):
         return True
     if not isinstance(exc, RuntimeError):
         return False
     text = str(exc).lower()
-    return (text.startswith(('mps backend out of memory', 'mps out of memory',
-                             'mps backend is not available', 'mps device not found',
+    return (text.startswith(('mps backend is not available', 'mps device not found',
                              'mps backend is not supported', 'pytorch is not linked with support for mps'))
             or 'not currently implemented for the mps device' in text
             or 'not implemented for the mps backend' in text
@@ -225,7 +234,7 @@ def _ram_for_mps():
     except (ImportError, OSError, RuntimeError) as exc:
         raise MpsUnavailable('无法确认可用统一内存。') from exc
     if free <= 0:
-        raise MpsUnavailable('统一内存余量不足。')
+        raise MpsMemoryError('统一内存余量不足。')
     return free
 
 
@@ -236,15 +245,16 @@ def check_mps(torch):
     _ram_for_mps()
     allocated = torch.mps.current_allocated_memory()
     driver = torch.mps.driver_allocated_memory()
-    if (type(allocated) is not int or type(driver) is not int
-            or not 0 < allocated < _mps_limit or not allocated <= driver < 9_000_000_000):
-        raise MpsUnavailable('Apple GPU 内存超出预算。')
+    if type(allocated) is not int or type(driver) is not int or not 0 < allocated <= driver:
+        raise MpsUnavailable('Apple GPU 内存统计无效。')
+    if allocated >= _mps_limit or driver >= _mps_driver_limit:
+        raise MpsMemoryError('Apple GPU 内存超出预算。')
     return dict(mps_allocated_bytes=allocated, mps_driver_bytes=driver, mps_limit_bytes=_mps_limit)
 
 
-def configure_mps(torch):
+def configure_mps(torch, *, wemm=False):
     """Called only after acquiring the lease. Probe before loading weights."""
-    global _mps_limit
+    global _mps_limit, _mps_driver_limit
     _mps_limit = 0
     if not _arm_mac():
         raise MpsUnavailable('MPS 需要原生 Apple Silicon。')
@@ -255,14 +265,19 @@ def configure_mps(torch):
         if not torch.backends.mps.is_available():
             raise MpsUnavailable('PyTorch MPS 不可用。')
         recommended = torch.mps.recommended_max_memory()
+        # A zero fraction disables the allocator guard. Only accept a Metal byte count.
+        if wemm and (type(recommended) is not int or not 0 < recommended < 1 << 64):
+            raise MpsUnavailable('无法确认 Metal 建议内存额度。')
         # Unified memory: leave room for the OS plus driver and video buffers.
-        limit = min(8_000_000_000, recommended * 4 // 5, free)
+        cap = 9_000_000_000 if wemm else 8_000_000_000
+        limit = min(cap, recommended * 4 // 5, free)
         if type(limit) is not int or limit < 1 << 30:
-            raise MpsUnavailable('Apple GPU 可用内存不足。')
+            raise MpsMemoryError('Apple GPU 可用内存不足。')
         torch.mps.set_per_process_memory_fraction(limit / recommended)
         test = torch.ones((1,), device='mps')
         if test.device.type != 'mps' or test.add(1).item() != 2:
             raise MpsUnavailable('Apple GPU 计算验证失败。')
+        _mps_driver_limit = 10_000_000_000 if wemm else 9_000_000_000
         _mps_limit = limit
         return check_mps(torch)
     except MpsUnavailable:

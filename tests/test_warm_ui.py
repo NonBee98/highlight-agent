@@ -53,7 +53,7 @@ class WarmUITest(unittest.TestCase):
         self.assertEqual(switch.targets, [(ui.route._id, "input"), (ui.local_model._id, "input")])
         self.assertEqual(switch.inputs, [ui.route, ui.local_model, ui.tl_state])
         self.assertEqual(switch.concurrency_id, upload.concurrency_id)
-        self.assertEqual(self.events["_select_route"].inputs, [ui.route, ui.auto, ui.route_mode])
+        self.assertEqual(self.events["_select_route"].inputs, [ui.route, ui.route_mode])
         ui._restore_route()
         for state in (None, {}, {"tasks": []}, {"_source": {"expired": True}}):
             switch.fn("f", ui.WEMM, state)

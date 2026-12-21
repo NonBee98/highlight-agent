@@ -212,6 +212,17 @@ class MacCheckTest(unittest.TestCase):
         self.assertIn('候选', self.invoke(['--wemm'], 1))
         self.assertFalse(any('-IB' in c.args[0] for c in self.run.call_args_list))
 
+    def test_only_wemm_accepts_higher_mps_bounds(self):
+        device = SimpleNamespace(kind='mps', name='Apple M5', index=0, uuid='')
+        self.enterContext(patch.object(runpy, 'run_path', return_value={'candidates': lambda **kw: [device]}))
+        for mode, prefix, cap, guard in [('--wemm', 'WEMM1', 9_000_000_000, 10_000_000_000),
+                                         ('--ai', 'MPS1', 8_000_000_000, 9_000_000_000)]:
+            for allocated, driver, limit, rc in [(cap - 1, guard - 1, cap, 0), (1, guard, cap, 1),
+                                                  (1, guard - 1, cap + 1, 1), (cap, guard - 1, cap, 1)]:
+                with self.subTest(mode=mode, allocated=allocated, driver=driver, limit=limit):
+                    self.reply = f'{prefix} {allocated} {driver} {limit}\n'.encode()
+                    self.invoke([mode], rc)
+
     def test_wemm_preflight_real_gates_with_simulated_mps(self):
         # Exercise the installed BF16 probe and budget, but no OS sandbox, GPU, model or system profiler.
         def script(name):
@@ -256,7 +267,8 @@ class MacCheckTest(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, status, out.getvalue().encode())
 
         self.run.side_effect = simulate
-        self.assertIn('8000000000', self.invoke(['--wemm'], 0))
+        self.assertIn('9000000000', self.invoke(['--wemm'], 0))
+        torch.mps.set_per_process_memory_fraction.assert_called_once_with(9_000_000_000 / 16_000_000_000)
         self.assertEqual(trace[:3], ['lease', 'sandbox', 'available'])
         native['acquire_mps'].assert_called_once_with(self.root, os.getpid(), timeout=10)
         for op in probes:

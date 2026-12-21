@@ -39,7 +39,7 @@ class WindowsInstall(unittest.TestCase):
         self.err = self.enterContext(redirect_stderr(io.StringIO()))
         self.enterContext(patch.object(install.bootstrap, '_download', side_effect=AssertionError('download')))
         self.run_child = self.enterContext(patch.object(subprocess, 'run', side_effect=self.child))
-        self.fail = None
+        self.fail_step = None
 
     def stage(self):
         install._stage(ROOT, self.source)
@@ -62,7 +62,7 @@ class WindowsInstall(unittest.TestCase):
         self.assertEqual(env['PIP_CONFIG_FILE'], os.devnull)
         self.assertEqual(env['CUDA_VISIBLE_DEVICES'], '-1')
         self.assertEqual(env['USERPROFILE'], env['TMPDIR'])
-        if self.fail and self.fail in cmd:
+        if self.fail_step and self.fail_step in cmd:
             raise subprocess.CalledProcessError(1, ['private'])
         if 'venv' in cmd:
             self.assertEqual(cmd[-1], str(self.target))
@@ -303,7 +303,7 @@ if name == 'install':
     @patch.object(sys, 'version_info', (3, 12, 0))
     def test_worker_failure_keeps_editor_and_retry(self):
         self.stage()
-        self.fail = 'highlight_agent.bootstrap'
+        self.fail_step = 'highlight_agent.bootstrap'
         self.assertNotEqual(self.invoke('--cuda'), 0)
         self.assertTrue(self.target.is_dir())
         self.assertNotIn('安装完成', self.out.getvalue())
@@ -314,8 +314,8 @@ if name == 'install':
     def test_rollback_only_own_directory(self):
         self.stage()
         prefix = install.native._prefix(sys.version_info[:2])
-        for self.fail in ('venv', 'ensurepip', 'check', prefix + install._IMPORT):
-            with self.subTest(step=self.fail):
+        for self.fail_step in ('venv', 'ensurepip', 'check', prefix + install._IMPORT):
+            with self.subTest(step=self.fail_step):
                 self.assertNotEqual(self.invoke(), 0)
                 self.assertFalse(self.target.exists())
                 self.assertFalse(list(self.source.glob('.install-*')))

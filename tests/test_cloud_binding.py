@@ -87,7 +87,7 @@ class CloudBinding(unittest.TestCase):
         track = dict(id='t2', kind='edit', clips=ui.scene_ui.prep_edl(prep))
         task = dict(id=tid, video_path=video, duration=2, active_track='t2', tracks=[track], _scene_prep=prep)
         state = dict(active_task=tid, tasks=[task], _source={'video': video})
-        values = {ui.video: video, ui.tl_state: state, ui.auto: False, ui.route: route,
+        values = {ui.video: video, ui.tl_state: state, ui.route: route,
                   ui.provider: label, ui.model_sel: model}
         args, *_ = special_args(self.click.fn, [values.get(c, c.value) for c in self.click.inputs],
                                request=self.request if request is None else request)

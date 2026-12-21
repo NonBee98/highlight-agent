@@ -201,7 +201,8 @@ class NativeUI(unittest.TestCase):
         self.assertIs(sys.modules.get('torch'), torch)
         self.assertEqual(ui.route.value, '本地小模型')
         self.assertFalse(ui._saved_route({})['cloud'])
-        self.assertTrue(ui._saved_route({'route': 'F'})['supports_auto'])
+        self.assertIs(ui._saved_route({'route': 'F'})['supports_auto'], not scene)
+        self.assertTrue(ui._saved_route({'route': 'F', 'auto': False})['targets'])
         self.assertFalse(ui._saved_route({'route': 'unknown'})['cloud'])
         self.assertEqual(ui.assess_mode.value, 'local')
         for picker in (ui.assess_local, ui.local_model):

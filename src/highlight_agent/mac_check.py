@@ -198,7 +198,8 @@ def _ai(root, tmp, *, wemm=False):
     if result.returncode == 0 and receipt:
         allocated, driver, limit = map(int, receipt.groups())
         # Mirror native_runtime's bounds. Probe tensors are live at measurement.
-        if 0 < allocated < limit and (1 << 30) <= limit <= 8_000_000_000 and 0 < driver < 9_000_000_000:
+        cap, guard = (9_000_000_000, 10_000_000_000) if wemm else (8_000_000_000, 9_000_000_000)
+        if 0 < allocated < limit and (1 << 30) <= limit <= cap and 0 < driver < guard:
             if wemm:
                 if allocated > driver or limit < 7_000_000_000:
                     print('WeMM：MPS 统一内存数据或预算无效。')

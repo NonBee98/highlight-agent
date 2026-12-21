@@ -238,6 +238,42 @@ class Budget(ArmTest):
         with self.assertRaises(native.MpsUnavailable):
             native.check_mps(self.torch)
 
+    def test_wemm_dynamic_limit_and_default_driver_guard(self):
+        for recommended, available, expected in [
+                (18 << 30, 16 << 30, 9_000_000_000),
+                (10_500_000_003, 16 << 30, 8_400_000_002),
+                (18 << 30, (4 << 30) + 7_000_000_000, 7_000_000_000)]:
+            with self.subTest(recommended=recommended, available=available):
+                self.ram.return_value = available
+                self.mps.recommended_max_memory.return_value = recommended
+                stats = native.configure_mps(self.torch, wemm=True)
+                self.assertEqual(stats['mps_limit_bytes'], expected)
+                self.mps.set_per_process_memory_fraction.assert_called_with(expected / recommended)
+                self.mps.current_allocated_memory.return_value = expected - 1
+                self.mps.driver_allocated_memory.return_value = 9_999_999_999
+                native.check_mps(self.torch)
+                self.mps.driver_allocated_memory.return_value = 10_000_000_000
+                with self.assertRaises(native.MpsMemoryError):
+                    native.check_mps(self.torch)
+                self.mps.driver_allocated_memory.return_value = 9_999_999_999
+                self.mps.current_allocated_memory.return_value = expected
+                with self.assertRaises(native.MpsMemoryError):
+                    native.check_mps(self.torch)
+                self.mps.current_allocated_memory.return_value = 4
+                self.mps.driver_allocated_memory.return_value = 2048
+        self.ram.return_value = 16 << 30
+        self.assertEqual(native.configure_mps(self.torch)['mps_limit_bytes'], 8_000_000_000)
+        self.mps.driver_allocated_memory.return_value = 9_000_000_000
+        with self.assertRaises(native.MpsUnavailable):
+            native.check_mps(self.torch)
+
+    def test_wemm_invalid_recommendation_never_sets_unlimited_fraction(self):
+        for value in (float('inf'), float('nan'), None, 0, -1):
+            self.mps.recommended_max_memory.return_value = value
+            with self.subTest(value=value), self.assertRaises(native.MpsUnavailable):
+                native.configure_mps(self.torch, wemm=True)
+        self.mps.set_per_process_memory_fraction.assert_not_called()
+
     def test_no_probe_on_intel_or_low_memory(self):
         with patch.object(platform, 'machine', return_value='x86_64'), self.assertRaises(native.MpsUnavailable):
             native.configure_mps(self.torch)

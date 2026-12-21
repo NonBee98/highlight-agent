@@ -21,10 +21,13 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import uuid
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from importlib import metadata
+from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import gradio as gr
@@ -652,13 +655,22 @@ def _btns_upd(state):
 
 
 
+def _monitor_path(task):
+    """没有删帧时沿用首次预览的原片。分析、导出和工程仍使用净片。"""
+    if task.get('_preview_original') and task.get('_scene_prep'):
+        basis = _scene_basis(task)
+        if basis and basis[1] is not None:
+            return basis[0]
+    return task.get('video_path')
+
+
 def _render_task(task, state=None, reset_undo=False):
     """按 Task 激活轨道渲染 tl_html + 计算监视器源。
     （state 参数保留兼容；任务标签页是 .tl-panel 正上方的独立组件，
     不再随时间轴渲染。reset_undo=True 时 tl-wrap 带一次性撤销栈
     复位标记，JS 消费后删除。）
     源视频轨 → 自由播放源视频；剪辑轨 → 源视频 + 跳过被删区间预览。
-    监视器源永远是该 Task 自己的 video_path：渲染成片只出现在新开的
+    监视器只用该 Task 自己的预览源：渲染成片只出现在新开的
     「渲染」标签页，源标签的视频源渲染后绝不被换掉（用户硬性要求：
     一个标签对应一个视频源）。"""
     t = _active(task)
@@ -670,7 +682,7 @@ def _render_task(task, state=None, reset_undo=False):
                            reset_undo=reset_undo, task_id=task["id"], track_id=t["id"],
                            sel=_selection(t), sel_set=t.get("selSet") or [], pins=task.get('frame_pins', ()),
                            track_ids={row['name']: row['id'] for row in task['tracks']}, task=task),
-            task.get("video_path"))
+            _monitor_path(task))
 
 
 def _tl_update(edl, clips, src, run_dir=None, kept_pts=None,
@@ -1828,7 +1840,7 @@ def download_track(text, state):
                        agent_prog: _prog_html(1, "视频已生成")}
     except Exception as exc:
         if not cancel.is_set():
-            message = device_ui.NOT_READY if device_ui.device_error(exc) else "视频生成失败，请检查视频和切片范围。"
+            message = device_ui.device_message(exc) or "视频生成失败，请检查视频和切片范围。"
             yield {track_out: None, file_notice: _file_notice(message),
                    agent_prog: _prog_html(0, "视频生成失败")}
     finally:
@@ -2331,7 +2343,7 @@ def _render_edited_impl(state):
         yield {"log": "已取消生成成片。", "agent_prog": "", **_btns_upd(state)}
         return
     except Exception as e:
-        message = device_ui.NOT_READY if device_ui.device_error(e) else "成片生成失败，请检查视频和切片范围。"
+        message = device_ui.device_message(e) or "成片生成失败，请检查视频和切片范围。"
         yield {"log": "❌ " + message, "agent_prog": _prog_html(0, "成片生成失败"),
                **_btns_upd(state)}   # 状态没变 → 恢复可用
         return
@@ -2893,7 +2905,7 @@ def _legacy_wemm_issue(cancel, logs, progress):
         except InterruptedError:
             issue = '已取消，未修改轨道。'
         except Exception as exc:
-            issue = device_ui.NOT_READY if device_ui.device_error(exc) else 'WeMM 检查失败，未修改轨道。'
+            issue = device_ui.device_message(exc) or 'WeMM 检查失败，未修改轨道。'
         events.put(('done', issue))
 
     threading.Thread(target=check, daemon=True).start()
@@ -3081,8 +3093,8 @@ def _job_stream(tl_state, public, button, worker, *args, progress, error_context
             raise
         if not source.get("expired"):
             message = '❌ 预处理失败，未修改轨道。' if SCENE_LAB and prep else f"❌ {error_context}处理失败：{exc}"
-            if device_ui.device_error(exc):
-                message = "⚠️ " + device_ui.NOT_READY
+            if device_issue := device_ui.device_message(exc):
+                message = "⚠️ " + device_issue
             elif isinstance(exc, InterruptedError):
                 message = '🛑 已取消，未修改轨道。'
             yield {log_key: '\n'.join(filter(None, (last_log, message)))}
@@ -3193,7 +3205,7 @@ def _assess_worker(messages, video, clip, options, cancel):
             messages.put(('error', '已取消，未修改切片。'))
             return
         except (AssessmentError, accel.DeviceError) as exc:
-            detail = device_ui.NOT_READY if device_ui.device_error(exc) else str(exc)
+            detail = device_ui.device_message(exc) or str(exc)
             messages.put(("error", detail))
             return
         messages.put(("done", _assessed_clip(clip, result)))
@@ -3514,8 +3526,8 @@ def _preprocess_events(video, strategy, scene_sens, smart_th, min_clip_d,
             return
         failure = "预处理失败"
         progress(1.0, failure)
-        if device_ui.device_error(state["err"]):
-            detail = "❌ " + device_ui.NOT_READY
+        if device_issue := device_ui.device_message(state["err"]):
+            detail = "❌ " + device_issue
         elif SCENE_LAB:
             detail = _SCENE_TIME_WARNING if state.get('verifying') else f'❌ {failure}，未修改轨道。'
         else:
@@ -3963,7 +3975,8 @@ def send_to_editing(p_state, cur_video, tl_state_v=None,
         identity = (stats.get("orig_duration") is not None
                     and stats.get("good_intervals") == [[0, stats["orig_duration"]]]
                     and stats.get("clean_duration") == stats["orig_duration"])
-        refresh_monitor = not (task.get("video_path") == orig and (new_src == orig or identity))
+        preview_original = bool(SCENE_LAB and identity and basis[1] is not None and new_src != orig)
+        refresh_monitor = _monitor_path(task) != (orig if preview_original else new_src)
         task = {**task, **media, "active_track": track_id}
         if act["kind"] == "edit":
             updated = dict(act, clips=init_edl, sel=-1)
@@ -3974,6 +3987,7 @@ def send_to_editing(p_state, cur_video, tl_state_v=None,
             task["tracks"] = task["tracks"] + [new_track]
             task["active_track"] = new_track["id"]
         if SCENE_LAB:
+            task['_preview_original'] = preview_original
             task["_scene_input"] = orig
             task['_scene_timing'] = timing
             task["_scene_prep"] = dict(prepared, task_id=task["id"], track_id=task["active_track"],
@@ -4008,7 +4022,7 @@ def send_to_editing(p_state, cur_video, tl_state_v=None,
         upd[task_tabs] = tl_upd["task_tabs"]
     # 不回写上传区和折叠面板，保留用户的文件、展开状态和滚动位置。
     if refresh_monitor:
-        upd[monitor] = new_src
+        upd[monitor] = _monitor_path(task)
     return upd
 
 
@@ -4043,7 +4057,9 @@ def run_agent(video, route, interval, target_clips, target_duration,
             request = overwrite_track
         overwrite_track, wemm_batch = provider_label, cloud_model is not False
         provider_label = cloud_model = None
-    # 旧场景调用未传开关时保持模型自主选片；成片开关不参与目标计算。
+    # auto 只供非场景旧路线使用；旧页面即使传 True，场景选片也只写轨。
+    if SCENE_LAB:
+        auto = False
     if ROUTE_KEY.get(route) in ("d", "e", "f"):
         if auto_clips is True:
             target_clips = None
@@ -4161,9 +4177,9 @@ def _check_scene_anchors(result, edl, prepared):
             raise ValueError("高光不是本事件的唯一主片")
 
 
-def _scene_events(key, local_model, auto, prepared, state, tid, track_id, cancel, progress, *,
+def _scene_events(key, local_model, prepared, state, tid, track_id, cancel, progress, *,
                   overwrite_track=False, wemm_batch=True, cloud=None, target_clips=None, target_duration=None):
-    """沿用项目锁、后台队列和自动渲染，按点击时的设置落轨。不经过旧 Agent.run。"""
+    """沿用项目锁和后台队列，按点击时的设置落轨。生成成片由用户另行触发。"""
     from .agent.scene_backend import BoundSceneCloud, CloudBindingError
 
     manual = bool(prepared and prepared.get('manual'))
@@ -4202,7 +4218,7 @@ def _scene_events(key, local_model, auto, prepared, state, tid, track_id, cancel
         fraction = (stage - 1 + done / max(1, total)) / 3
         # 逐片计数只送时间轴；不把模型返回的过程文案当成完成记录。
         milestone = stages[stage] if done == total and total > 0 else None
-        events.put(("progress", (fraction * .9 if auto else fraction, text, milestone)))
+        events.put(("progress", (fraction, text, milestone)))
 
     def work():
         error = "场景分析失败，未修改轨道。请检查模型配置和运行记录。"
@@ -4210,8 +4226,8 @@ def _scene_events(key, local_model, auto, prepared, state, tid, track_id, cancel
             from .agent.scene_backend import analyze
             if not current():
                 raise InterruptedError
-            if mode == "wemm" or auto:
-                device_ui.check_device(cancel, model=mode == "wemm")
+            if mode == "wemm":
+                device_ui.check_device(cancel, model=True)
             measured = prepared
             if manual:
                 error = '切片测量失败，已保留原轨道。请检查素材或重新预处理。'
@@ -4271,7 +4287,7 @@ def _scene_events(key, local_model, auto, prepared, state, tid, track_id, cancel
                             raise RuntimeError("WeMM 运行时缺少片对比较能力")
                         options["runtime"] = runtime
                     result = analyze(video, clips, **options)
-            error = "选片结果与原切片不符，未生成成片或修改轨道。"
+            error = "选片结果与原切片不符，未修改轨道。"
             edl = scene_ui.checked_edl(result, measured)
             if manual:
                 edl = [_with_physical(c, c['physical']) for c in edl]
@@ -4288,40 +4304,30 @@ def _scene_events(key, local_model, auto, prepared, state, tid, track_id, cancel
                 if generated:
                     c['auto_lines'] = generated[:128]
             if mode == "wemm" and "anchors" in result:
-                error = "WeMM 选片结果与原切片校验不符，未生成成片或修改轨道。"
+                error = "WeMM 选片结果与原切片校验不符，未修改轨道。"
                 _check_scene_anchors(result, edl, measured)
                 pairs = sum(a["pairs"] for a in result["anchors"])
                 possible = sum(a["possible_pairs"] for a in result["anchors"])
                 events.put(("ranking", f"主片比较：{pairs}/{possible} 对（不含补片）"))
-            # 已校验的警告在空结果或后续渲染失败时也要保留。
+            # 空结果也保留已校验的警告。
             for warning in result['warnings']:
                 events.put(('record', f'⚠️ {warning}'))
-            # 必须先校验全部模型结果（含不会入选的片段），渲染与落轨再共用同一份整段子集。
+            # 先校验全部模型结果（含不会入选的片段），再按上限选取完整切片。
             from .scene_ui import limit_selection
-            error = "选片上限无效，已保留原轨道，未生成成片。"
+            error = "选片上限无效，已保留原轨道。"
             edl = limit_selection(edl, target_clips=target_clips, target_duration=target_duration)
             if result['edl'] and not edl:
                 reason = "时长上限内没有合适的完整片段" if target_duration is not None else "未选出合适的完整片段"
-                events.put(('error', f'{reason}，已保留原轨道，未生成成片。'))
+                events.put(('error', f'{reason}，已保留原轨道。'))
                 return
-            compilation = None
-            if auto and edl:
-                if not current():
-                    raise InterruptedError
-                error = "成片生成失败，未修改轨道。"
-                events.put(("progress", (.92, "正在生成成片", None)))
-                compilation = os.path.join(folder, "compilation.mp4")
-                _render_track(video, edl, compilation, cancel)
-                if not os.path.isfile(compilation) or not os.path.getsize(compilation):
-                    raise ValueError
-            events.put(("result", (result, edl, folder, compilation, measured)))
+            events.put(("result", (result, edl, folder, measured)))
         except InterruptedError:
             events.put(("error", "已取消或原轨道已变化，未写入结果。"))
         except CloudBindingError as exc:
             events.put(('error', str(exc)))
         except Exception as exc:
             # 供应商异常可能含认证信息，不把原文传给浏览器。
-            events.put(("error", device_ui.NOT_READY if device_ui.device_error(exc) else error))
+            events.put(("error", device_ui.device_message(exc) or error))
 
     threading.Thread(target=work, daemon=True).start()
     yield {"agent_state": None, "agent_prog": _prog_html(0, "准备场景总览")}
@@ -4359,20 +4365,20 @@ def _scene_events(key, local_model, auto, prepared, state, tid, track_id, cancel
                 update['log'] = '\n'.join(logs)
             yield update
             continue
-        result, edl, folder, compilation, measured = value
+        result, edl, folder, measured = value
         if not current():
             yield failure("原项目或轨道已变化，未写入结果。")
             return
         if not edl and manual:
-            yield failure(f"未选出精彩片段，已保留{origin}，未生成成片。")
+            yield failure(f"未选出精彩片段，已保留{origin}。")
             return
         if mode == "wemm" and "anchors" in result and not edl:
-            yield failure("WeMM 未选出合适的片段，已保留原轨道，未生成成片。")
+            yield failure("WeMM 未选出合适的片段，已保留原轨道。")
             return
         if not edl:
-            yield failure("未选出精彩片段，已保留原轨道，未生成成片。")
+            yield failure("未选出精彩片段，已保留原轨道。")
             return
-        updated = _tl_update(edl, [], prepared["video"], folder, compilation=compilation,
+        updated = _tl_update(edl, [], prepared["video"], folder,
                              state=state, target_task_id=tid, target_track_id=track_id,
                              strict_target=True, scene_prep=measured, overwrite_track=overwrite_track)
         latest = updated["tl_state"]
@@ -4383,7 +4389,7 @@ def _scene_events(key, local_model, auto, prepared, state, tid, track_id, cancel
             # 后台任务只交付工作区与撤销记录，不重绘前台或改变播放位置。
             updated = {k: updated[k] for k in ("tl_state", "undo_push") if k in updated}
             logs.append("结果已写回发起项目的剪辑轨。")
-        status = "成片已生成" if auto else "等待检查"
+        status = "等待检查"
         summary = f"{status} · {_selection_summary(edl)}"
         logs.extend(("", "── 高级处理统计 ──",
                      f"{len(prepared['clips'])} 个{origin} · 识别 {len(result['scenes'])} 个场景",
@@ -4406,7 +4412,7 @@ def _agent_events(video, route, interval, target_clips, target_duration, auto,
     """点击「开始运行」：按所选路线（B/C/D/E/F）流式更新 UI。"""
     key = ROUTE_KEY.get(route)
     if SCENE_LAB:
-        yield from _scene_events(key, local_model, auto is True, scene_prep, tl_state,
+        yield from _scene_events(key, local_model, scene_prep, tl_state,
                                  start_task_id, start_track_id, cancel_ev, progress,
                                  target_clips=target_clips, target_duration=target_duration,
                                  overwrite_track=overwrite_track, wemm_batch=wemm_batch, cloud=cloud)
@@ -4508,7 +4514,7 @@ def _agent_events(video, route, interval, target_clips, target_duration, auto,
                 from .agent.pipeline_local import LocalVisualAgent
                 agent = LocalVisualAgent(model=local_model, auto=auto, cancel_event=cancel_ev)
         except Exception as exc:
-            detail = device_ui.NOT_READY if device_ui.device_error(exc) else f"本地小模型 {local_model} 加载失败：{exc}"
+            detail = device_ui.device_message(exc) or f"本地小模型 {local_model} 加载失败：{exc}"
             yield {"log": '\n'.join([*log_lines, '❌ ' + detail]),
                    "agent_state": None, "agent_prog": _prog_html(0, "加载失败")}
             return
@@ -4536,7 +4542,7 @@ def _agent_events(video, route, interval, target_clips, target_duration, auto,
             for ev in events:
                 q.put(ev)
         except Exception as e:
-            message = device_ui.NOT_READY if device_ui.device_error(e) else str(e)
+            message = device_ui.device_message(e) or str(e)
             q.put({"type": "error", "message": message})
         finally:
             q.put(sentinel)
@@ -4973,27 +4979,27 @@ def _route_state(route, automatic=True):
     if not isinstance(route, str):
         route = None
     key = ROUTE_KEY.get(route)
-    supports_auto = key in ("d", "e", "f")
+    has_targets = key in ("d", "e", "f")
     invalid = "请重新选择处理方式。"
     if SCENE_LAB:
         if key == "e":
             key = "d"  # 只迁移本页选择，回填不改旧设置或供应商。
-        return {"label": _ROUTE_LABELS[key] if supports_auto else None,
-                "summary": _ROUTE_NOTICES[key] if supports_auto else invalid,
-                "supports_auto": supports_auto, "automatic": automatic,
-                "interval": False, "targets": supports_auto, "asr": False,
+        return {"label": _ROUTE_LABELS[key] if has_targets else None,
+                "summary": _ROUTE_NOTICES[key] if has_targets else invalid,
+                "supports_auto": False, "automatic": False,
+                "interval": False, "targets": has_targets, "asr": False,
                 "local": key == "f", "cloud": key == "d"}
     return {"label": _ROUTE_LABELS.get(key),
             "description": _ROUTE_NOTICES.get(key, invalid),
-            "supports_auto": supports_auto, "automatic": automatic,
+            "supports_auto": has_targets, "automatic": automatic,
             "interval": key == "c" or (key in ("d", "e") and not automatic),
-            "targets": supports_auto and not automatic,
+            "targets": has_targets and not automatic,
             "asr": key == "b", "local": key == "f",
             "cloud": _cloud_route(route)}
 
 
 def _saved_route(settings):
-    automatic = settings.get("auto", True)
+    automatic = False if SCENE_LAB else settings.get("auto", True)
     default = _ROUTE_LABELS["f" if not _PORTABLE or SCENE_LAB or _NATIVE_DESKTOP else "d"]
     return _route_state(settings.get("route", default), automatic if isinstance(automatic, bool) else True)
 
@@ -5053,7 +5059,8 @@ def _route_visibility(view):
                    route_details: gr.update(visible=view["local"]),
                    route_summary: gr.update(value=view["summary"], visible=bool(view["summary"]))}
     else:
-        options = {route_desc: gr.update(value=view["description"], visible=bool(view["description"]))}
+        options = {route_desc: gr.update(value=view["description"], visible=bool(view["description"])),
+                   auto: gr.update(visible=view["supports_auto"])}
     # 切路线不读取或提交云端设置，进入本地时清空页面上的口令。
     key_update = gr.update(visible=cloud, value="", placeholder="")
     return {route_mode: (view["label"], view["automatic"]),
@@ -5061,21 +5068,19 @@ def _route_visibility(view):
             cd_box: gr.update(visible=view["interval"],
                               elem_classes=["manual-only"] if view["supports_auto"] else []),
             d_box: gr.update(visible=view["targets"]),
-            auto: gr.update(visible=view["supports_auto"]),
             local_model: gr.update(visible=view["local"]),
             provider: gr.update(visible=cloud), api_key_in: key_update,
             model_row: gr.update(visible=cloud), cloud_shown: cloud, **options}
 
 
 def _select_route(label, automatic, previous):
-    # 路线和自动开关共用一个 always_last 事件。快切时中间事件可能被合并，按本会话
-    # 上次快照保存实际改变的字段，不能用磁盘上其他页面的模式覆盖本页。
+    # 快切可能合并中间事件。只保存相对本页快照改变的字段，旧版另存自动开关。
     view = _route_state(label, automatic)
     old_label, old_auto = previous
     changes = {}
     if view["label"] and view["label"] != old_label:
         changes["route"] = view["label"]
-    if type(automatic) is bool and automatic != old_auto:
+    if not SCENE_LAB and type(automatic) is bool and automatic != old_auto:
         changes["auto"] = automatic
     if changes:
         _save_settings(changes)
@@ -5084,6 +5089,22 @@ def _select_route(label, automatic, previous):
         # 只切全自动开关时，不打断用户输入。
         updates[api_key_in] = gr.update(visible=True)
     return updates
+
+
+def _scene_callbacks(select, start):
+    """场景页面不创建也不提交旧自动开关；保留旧入口的参数顺序和 Gradio 事件名。"""
+    def _select_route(label, previous):
+        return select(label, False, previous)
+
+    def run_agent(video, route, interval, target_clips, target_duration, prep_state, tl_state, local_model,
+                  auto_clips, auto_duration, provider_label, cloud_model, overwrite_track, wemm_batch,
+                  progress=gr.Progress(), request: gr.Request = None):
+        yield from start(video, route, interval, target_clips, target_duration, False, prep_state, tl_state,
+                         local_model, progress=progress, auto_clips=auto_clips, auto_duration=auto_duration,
+                         provider_label=provider_label, cloud_model=cloud_model, overwrite_track=overwrite_track,
+                         wemm_batch=wemm_batch, request=request)
+
+    return _select_route, run_agent
 
 
 def _select_local_model(model):
@@ -5100,10 +5121,11 @@ def _restore_route():
     updates = _route_visibility(view)
     updates[route] = gr.update(value=view["label"], interactive=True)
     updates[route_cfg_btn] = gr.update(value=route_cfg_btn.value, interactive=True)
-    updates[auto]["value"] = view["automatic"]
     if SCENE_LAB:
         updates[advanced_mode] = gr.update(value=view["label"], interactive=True)
         updates[wemm_batch].update(value=settings.get("wemm_batch") is not False, interactive=True)
+    else:
+        updates[auto]["value"] = view["automatic"]
     for control in overwrite_controls:
         updates[control] = gr.update(value=settings.get("overwrite_track") is True, interactive=True)
     manual = _saved_manual(settings)
@@ -5229,13 +5251,42 @@ def _prep_visibility(strategy):
             prep_len_group: gr.update(visible=True)}
 
 
+def _running_version():
+    """只认当前代码所在的源码树或安装目录，不从 sys.path 上的其他副本取版本。"""
+    try:
+        root = Path(__file__).resolve().parent.parent
+        project = root.parent / 'pyproject.toml'
+        if root.name == 'src' and project.is_file():
+            with project.open('rb') as stream:
+                info = tomllib.load(stream)['project']
+            name, version = info['name'], info['version']
+        else:
+            dist, = metadata.distributions(name='highlight-agent', path=[str(root)])
+            if Path(dist.locate_file('highlight_agent/app.py')).resolve() != Path(__file__).resolve():
+                return '版本未知'
+            name, version = dist.name, dist.version
+        if (re.sub(r'[-_.]+', '-', name.lower()) == 'highlight-agent'
+                and isinstance(version, str) and re.fullmatch(r'[vV]?[0-9][0-9a-zA-Z.!+_-]{0,127}', version)):
+            return 'v' + version.lstrip('vV')
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass  # 缺失、冲突或损坏的元数据不应妨碍打开设置。
+    return '版本未知'
+
+
+_SETTINGS_VERSION = _running_version()
+
+
 @contextmanager
 def _settings_panel(elem_id):
     # 标题栏独立于滚动区。其余确认弹窗继续使用原有布局。
     with gr.Group(elem_id=elem_id, elem_classes=["pop-wrap", "pop-hidden", "settings-panel"]):
         with gr.Column(min_width=0, elem_classes=["modal-card"]):
             with gr.Row(elem_classes=["modal-head"]):
-                gr.Markdown("## 设置", elem_classes=["panel-title"])
+                page = elem_id.removesuffix('_pop_wrap')
+                gr.HTML(f'<div class="settings-heading"><h2>设置</h2>'
+                        f'<span class="settings-version" id="settings_version_{page}" '
+                        f'title="当前版本">{html.escape(_SETTINGS_VERSION)}</span></div>',
+                        elem_classes=["panel-title"])
                 gr.Button("关闭", icon=_icon("x"), elem_classes=["pop-close"],
                           scale=0, min_width=34)
             # 每一类只挂一份 Gradio 表单，左栏齿轮和设置分类访问完全相同的控件。
@@ -5291,7 +5342,7 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
                                                  icon=_icon("settings"), interactive=False,
                                                  elem_id="prep_cfg_btn")
                     p_run = gr.Button("开始预处理", variant="primary", elem_id="prep_start",
-                                      icon=_icon("clapperboard"),
+                                      icon=_icon("play"),
                                       elem_classes=["btn-run"])
                 # ---------- 高级处理（box：下拉+⚙ 一行，开始运行全宽） ----------
                 with gr.Group(elem_classes=["side-box"]):
@@ -5486,12 +5537,11 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
                         min_width=0, interactive=True, allow_custom_value=True)
                     model_refresh = gr.Button("刷新", icon=_icon("reset"), scale=0, min_width=78,
                                               elem_id="model_refresh")
-            auto = gr.Checkbox(
-                label="选片后自动生成成片" if SCENE_LAB else "自动选片并生成成片",
-                elem_id="advanced_auto", interactive=True,
-                visible=_INITIAL_ROUTE["supports_auto"], value=_INITIAL_ROUTE["automatic"])
             if SCENE_LAB:
                 advanced_overwrite_track = _overwrite_checkbox("advanced_overwrite_track")
+            else:
+                auto = gr.Checkbox(label="自动选片并生成成片", elem_id="advanced_auto", interactive=True,
+                                   visible=_INITIAL_ROUTE["supports_auto"], value=_INITIAL_ROUTE["automatic"])
             with gr.Group(visible=_INITIAL_ROUTE["interval"],
                           elem_classes=["manual-only"] if _INITIAL_ROUTE["supports_auto"] else []) as cd_box:
                 interval = gr.Number(label="取样间隔（秒）", interactive=True, value=_INITIAL_MANUAL["interval"],
@@ -5717,7 +5767,7 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
                     yield out
                 except GeneratorExit:
                     # for 不像 yield from 会传递 close；心跳的异常帧还能持有后台任务。
-                    if fn in (run_preprocess, run_agent, on_clip_assess):
+                    if fn in (run_preprocess, start_handler, on_clip_assess):
                         result.close()
                     raise
         return inner
@@ -5768,13 +5818,21 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
         control.input(functools.partial(_select_target_auto, name), [control], [slider],
                       trigger_mode="always_last", concurrency_id=name, concurrency_limit=1,
                       show_progress="hidden", api_visibility="private")
-    route_outputs = [route_mode, b_box, cd_box, d_box, auto, route_details if SCENE_LAB else route_desc, local_model,
-                     provider, api_key_in, model_row, cloud_shown]
+    legacy_controls = [] if SCENE_LAB else [auto]
+    route_outputs = [route_mode, b_box, cd_box, d_box, *legacy_controls,
+                     route_details if SCENE_LAB else route_desc, local_model, provider, api_key_in, model_row, cloud_shown]
     if SCENE_LAB:
         route_outputs.extend([route_summary, wemm_batch])
         wemm_batch.input(_save_wemm_batch, [wemm_batch], None, trigger_mode="always_last",
                          concurrency_id="wemm_batch", concurrency_limit=1, show_progress="hidden",
                          api_visibility="private")
+        route_handler, start_handler = _scene_callbacks(_select_route, run_agent)
+        route_inputs = [route, route_mode]
+        route_triggers = [route.input, advanced_mode.input]
+    else:
+        route_handler, start_handler = _select_route, run_agent
+        route_inputs = [route, auto, route_mode]
+        route_triggers = [route.input, auto.input]
     prep_inputs = (scene_th, smart_th, min_clip_d, max_clip_d, use_black, black_th, use_freeze,
                    freeze_d, use_blur, blur_th, use_motion, motion_sensitivity, repeat_strength, merge_threshold)
     prep_groups = [prep_desc, prep_scene_group, prep_smart_group, prep_len_group]
@@ -5798,11 +5856,9 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
                           [assess_model, assess_model_owner, assess_api_key], js=clear_assess, **assess_save)
     assess_model.input(_select_assess_model, [assess_model, assess_provider, assess_model_owner],
                        None, **assess_save)
-    route_triggers = [route.input, auto.input]
     if SCENE_LAB:
         # 只镜像用户输入，不让迟到的显隐回包写回两个选择器。即便中间的本地
         # 选择被合并，也要在本页清空口令；不把口令作为事件输入。
-        route_triggers.append(advanced_mode.input)
         for control, peer in ((route, advanced_mode), (advanced_mode, route)):
             control.input(fn=None, inputs=[control], outputs=[peer, api_key_in],
                           js="""label => {
@@ -5813,21 +5869,21 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
                           }""", queue=False, trigger_mode="multiple", show_progress="hidden",
                           api_visibility="private")
     # 同一轮点击可能在 always_last 登记请求前一起触发；服务端只能按到达顺序排队。
-    # 本页上次回包后才发送下一条，等待期间合并为最新的路线和开关，previous 仍由 State 提供。
+    # 本页上次回包后才发下一条。只缓存路线输入，不接收 Gradio 附带的输出控件值。
     route_change = gr.on(
-        route_triggers, _select_route, [route, auto, route_mode], route_outputs,
+        route_triggers, route_handler, route_inputs, route_outputs,
         queue=True, concurrency_id="route_mode", concurrency_limit=1,
         trigger_mode="always_last", show_progress="hidden",
-        js="""async (label, automatic, previous) => {
+        js="""async (...args) => {
             const q = globalThis.__nleRouteMode ??= {};
-            q.latest = [label, automatic];
+            q.latest = args.slice(0, %d);
             const pending = q.tail;
             let release;
             q.tail = new Promise(resolve => { release = resolve; });
             await pending;
             q.release = release;
-            return ['picked' in q ? q.picked : q.latest[0], q.latest[1], previous];
-        }""")
+            return ['picked' in q ? q.picked : q.latest[0], ...q.latest.slice(1)];
+        }""" % len(route_inputs))
     # then 在成功和失败后都执行；仅在前端放行，不占用长任务队列。
     route_change.then(fn=None, js="() => { globalThis.__nleRouteMode?.release?.(); }", queue=False)
     for _c, _k in manual_inputs:
@@ -5857,9 +5913,9 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
     model_refresh.click(fetch_models, cloud_inputs, [model_sel], api_visibility="private")
     model_sel.input(wrap(select_model), [model_sel, *cloud_inputs], [log_all])
     # 开始运行取点击当下的选择，不等偏好保存，也不依赖下拉框已完成镜像。
-    start_btn.click(wrap(run_agent),
+    start_btn.click(wrap(start_handler),
                     [video, route, interval, target_clips, target_duration,
-                     auto, prep_state, tl_state, local_model, auto_clips, auto_duration,
+                     *legacy_controls, prep_state, tl_state, local_model, auto_clips, auto_duration,
                      *([provider, model_sel, advanced_overwrite_track, wemm_batch] if SCENE_LAB else [])],
                     list(dict.fromkeys(outs.values())),
                     js="""(...args) => {
@@ -5876,7 +5932,7 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
     timeline_queue = dict(concurrency_id="timeline_write", concurrency_limit=1)
     if SCENE_LAB:
         # 与换源串行，避免上传尚未提交时切到本地读到空工作区。只响应用户输入，
-        # 不响应页面加载、自动渲染开关或设置面板的可见性更新。
+        # 不响应页面加载或设置面板的可见性更新。
         gr.on([route.input, local_model.input], _warm_route, [route, local_model, tl_state],
               None, trigger_mode="always_last", show_progress="hidden", api_visibility="private",
               **timeline_queue)
