@@ -14,10 +14,12 @@ prepare() {
     if [[ ${HIGHLIGHT_OFFLINE:-} == 1 || ${HF_HUB_OFFLINE:-} == 1 ]]; then
         export PIP_NO_INDEX=1
     fi
-    python=${PYTHON:-python3.12}
-    if [[ -z ${PYTHON:-} ]] && ! command -v python3.12 >/dev/null; then python=python3; fi
-    "$python" -IB -c 'import sys, venv; sys.exit(sys.version_info[:2] != (3, 12))' ||
-        fail '需要带 venv 的 Python 3.12，可用 PYTHON 指定解释器路径。'
+    python=${PYTHON:-python3}
+    if [[ -z ${PYTHON:-} ]] && ! "$python" -IB -c 'import sys; sys.exit(sys.version_info[:2] < (3, 12))' 2>/dev/null; then
+        python=python3.12
+    fi
+    "$python" -IB -c 'import sys, venv; sys.exit(sys.version_info[:2] < (3, 12))' ||
+        fail '需要带 venv 的 Python 3.12 或更高版本，可用 PYTHON 指定解释器路径。'
     # macOS 的 realpath 不支持 GNU -e；从脚本实际位置定位源码（也支持软链接）。
     repo=$("$python" -IB -c 'from pathlib import Path
 import sys
@@ -70,7 +72,7 @@ pip_install() {
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     if [[ ${1:-} == --help ]]; then
-        printf '%s\n' '用法：bash scripts/install.sh  在全新 .venv 安装基础剪辑器和 FFmpeg，再准备独立 PyTorch 运行库。' \
+        printf '%s\n' '用法：bash scripts/install.sh  在全新 .venv 安装编辑器和 FFmpeg。Linux 新建 PyTorch 环境需要 CPython 3.12。' \
             '设置 HIGHLIGHT_AUTO_RUNTIME=0 可跳过自动准备。离线安装可用 python install.py --offline。'
         exit 0
     fi

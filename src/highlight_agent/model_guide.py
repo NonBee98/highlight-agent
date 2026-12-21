@@ -29,8 +29,8 @@ def _link(url, label):
 
 def official_link(key, label=None):
     if key == 'mobile':
-        return _link(wm._MOBILE.url, label or '从 PyTorch 官网下载')
-    return _link(_PAGES[key], label or '打开官方下载页')
+        return _link(wm._MOBILE.url, label or 'PyTorch 官网下载')
+    return _link(_PAGES[key], label or '官方下载页')
 
 
 def _folder(key):
@@ -48,24 +48,24 @@ def _folder(key):
 def _instructions(key, failed):
     # On failure the working download link and retry action are already in the
     # alert above the disclosure. Don't repeat them or expand a list of files.
-    page = '' if failed else official_link(key) + '，'
+    page = '' if failed else official_link(key) + ' · '
     if key == 'mobile':
-        steps = (f'{page}将 <code>{escape(wm._MOBILE.name)}</code> 原名放进上面的文件夹。'
-                 '编辑器会生成 <code>shot_features.onnx</code>，不用手动转换。')
+        steps = (f'{page}原名保存 <code>{escape(wm._MOBILE.name)}</code>。'
+                 '自动生成 <code>shot_features.onnx</code>。')
     elif key == 'viclip':
         files = wm._files(key)
         model = next(f for f in files if f.name == 'viclip.safetensors')
         steps = (f'{page}将 {_link(model.url, "model.safetensors")} '
-                 f'改名为 <code>{escape(model.name)}</code>，放进上面的文件夹。')
+                 f'改名为 <code>{escape(model.name)}</code>。')
         if wm._VISION in files:  # Linux uses the pinned vision tower as well.
-            steps += f' 还需把 {_link(wm._VISION.url, wm._VISION.name)} 原名放在一起，不要运行。'
+            steps += f' 同目录原名保存 {_link(wm._VISION.url, wm._VISION.name)}，不要运行。'
     else:
         # The installer supplies its own pinned SHA256SUMS without a network request.
         files = [f for f in wm._files('wemm') if f != wm._MANIFEST]
         links = ''.join(f'<li>{_link(f.url, f.name)}</li>' for f in files)
-        steps = (f'{page}将以下文件原名放进上面的文件夹，不要运行。'
+        steps = (f'{page}按清单原名保存，不要运行。'
                  f'<details id="weight_files"><summary>文件清单（{len(files)} 个）</summary>'
-                 f'<ul>{links}</ul>只需下载此版本的文件，不用下载 <code>SHA256SUMS</code>。</details>')
+                 f'<ul>{links}</ul>无需下载 <code>SHA256SUMS</code>。</details>')
     finish = '' if failed else f' 放好后点<strong>「{ACTION}」</strong>。'
     return f'<div class="weight-steps">{steps}{finish}</div>'
 
@@ -79,8 +79,8 @@ def location(key, keys, *, failed=False, statuses=None, info=''):
                     for k in keys if k != key)
     if other:
         other = f'<details id="weight_others"><summary>其他模型</summary>{other}</details>'
+    notice = f'<div id="weight_info">{escape(info)}</div>' if info else ''
     return (f'<details id="weight_manual" data-model="{escape(key)}">'
             '<summary>保存位置与手动下载</summary>'
             f'<div class="weight-folder"><b>{NAMES[key]}</b>{_folder(key)}</div>'
-            f'{_instructions(key, failed)}{other}'
-            f'<details id="weight_info"><summary>使用说明</summary>{escape(info)}</details></details>')
+            f'请勿覆盖同名文件。{_instructions(key, failed)}{notice}{other}</details>')

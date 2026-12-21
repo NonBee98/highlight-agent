@@ -7,8 +7,8 @@ exec "$python" -IB - "${BASH_SOURCE[0]}" "$@" <<'PY'
 from pathlib import Path
 import sys
 
-if sys.version_info[:2] != (3, 12):
-    raise SystemExit('需要 Python 3.12，可用 PYTHON 指定解释器路径。')
+if sys.version_info[:2] < (3, 12):
+    raise SystemExit('需要 Python 3.12 或更高版本，可用 PYTHON 指定解释器路径。')
 sys.path.insert(0, str(Path(sys.argv[1]).resolve(strict=True).parents[1] / 'src'))
 from highlight_agent.bootstrap import main
 

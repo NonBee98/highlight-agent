@@ -22,10 +22,16 @@ _MEMBERS = set(_BINARIES) | {'FFmpeg-GPL-3.0.txt', 'THIRD_PARTY_NOTICES.txt', 'S
 _UNSAFE = '请将 HIGHLIGHT_HOME 指向安装目录外的本地私有目录，不能使用链接、重解析点或分号。'
 
 
+def _is_reserved(part: str) -> bool:
+    if hasattr(ntpath, 'isreserved'):
+        return ntpath.isreserved(part)
+    return PureWindowsPath(part).is_reserved()  # CPython 3.12
+
+
 def _local_path(path: PureWindowsPath) -> None:
     if (not path.is_absolute() or not re.fullmatch('[A-Za-z]:', path.drive) or len(path.parts) < 2
             or any(part.endswith((' ', '.')) or re.search(r'[\x00-\x1f:;"<>|?*]', part)
-                   or PureWindowsPath(part).is_reserved() for part in path.parts[1:])):
+                   or _is_reserved(part) for part in path.parts[1:])):
         raise StartupError(_UNSAFE)
 
 

@@ -27,7 +27,10 @@ class WindowsPolicy(unittest.TestCase):
                 patch.object(sysconfig, 'get_platform', return_value='win-amd64') as tag, \
                 patch.object(sys, 'version_info', (3, 12, 0)):
             self.assertEqual(media_tools.media_platform(), 'windows')
-            with patch.object(sys, 'version_info', (3, 13, 0)), self.assertRaises(media_tools.StartupError):
+            for minor in (13, 14, 15, 99):
+                with patch.object(sys, 'version_info', (3, minor, 0)):
+                    self.assertEqual(media_tools.media_platform(), 'windows')
+            with patch.object(sys, 'version_info', (3, 11, 0)), self.assertRaises(media_tools.StartupError):
                 media_tools.media_platform()
             tag.return_value = 'win32'
             with self.assertRaises(media_tools.StartupError):
@@ -45,7 +48,9 @@ class WindowsPolicy(unittest.TestCase):
             os.environ['HIGHLIGHT_HOME'] = r'E:\数据'
             self.assertEqual(paths.data_root(), PureWindowsPath(r'E:\数据'))
         win_media._local_path(local)
+        win_media._local_path(local / 'CONference' / '片段 1.mp4')
         for bad in ('C:/', 'C:relative', '/relative', '//host/share/data', '//?/C:/data',
+                    'C:/aux/cache', 'C:/COM1.mp4', 'C:/LPT¹/clip', 'C:/conout$',
                     'C:/dir;bin', 'C:/data:ads', 'C:/NUL.txt', 'C:/data./more', 'C:/foo/../bar'):
             with self.subTest(bad=bad), self.assertRaises(media_tools.StartupError):
                 win_media._local_path(PureWindowsPath(bad))

@@ -86,6 +86,27 @@ class PlatformStartup(unittest.TestCase):
     def test_linux_does_not_probe(self):
         self.check_host('linux', '10.16', 'linux')
 
+    def test_editor_minimum_is_not_an_ai_or_offline_lock(self):
+        for system, media in (('linux', 'linux'), ('darwin', 'osx')):
+            with patch.object(sys, 'platform', system), patch.object(platform, 'machine', return_value='x86_64'), \
+                    patch.object(platform, 'mac_ver', return_value=('13.0', (), 'x86_64')):
+                for minor in (13, 14, 15, 99):
+                    with self.subTest(system=system, minor=minor), patch.object(sys, 'version_info', (3, minor, 0)):
+                        self.assertEqual(media_tools.media_platform(), media)
+                        self.assertEqual(bootstrap._platform(editor=True), system)
+                        with self.assertRaises(DataRootRequested):
+                            entrypoints._prepare_data()
+                        if system == 'linux':
+                            with self.assertRaisesRegex(bootstrap.InstallError, 'CPython 3.12'):
+                                bootstrap._platform()
+                        else:
+                            self.assertEqual(bootstrap._platform(), 'darwin')
+                with patch.object(sys, 'version_info', (3, 11, 0)):
+                    with self.assertRaises(media_tools.StartupError):
+                        media_tools.media_platform()
+                    with self.assertRaises(bootstrap.InstallError):
+                        bootstrap._platform(editor=True)
+
 
 if __name__ == '__main__':
     unittest.main()

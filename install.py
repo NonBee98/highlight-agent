@@ -3,6 +3,8 @@ import os
 import sys
 
 if __name__ == '__main__':
+    if sys.version_info[:2] < (3, 12):
+        raise SystemExit('编辑器需要 CPython 3.12 或更高版本。')
     if not (sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode):
         if sys.platform == 'win32':
             # Windows execv neither quotes argv nor waits for the new process.
@@ -23,7 +25,8 @@ if __name__ == '__main__':
         root = Path(__file__).parent
         package = root / 'src/highlight_agent'
         # Check before resolving or importing through a redirected source path.
-        modules = '__init__ windows_install bootstrap paths media_tools win_media native_bundle native_bundle_lock'
+        modules = ('__init__ windows_install bootstrap editor_wheels paths media_tools win_media '
+                   'native_bundle native_bundle_lock')
         try:
             if ('..' in Path(sys.argv[0]).parts or len(root.drive) != 2 or
                     any(p.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT

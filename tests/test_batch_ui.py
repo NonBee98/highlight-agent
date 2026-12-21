@@ -50,9 +50,10 @@ class BatchUI(unittest.TestCase):
         ui, box = self.ui, self.ui.wemm_batch
         self.assertEqual([c for c in ui.app.blocks.values() if getattr(c, 'elem_id', '') == 'wemm_batch'], [box])
         self.assertEqual(box.label, '批量生成')
-        self.assertIn('WeMM', box.info)
-        self.assertIn('支持 BF16 的 NVIDIA 显卡上每次处理两片', box.info)
-        self.assertIn('显存预检未通过时逐片处理', box.info)
+        self.assertIsNone(box.info)
+        self.assertEqual(ui.route_details.label, '性能')
+        self.assertFalse(ui.route_details.open)
+        self.assertEqual(ui.local_model.choices, [(ui.WEMM, ui.WEMM)])
         self.assertIs(box.value, True)
         parent = box.parent
         while parent and getattr(parent, 'elem_id', '') != 'route_pop_wrap':
@@ -67,7 +68,7 @@ class BatchUI(unittest.TestCase):
         with patch.dict(os.environ, HIGHLIGHT_SCENE_LAB='0'):
             self.assertFalse(hasattr(self.editor(), 'wemm_batch'))
 
-    def test_local_description_matches_runtime_at_start_and_restore(self):
+    def test_local_performance_without_runtime_tutorial_at_start_and_restore(self):
         from highlight_agent.agent import motion
         self.enterContext(patch.object(motion, '_UI_THREADS_CONFIGURED', False))
         for platform, flag, warm in (('win32', '1', True), ('win32', '0', False),
@@ -75,17 +76,17 @@ class BatchUI(unittest.TestCase):
             with self.subTest(platform=platform, flag=flag), patch('cv2.setNumThreads'), \
                     patch.object(sys, 'platform', platform), patch.dict(os.environ, HIGHLIGHT_WIN_WARM=flag):
                 ui = self.editor()
-                text = ui._route_state('f')['description']
-                self.assertEqual(ui.route_desc.value, text)
-                self.assertEqual(ui._restore_route()[ui.route_desc]['value'], text)
-                if warm:
-                    self.assertIn('有素材时可后台预读模型', text)
-                    self.assertIn('点击「开始运行」才分析', text)
-                    self.assertNotIn('开始运行时加载', text)
-                    self.assertNotIn('按需加载', text)
-                else:
-                    self.assertIn('按需加载模型', text)
-                    self.assertNotIn('后台预读', text)
+                self.assertIs(ui._warm_enabled(), warm)
+                self.assertEqual(ui._route_state('f')['summary'], '')
+                self.assertFalse(ui.route_summary.visible)
+                self.assertFalse(ui.route_summary.value)
+                self.assertFalse(hasattr(ui, 'route_desc'))
+                restored = ui._restore_route()
+                self.assertFalse(restored[ui.route_summary]['visible'])
+                self.assertEqual(restored[ui.route_summary]['value'], '')
+                for control in (ui.route_details, ui.wemm_batch):
+                    self.assertTrue(control.visible)
+                    self.assertTrue(restored[control]['visible'])
 
     def test_default_restore_switch_and_reopen(self):
         from highlight_agent.agent import config
@@ -105,6 +106,7 @@ class BatchUI(unittest.TestCase):
         for route in ('d', 'e', 'f'):
             updates = self.events['_select_route'].fn(route, True, previous)
             self.assertIs(updates[box]['visible'], route == 'f')
+            self.assertIs(updates[ui.route_details]['visible'], route == 'f')
             self.assertNotIn('value', updates[box])
             previous = updates[ui.route_mode]
             self.assertIs(load()[box]['value'], False)

@@ -75,13 +75,15 @@ def _check_compat_macos(reported: str, run) -> None:
 
 
 def media_platform() -> str:
+    if sys.version_info[:2] < (3, 12):
+        raise StartupError('编辑器需要 Python 3.12 或更高版本。')
     machine = platform.machine().lower()
     if sys.platform == 'win32':
         import sysconfig
         if (os.name == 'nt' and machine == 'amd64' and sys.implementation.name == 'cpython'
-                and sys.version_info[:2] == (3, 12) and sysconfig.get_platform() == 'win-amd64'):
+                and sysconfig.get_platform() == 'win-amd64' and sys.maxsize >= 2**32):
             return 'windows'
-        raise StartupError('Windows 仅支持 x64 系统和 AMD64 版 CPython 3.12。')
+        raise StartupError('Windows 仅支持 x64 系统和 AMD64 版 CPython 3.12 或更高版本。')
     if sys.platform == 'linux' and machine in ('x86_64', 'amd64'):
         return 'linux'
     if sys.platform == 'darwin':

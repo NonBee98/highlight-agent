@@ -127,6 +127,7 @@ class RuntimeSetup(unittest.TestCase):
         self.install.assert_not_called()
         self.assertFalse(list(self.home.iterdir()))
 
+    @patch.object(sys, 'version_info', (3, 12, 0))
     def test_opt_out_only_blocks_auto_start(self):
         self.install.side_effect = self.verified
         with patch.dict(os.environ, HIGHLIGHT_AUTO_RUNTIME='0'):
@@ -152,6 +153,7 @@ class RuntimeSetup(unittest.TestCase):
         self.assertTrue((self.root / '.installing').exists())
         self.install.assert_not_called()
 
+    @patch.object(sys, 'version_info', (3, 12, 0))
     def test_no_success_without_verification_no_redownload_on_restart(self):
         self.install.side_effect = None
         self.install.return_value = 'cuda'
@@ -169,6 +171,7 @@ class RuntimeSetup(unittest.TestCase):
             init.unlink()
         self.assertEqual(boot.ai_state(), 'incomplete')
 
+    @patch.object(sys, 'version_info', (3, 12, 0))
     def test_nonblocking_single_flight_cancel_and_progress(self):
         started, resume, cancel = (threading.Event() for _ in range(3))
         stdout, stderr = sys.stdout, sys.stderr
@@ -201,6 +204,7 @@ class RuntimeSetup(unittest.TestCase):
         self.install.assert_called_once()
         self.assertIsNone(setup.wait(threading.Event(), None))
 
+    @patch.object(sys, 'version_info', (3, 12, 0))
     def test_failure_is_safe_and_only_explicit_retry_runs(self):
         console = io.StringIO()
         setup.use_console(console)
@@ -220,6 +224,7 @@ class RuntimeSetup(unittest.TestCase):
             self.assertNotIn(str(self.home), text)
             self.assertNotIn('PRIVATE_TOKEN', text)
 
+    @patch.object(sys, 'version_info', (3, 12, 0))
     def test_cli_stays_silent_and_gui_disconnect_is_not_cancellation(self):
         stdout, stderr = io.StringIO(), io.StringIO()
         self.install.side_effect = self.verified
@@ -316,6 +321,7 @@ boot._install = fake
             self.assertNotIn('PRIVATE_MARKER', str(ctx.exception) + str(progress))
         self.assertFalse(list(self.home.iterdir()))
 
+    @patch.object(sys, 'version_info', (3, 12, 0))
     def test_linux_and_intel_source_keep_the_editor_separate(self):
         source = self.home / 'source'
         self.install.side_effect = None
@@ -337,6 +343,7 @@ boot._install = fake
                 self.assertEqual(self.install.call_args.args, ('auto',))
                 self.assertEqual(self.install.call_args.kwargs['bundle'], self.home / 'offline')
 
+    @patch.object(sys, 'version_info', (3, 12, 0))
     def test_intel_conda_and_windows_cuda_cpu_selection(self):
         for system, gpu, mode in [('darwin', True, 'cpu'), ('win32', False, 'cpu'), ('win32', True, 'cuda')]:
             with self.subTest(system=system, gpu=gpu), patch.object(sys, 'platform', system), \
@@ -355,6 +362,7 @@ boot._install = fake
                     cuda.assert_called_once()
                     self.assertIn('torch-2.10.0+' + ('cu128' if gpu else 'cpu'), str(records))
 
+    @patch.object(sys, 'version_info', (3, 12, 0))
     def test_linux_installs_two_managed_workers_and_probes_in_children(self):
         from highlight_agent import ai_bundle
 

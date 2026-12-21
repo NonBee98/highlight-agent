@@ -83,6 +83,8 @@ class SplitInteraction(unittest.TestCase):
         for (const [name, prop, expected] of [['left','clientX',268], ['right','clientX',314],
                                                ['timeline','clientY',290]]) {
           const b = bar(name), pt = {[prop]:name==='left' ? 130 : 70};
+          assert.equal(b.attrs['aria-label'], {left:'左栏宽度',right:'右栏宽度',timeline:'时间轴高度'}[name]);
+          assert.equal(b.title, b.attrs['aria-label']+'（双击复位）');
           const css = '--ha-'+name+'-size';
           for (const cancel of ['pointercancel','lostpointercapture','Escape','blur']) {
             b.fire('pointerdown'); b.fire('pointermove', {...pt,pointerId:2});

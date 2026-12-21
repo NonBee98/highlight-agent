@@ -112,15 +112,15 @@ _INVALID_LOCAL_MODEL = "本地模型无效，请在高级处理设置中重新�
 # build51 精简：只剩 [上一帧][下一帧]——播放/时间栏用 gradio 原生控制条的，
 # loop 按钮删除（NLE.loop 状态与 data-act='loop' 分支保留，不影响逻辑）
 TRANSPORT_HTML = (
-    "<button class='tl-btn' data-act='prev' title='上一秒'>"
+    "<button class='tl-btn' data-act='prev' title='上一秒' aria-label='上一秒'>"
     + _svg("skip-back") + "</button>"
-    "<button class='tl-btn' data-act='next' title='下一秒'>"
+    "<button class='tl-btn' data-act='next' title='下一秒' aria-label='下一秒'>"
     + _svg("skip-forward") + "</button>"
     # build76：可编辑播放时间（原生 .time 只读且被 gradio 每帧覆写，
     # 换成自己的 input；输入秒数/mm:ss/hh:mm:ss/hh:mm:ss:ff，回车或
     # 失焦跳转，超出范围自动钳制到 [0, 总时长]）
     "<span class='nle-tc'><input class='nle-tc-in' type='text'"
-    " value='00:00:00:00' title='输入秒数或时间，按回车跳转。例如 01:30 表示 1 分 30 秒'"
+    " value='00:00:00:00' title='秒数或时间码，回车跳转' aria-label='播放位置'"
     " spellcheck='false'><span class='nle-tc-sep'> / </span>"
     "<span class='nle-tc-dur'>00:00:00:00</span></span>")
 
@@ -132,29 +132,29 @@ def _tl_toolbar():
     """工具栏纯图标按钮：↩↪ ✂ 🗑 🔍−🔍＋ 均布（build63 起不分组、
     无 .tl-sep 竖条，统一 6px 间隙——用户要求）。"""
     return ("<div class='tl-toolbar'>"
-            "<button class='tl-btn' data-act='undo' title='撤销上一步编辑' aria-label='撤销'>"
+            "<button class='tl-btn' data-act='undo' title='撤销' aria-label='撤销'>"
             + _svg("undo") + "</button>"
-            "<button class='tl-btn' data-act='redo' title='恢复刚撤销的编辑' aria-label='重做'>"
+            "<button class='tl-btn' data-act='redo' title='重做' aria-label='重做'>"
             + _svg("redo") + "</button>" + frame_tools.buttons()
-            + "<button class='tl-btn' data-act='add' title='在当前播放位置添加切片，拖动两端可调长短' aria-label='添加切片'>"
+            + "<button class='tl-btn' data-act='add' title='在播放头添加切片' aria-label='添加切片'>"
             + _svg("square-plus") + "</button>"
-            "<button class='tl-btn' type='button' data-act='select-all' title='全选当前剪辑轨的切片' "
+            "<button class='tl-btn' type='button' data-act='select-all' title='全选切片（Ctrl+A）' "
             "aria-label='全选切片' disabled>"
             "<svg width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' "
             "stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
             "<rect x='3' y='3' width='18' height='18' rx='2' stroke-dasharray='3 3'/>"
             "<path d='M7 12l3.5 3.5L17 9'/></svg></button>"
-            "<button class='tl-btn' data-act='del' title='删除选中的切片，不改原片' aria-label='删除切片'>"
+            "<button class='tl-btn' data-act='del' title='删除所选切片' aria-label='删除切片'>"
             + _svg("trash") + "</button>"
             # build83：1×/2×/3× 循环，初始倍率与按钮文案一致
             "<button class='tl-btn tl-speed' data-act='speed' "
-            "title='播放速度 1×，点击切换'>1×</button>"
-            "<button class='tl-btn' data-act='zoom-out' title='缩小时间轴，查看更多切片' aria-label='缩小时间轴'>"
+            "title='播放速度 1×' aria-label='播放速度 1×'>1×</button>"
+            "<button class='tl-btn' data-act='zoom-out' title='缩小时间轴' aria-label='缩小时间轴'>"
             + _svg("zoom-out") + "</button>"
-            "<button class='tl-btn' data-act='zoom-in' title='放大时间轴，方便精细修剪' aria-label='放大时间轴'>"
+            "<button class='tl-btn' data-act='zoom-in' title='放大时间轴' aria-label='放大时间轴'>"
             + _svg("zoom-in") + "</button>"
             # 重置时间轴：zoom≠1 时出现（JS 轮询控制显隐），点击恢复 1
-            "<button class='tl-btn' data-act='zoom-reset' title='显示整条时间轴，不改变切片' aria-label='恢复时间轴缩放'"
+            "<button class='tl-btn' data-act='zoom-reset' title='恢复时间轴缩放' aria-label='恢复时间轴缩放'"
             " style='display:none'>"
             + _svg("reset") + "</button>"
             "</div>")
@@ -193,7 +193,7 @@ def _ensure_thumb_strip(src, run_dir, n=24):
 def _frame_hint(c, pair):
     start, end = c['start'], c['end']
     frames = f"首帧 {pair[0]:.6f}s · 尾帧 {pair[1]:.6f}s" if pair else "片内无帧"
-    return f"{frames} · 从 {start} 秒到 {end} 秒（不含结束时刻）· 时长 {end - start:.3f} 秒"
+    return f"{frames} · [{start}, {end}) 秒 · {end - start:.3f} 秒"
 
 
 def _timeline_html(edl, duration, fps=25.0, preview=True, kept_pts=None,
@@ -555,10 +555,10 @@ def _task_tabs_html(state):
         parts.append(
             f"<span class='task-tab{on}' data-task='{t['id']}'>"
             f"{nm}<span class='task-x' data-x='{t['id']}' "
-            f"data-name='{nm}' title='关闭此项目，未保存的修改会丢失'>{_svg('x')}</span></span>")
+            f"data-name='{nm}' title='删除项目' aria-label='删除项目 {nm}'>{_svg('x')}</span></span>")
     # 「+」新增项目按钮：与标签同行左对齐排最后
     parts.append("<span class='task-add' data-act='new-project'"
-                 f" title='用导入的视频新建一个空白项目'>{_svg('plus')}</span>")
+                 f" title='新建项目' aria-label='新建项目'>{_svg('plus')}</span>")
     return (f"<div class='task-tabs' data-nonce='{nonce}'>"
             + "".join(parts) + "</div>")
 
@@ -568,15 +568,13 @@ def _tracksel_upd(task):
                      value=_active(task)["name"])
 
 
-_CLIP_INFO_PH = "点击时间轴上的切片，查看或编辑说明。"
+_EMPTY_CLIP_INFO = ("<div class='ci-title'>片段信息</div>"
+                    "<div style='color:#666;font-size:12px'>未选中切片</div>")
 
 
 def _clip_info_reset():
     """clip_info 常驻：无选中时回占位文案（不再 visible=False 隐藏）。"""
-    return gr.update(
-        value=("<div class='ci-title'>片段信息</div>"
-               f"<div style='color:#666;font-size:12px'>{_CLIP_INFO_PH}</div>"),
-        visible=True)
+    return gr.update(value=_EMPTY_CLIP_INFO, visible=True)
 
 
 def _selection(track):
@@ -896,8 +894,8 @@ def on_video_change(v, prep_st=None, previous=None, route_label=None, model=None
            track_sel: gr.update(choices=["默认"], value="默认"),
            task_tabs: _task_tabs_html(None),
            clip_info: _clip_info_reset(),
-           render_btn: gr.update(interactive=False),
-           export_btn: gr.update(interactive=False),
+           render_btn: _render_btn_upd(None),
+           export_btn: _export_btn_upd(None),
            vid_acc: gr.Accordion(label="视频源", open=True)}
 
 
@@ -1315,8 +1313,7 @@ def on_del_task(task_id, state):
                 "video": None,
                 "vid_acc": gr.Accordion(label="视频源", open=False),
                 "prep_state": None,
-                "render_btn": gr.update(interactive=False),
-                "export_btn": gr.update(interactive=False),
+                **_btns_upd(None),
                 "clip_info": _clip_info_reset(),
                 "log": ""}
     if state.get("active_task") == str(task_id):
@@ -1373,10 +1370,9 @@ def add_project(_, state, video):
             "tl_html": tl_html,
             "track_sel": _tracksel_upd(task),
             "monitor": mon,
-            "render_btn": gr.update(interactive=False),
-            "export_btn": gr.update(interactive=False),
+            **_btns_upd(None),
             "clip_info": _clip_info_reset(),
-            "log": f"✅ 已新建项目{n}（用当前视频源）"}
+            "log": f"✅ 已新建项目{n}"}
 
 
 def on_task_rename(text, state):
@@ -1695,7 +1691,7 @@ def on_export_edl(state):
     act = _active(task) if task else None
     if not act or act["kind"] != "edit" or not act["clips"]:
         return {"edl_out": gr.update(),
-                "file_notice": _file_notice("请先切到剪辑轨并保留至少一个切片。")}
+                "file_notice": _file_notice(scene_ui.PREP_REQUIRED)}
     clips = []
     for i, c in enumerate(act["clips"]):
         clips.append({"index": i + 1, "start": c["start"], "end": c["end"],
@@ -1718,7 +1714,7 @@ def on_export_edl(state):
     payload["_nonce"] = int(_time.time() * 1000)
     fname = os.path.splitext(video_base)[0] + ".json"
     return {"edl_out": json.dumps(payload, ensure_ascii=False),
-            "file_notice": _file_notice(f"剪辑表已生成：{fname}。这是切片时间和说明，不是视频。请确认保存。")}
+            "file_notice": _file_notice(f"剪辑表已生成：{fname}（不含视频）")}
 
 
 def _download_snapshot(text, state):
@@ -1816,7 +1812,7 @@ def download_track(text, state):
     if cancel is None:
         yield {track_out: None, file_notice: _file_notice("该项目正在处理，请稍后再下载。")}
         return
-    start = f"下载视频 · 正在将当前轨道的 {len(clips)} 个切片合成 MP4"
+    start = f"正在合成 MP4 · {len(clips)} 段"
     try:
         yield {track_out: None, file_notice: _file_notice(start), agent_prog: _prog_html(None, start)}
         with tempfile.TemporaryDirectory(prefix="track-export-", dir=RUNS_DIR) as folder:
@@ -2310,14 +2306,14 @@ def _render_edited_impl(state):
     task = _cur_task(state)
     act = _active(task) if task else None
     if not act or act["kind"] != "edit" or not act["clips"]:
-        yield {"log": "⚠️ 请先切到剪辑轨并保留至少一个切片", "agent_prog": ""}
+        yield {"log": "⚠️ " + scene_ui.PREP_REQUIRED, "agent_prog": ""}
         return
     edl = act["clips"]
     run_dir = task.get("run_dir") or os.path.join(
         RUNS_DIR, f"m_{datetime.now():%Y%m%d_%H%M%S}")
     cancel = _job_register(None)  # 独立渲染也在首次 yield 前冻结设备。
     yield {"render_btn": gr.update(value="⏳ 正在生成…", interactive=False)}
-    yield {"log": f"正在把当前轨道的 {len(edl)} 个切片合成视频。", "agent_prog": _prog_html(None, "正在生成成片…")}
+    yield {"log": f"正在合成视频 · {len(edl)} 段", "agent_prog": _prog_html(None, "正在生成成片…")}
     try:
         if SCENE_LAB or any(scene_ui.annotated(c) for c in edl):
             run_dir = tempfile.mkdtemp(dir=RUNS_DIR, prefix="scene-render-")
@@ -2369,8 +2365,7 @@ def _render_edited_impl(state):
            **_btns_upd(state),   # 新 Task 是源轨 → 禁用
            "agent_prog": _prog_html(1, "成片已生成"),
            "log": f"成片已生成 · {len(edl)} 个切片 · {dur2:.2f} 秒 · 已打开「{rname}」" + device_ui.usage(cancel),
-           "clip_info": gr.update(value="✅ 已在新标签打开成片。切回原标签可继续剪辑。",
-                                  visible=True)}
+           "clip_info": _clip_info_reset()}
 
 
 _SRC_LABEL = {"preprocess": "预切片", "ai": "AI", "manual": "手动", "scene": "场景高光"}
@@ -2433,7 +2428,7 @@ def _clip_info_html(c, sel=-1, task_id="", track_id="", task=None):
     identity = (f"data-task-id='{escape(task_id)}' data-track-id='{escape(track_id)}' "
                 f"data-idx='{sel}' data-start='{start}' data-end='{end}'")
     description = ("<div class='ci-desc'><label class='ci-desc-label' for='ci_desc'>描述</label>"
-                   f"<textarea class='ci-in' id='ci_desc' rows='2' placeholder='添加描述'>{escape(_merged_desc(c))}"
+                   f"<textarea class='ci-in' id='ci_desc' rows='2'>{escape(_merged_desc(c))}"
                    "</textarea></div>")
     if clock:
         return (header + f"<table class='ci-tbl' data-ratings='grades' {identity}>"
@@ -2531,9 +2526,9 @@ def _fmt_event(ev):
     if t == "status":
         return f"▶️ {ev.get('message') or ev.get('state')} (run {ev.get('run_id', '')})"
     if t == "awaiting_confirmation":
-        return "⏸️ 已选好切片。请在时间轴上检查，确认后点「生成成片」。"
+        return "⏸️ 已选片，待确认"
     if t == "done":
-        return "🎉 完成！产物见底部"
+        return "✅ 处理完成"
     if t == "error":
         return f"❌ 错误：{ev['message']}"
     return str(ev)
@@ -2616,9 +2611,7 @@ def _run_simple_route(key, video, params, log_lines, progress=None,
                 tname = next((t.get("name") for t in tl_state["tasks"]
                               if t.get("id") == start_task_id), None)
                 if tname:
-                    log_lines.append(
-                        f"📌 切片已放入「{tname}」（你当前在另一个标签，"
-                        f"切过去即可看到）")
+                    log_lines.append(f"切片已写入「{tname}」")
                 else:
                     start_task_id = None   # 发起标签中途被删 → 落当前
                     target_track_id = None
@@ -2685,8 +2678,7 @@ def _saved_prep_target(settings):
 
 
 def _merge_controls(encoder):
-    enabled = encoder != "none"
-    return {"interactive": enabled, "info": "过短的片段尽量合并。" if enabled else "不合并时保留短片段。"}
+    return {"interactive": encoder != "none"}
 
 
 def _select_merge_encoder(encoder):
@@ -2831,7 +2823,7 @@ def _bind_models(cancel, session, current):
         if error:
             # 等待运行库、其他任务占用或取消都不应误导用户去下载权重。
             if (downloading or ('下载失败' in error and '运行库' not in error)) and '手动下载' not in error:
-                error += ' 可到「设置 → 通用 → 本地模型」，按提示打开官方网页手动下载。'
+                error += ' 手动下载：设置 → 通用 → 本地模型。'
             raise ModelPreparationError(error)
 
     cancel.model_events = events
@@ -2910,8 +2902,8 @@ def _busy(task):
     return bool(task and task["id"] in _TASK_JOBS)
 
 
-_SCENE_TIME_WARNING = ("⚠️ 原片或剔除位置已变化，或无法确认时间映射一致。"
-                       "已保留原轨道和撤销历史。请在新项目中载入原片后再预处理。")
+_SCENE_TIME_WARNING = ("⚠️ 无法核对原片或剪点，已保留原轨道和撤销历史。"
+                       "请用原片新建项目再预处理。")
 
 
 def _scene_basis(task):
@@ -2974,7 +2966,7 @@ def _job_stream(tl_state, public, button, worker, *args, progress, error_context
     session = _model_session(request) if public else None
     if (SCENE_LAB or session) and (not task or tl_state.get("active_task") != start_task_id
                                   or task.get("active_track") != start_track_id or not task.get("video_path")):
-        yield {log_key: "⚠️ 请先导入视频，再手动切片或点「开始预处理」。", "agent_prog": ""}
+        yield {log_key: "⚠️ 请先导入视频", "agent_prog": ""}
         return
     if session:
         workspace_video = task['video_path']
@@ -3051,9 +3043,8 @@ def _job_stream(tl_state, public, button, worker, *args, progress, error_context
         if public:
             other = "start_btn" if prep else "p_run"
             yield {button: gr.update(value="⏳ 处理中…", interactive=False),
-                   other: gr.update(interactive=False),
-                   "render_btn": gr.update(interactive=False),
-                   "export_btn": gr.update(interactive=False)}
+                   other: gr.update(value="开始运行" if prep else "开始预处理", interactive=False),
+                   **_btns_upd(None)}
         if not cancel_ev.is_set():
             state_key = globals()["tl_state"] if prep else "tl_state"
             for update in worker(*args, **kwargs):
@@ -3358,7 +3349,7 @@ def _run_preprocess_impl(video, strategy, scene_sens, smart_th, min_clip_d,
     try:
         merge_encoder = _validate_merge_encoder(merge_encoder)
         if _NATIVE_DESKTOP and strategy == "smart_cut" and not _SMART_CUT_AVAILABLE:
-            raise ValueError("智能镜头切暂不可用，缺少可选依赖。建议先选「按场景变换切」。")
+            raise ValueError("智能镜头切缺少可选依赖，请查看「预处理设置」或选「按场景变换切」。")
         target_clips = 0 if merge_encoder == "none" else _prep_target_value(target_clips)
         if target_clips is None:
             raise ValueError("目标切片数须为 0 到 9999 的整数。")
@@ -3520,7 +3511,7 @@ def _preprocess_events(video, strategy, scene_sens, smart_th, min_clip_d,
     rm = stats["removed_sec"]
     proxy_ok = stats.get("proxy") and os.path.exists(stats["proxy"])
     if proxy_ok:
-        log_text = f"✅ 预处理完成：{stats['strategy_label']}。切片可在时间轴上编辑，原片不变。"
+        log_text = f"✅ 预处理完成 · {stats['strategy_label']}"
     else:
         # 降级：重编码失败保留原视频源（UI 不半更新）
         log_text = "⚠️ 未能生成处理后的视频，已保留原片。"
@@ -3566,17 +3557,17 @@ def _preprocess_events(video, strategy, scene_sens, smart_th, min_clip_d,
     if note and '⚠️ ' + note not in stages:
         log_text += f"\n⚠️ {note}"
     if stats.get("motion_path") and not SCENE_LAB:
-        summary.append(f"已保存运动采样 {stats['motion_samples']} 条，可供运动增强复用")
+        summary.append(f"运动采样 {stats['motion_samples']} 条")
     summary.extend([f"原始 {stats['orig_duration']}s → 保留 {stats['clean_duration']}s，"
                     f"平均段长 {stats['avg_clip_len']}s",
-                    f"共剔除 {stats['removed_total']:.2f}s（重叠部分只计一次）",
+                    f"共剔除 {stats['removed_total']:.2f}s（不重复计时）",
                     f"黑屏 {rm['black']:.1f}s ｜ 静止 {rm['freeze']:.1f}s ｜ "
                     f"模糊 {rm['blur']:.1f}s ｜ 乱移 {rm.get('motion', 0):.1f}s"])
     if repeat_strength:
-        result = f"重复画面剔除 {rm['repeat']:.2f}s" if "repeat" in rm else "未返回剔除时长"
-        summary.append(f"去除重复画面：强度 {repeat_strength:g}，{result}")
+        result = f"剔除 {rm['repeat']:.2f}s" if "repeat" in rm else "未返回剔除时长"
+        summary.append(f"画面去重：强度 {repeat_strength:g}，{result}")
     else:
-        summary.append("去除重复画面：关闭")
+        summary.append("画面去重：关闭")
     p_state = {"proxy": stats["proxy"], "orig": video,
                "mapping_path": stats["mapping_path"],
                "segments_path": stats["segments_path"],
@@ -3602,7 +3593,7 @@ def _preprocess_events(video, strategy, scene_sens, smart_th, min_clip_d,
     progress(1.0, "预处理完成")
     if start_task_id and committed.get("active_task") != start_task_id:
         name = next(t["name"] for t in committed["tasks"] if t["id"] == start_task_id)
-        out["p_log"] = f"（切片已放入「{name}」，你当前在另一个标签，切过去即可看到）\n" + log_text
+        out["p_log"] = f"切片已写入「{name}」\n" + log_text
     out["agent_prog"] = _prog_html(1, f"预处理完成 · {stats['n_segments']} 段")
     out.update(send)
     out.update(_btns_upd(committed))
@@ -3732,8 +3723,7 @@ def _save_device(value):
 
 
 def _overwrite_checkbox(elem_id):
-    return gr.Checkbox(label="高级处理覆盖当前轨道", elem_id=elem_id, interactive=False,
-                       info="勾选会替换该轨全部切片，否则新建轨道。",
+    return gr.Checkbox(label="高级处理替换当前轨全部切片", elem_id=elem_id, interactive=False,
                        value=_UI_SETTINGS.get("overwrite_track") is True)
 
 
@@ -3790,7 +3780,7 @@ _PREP_SLIDERS = {
 _PREP_CHECKS = {'use_black': True, 'use_freeze': True, 'use_blur': True, 'use_motion': False}
 
 
-def _prep_slider(key, label, info, **options):
+def _prep_slider(key, label, info=None, **options):
     low, high, step, default = _PREP_SLIDERS[key]
     return gr.Slider(low, high, step=step, value=default, elem_id=key, elem_classes=['settings-slider'],
                      label=label, info=info, **options)
@@ -4017,8 +4007,7 @@ def clear_prep_outputs(p_state, prep_state, cur_video=None):
         yield {"p_state": None, "prep_state": None,
                vid_acc: gr.Accordion(label="视频源", open=True)}
         return
-    yield {"p_log": "已更换视频，请重新运行预处理",
-           "p_stats": "尚无结果",
+    yield {"p_log": "已更换视频",
            "p_state": None, "prep_state": None,
            vid_acc: gr.Accordion(label="视频源", open=True)}
 
@@ -4169,7 +4158,7 @@ def _scene_events(key, local_model, auto, prepared, state, tid, track_id, cancel
 
     logs = []
     if key not in ("d", "e", "f") or (key == "f" and local_model != WEMM):
-        yield failure("场景高光仅支持 WeMM 2B 或云端 LLM Agent、运动增强 Agent。")
+        yield failure("处理方式或模型无效，请在「高级处理」中重选。")
         return
     if not current():
         yield failure(scene_ui.PREP_REQUIRED)
@@ -4178,9 +4167,9 @@ def _scene_events(key, local_model, auto, prepared, state, tid, track_id, cancel
     name = WEMM if key == "f" else _ROUTE_TITLES[key]
     origin = ('手动切片' if all(s == 'manual' for s, _ in prepared.get('selected', ()))
               else '当前轨道切片') if manual else '预切片'
-    logs.append(f"挑选精彩片段 · {name}")
+    logs.append(f"选片 · {name}")
     events = getattr(cancel, 'model_events', None) or queue.Queue()
-    stages = {1: "识别场景", 2: "逐个查看切片", 3: "挑选代表片段，检查相邻切片" if mode == "wemm" else "比较相似片段"}
+    stages = {1: "识别场景", 2: "分析切片", 3: "选片与复核" if mode == "wemm" else "比较相似片段"}
     completed = set()
 
     def report(stage, done, total, message):
@@ -4202,13 +4191,13 @@ def _scene_events(key, local_model, auto, prepared, state, tid, track_id, cancel
                 device_ui.check_device(cancel, model=mode == "wemm")
             measured = prepared
             if manual:
-                error = '当前轨道切片测量失败，已保留原轨道。请检查素材或重新预处理。'
+                error = '切片测量失败，已保留原轨道。请检查素材或重新预处理。'
                 events.put(('progress', (0., '核对当前剪辑轨', None)))
                 measured = scene_ui.measure_manual(prepared, cancel_event=cancel)
                 if not current():
                     raise InterruptedError
                 events.put(('progress', (0., '准备场景总览', '切片物理测量')))
-                error = '当前轨道切片分析失败，未修改轨道。请检查切片是否有足够画面及模型配置。'
+                error = '切片分析失败，未修改轨道。请检查画面和模型设置。'
             if mode == 'wemm':
                 if issue := _wemm_issue(cancel):
                     events.put(('error', issue))
@@ -4280,7 +4269,7 @@ def _scene_events(key, local_model, auto, prepared, state, tid, track_id, cancel
                 _check_scene_anchors(result, edl, measured)
                 pairs = sum(a["pairs"] for a in result["anchors"])
                 possible = sum(a["possible_pairs"] for a in result["anchors"])
-                events.put(("ranking", f"主片双向比选：实际比较 {pairs} 对，同事件候选共 {possible} 对，不含补片检查。"))
+                events.put(("ranking", f"主片比较：{pairs}/{possible} 对（不含补片）"))
             # 已校验的警告在空结果或后续渲染失败时也要保留。
             for warning in result['warnings']:
                 events.put(('record', f'⚠️ {warning}'))
@@ -4370,9 +4359,7 @@ def _scene_events(key, local_model, auto, prepared, state, tid, track_id, cancel
                      summary, f"场景概述：{result['summary']}"))
         if mode == "wemm" and "anchors" in result:
             selected = "、".join(f"#{c['seg_ids'][0]}" for c in edl)
-            logs.append(f"选中的切片：{selected}。相邻片段只作补充建议，没有自动拼接。")
-        if not auto:
-            logs.append("检查切片后，点「生成成片」预览，或点「下载视频」保存 MP4。")
+            logs.append(f"入选：{selected}")
         if progress is not None:
             progress(1., status)
         yield {**updated, **_btns_upd(latest), "log": "\n".join(logs) + device_ui.usage(cancel),
@@ -4545,7 +4532,7 @@ def _agent_events(video, route, interval, target_clips, target_duration, auto,
             thoughts.append(f"### {ev['role']}\n{ev['text']}")
         elif ev["type"] == "awaiting_confirmation":
             summary = _selection_summary(ev["edl"])
-            log_lines.append(f"⏸️ {summary}，检查切片后可点击「生成成片」")
+            log_lines.append(f"⏸️ {summary} · 待确认")
             prog_val = _prog_html(1, f"等待检查 · {summary}")
         elif ev["type"] == "done":
             summary = _selection_summary(agent.ctx.get("edl", []))
@@ -4581,9 +4568,7 @@ def _agent_events(video, route, interval, target_clips, target_duration, auto,
                 tname = next((t.get("name") for t in tl_state["tasks"]
                               if t.get("id") == start_task_id), None)
                 if tname:
-                    log_lines.append(
-                        f"📌 切片已放入「{tname}」（你当前在另一个标签，"
-                        f"切过去即可看到）")
+                    log_lines.append(f"切片已写入「{tname}」")
                 elif key != "f":
                     start_task_id = None   # 发起标签中途被删 → 落当前
                     start_track_id = None
@@ -4670,7 +4655,7 @@ def run_compare(video, noise_db, min_clip_len,
         if ev["type"] == "done":
             comps["d"] = ev["compilation"]
         yield {**pack(), "todos": todos}
-    log_lines.append("\n🎉 四条路线全部完成，合集见底部并排播放器")
+    log_lines.append("\n✅ 四条路线已完成")
     yield pack()
 
 
@@ -4805,7 +4790,7 @@ def _submit_provider_key(text, key, request):
     if not session or len(session) > 256:
         return gr.update(value="", placeholder="请在本机编辑器中输入")
     if not isinstance(key, str) or key not in PROVIDER_LABELS:
-        return gr.update(value="", placeholder="请先选好云端服务商，再输入密钥")
+        return gr.update(value="", placeholder="请先选择服务商")
     value = text.strip() if isinstance(text, str) else ""
     if not value or len(value) > 4096 or not value.isascii() or not value.isprintable() or ' ' in value:
         return gr.update(value="", placeholder="请输入有效的 API Key")
@@ -4818,7 +4803,7 @@ def _submit_provider_key(text, key, request):
             del _PAGE_KEYS[next(iter(_PAGE_KEYS))]
         _PAGE_KEYS[slot] = (now + _PAGE_KEY_TTL, value)
         _schedule_key_cleanup(now)
-    return gr.update(value="", placeholder=f"{PROVIDER_LABELS[key]} 密钥已设置，仅本页有效（30 分钟），未联网验证")
+    return gr.update(value="", placeholder="已设置 · 30 分钟 · 未验证")
 
 
 def update_api_key(text, label, route, shown, request: gr.Request):
@@ -4882,7 +4867,7 @@ def select_model(model_name, provider_label, route="d", shown=True):
     env_name = f"{pkey.upper()}_MODEL"
     os.environ[env_name] = model_name
     _write_env(env_name, model_name)
-    return {"log": f"模型已切换并保存：{model_name}"}
+    return {"log": f"已选模型：{model_name}"}
 
 
 def switch_provider(label, route, shown, request: gr.Request):
@@ -4893,7 +4878,7 @@ def switch_provider(label, route, shown, request: gr.Request):
         return blank, gr.skip(), gr.skip()
     config.set_provider(key)
     _write_env("VLM_PROVIDER", key)
-    return blank, _model_choices(key), f"已切换并保存云端服务商：{PROVIDER_LABELS[key]}"
+    return blank, _model_choices(key), f"已选服务商：{PROVIDER_LABELS[key]}"
 
 
 def _model_choices(owner):
@@ -4917,45 +4902,37 @@ def _smart_cut_hint():
     import sys
     from highlight_agent.bootstrap import can_install_ai
 
-    where = ("可在「设置 → 通用 → 本地模型」安装独立 AI 运行库（`torch` 和 `transnetv2_pytorch`）后重启。"
+    where = ("在「通用 → 本地模型」安装 AI 组件后重启。"
              if sys.platform == "linux" and can_install_ai()
-             else "如要启用此功能，需在当前 Python 环境安装 `torch` 和 `transnetv2_pytorch` 后重启。")
-    return " **暂不可用，缺少可选依赖。** 可先选「按场景变换切」。" + where
+             else "安装后重启编辑器。")
+    return "智能镜头切缺少 `torch` 或 `transnetv2_pytorch`。" + where + "也可选「按场景变换切」。"
 
 
 _SMART_CUT_AVAILABLE = _smart_cut_available()
 _SMART_CUT_HINT = "" if _SMART_CUT_AVAILABLE else _smart_cut_hint()
 
-# 预处理方法特性描述（modal 顶部按当前选中方法分页显示）
-_PREP_METHOD_DESC = {
-    "smart_cut": "AI 识别镜头切换。" + _SMART_CUT_HINT,
-    "scene_cut": "画面明显变化时切开。",
-    "keyframe_cut": "按关键帧分段，不一定对应换场。",
-    "motion_cut": "按镜头移动的变化分段。",
-}
+_PREP_METHODS = ("smart_cut", "scene_cut", "keyframe_cut", "motion_cut")
 
 
 def _prep_initial_state(strategy):
-    if not isinstance(strategy, str) or strategy not in _PREP_METHOD_DESC:
+    if not isinstance(strategy, str) or strategy not in _PREP_METHODS:
         strategy = "smart_cut" if _SMART_CUT_AVAILABLE else "scene_cut"
+    notice = "重跑会替换当前剪辑轨的全部切片。"
+    if strategy == "smart_cut" and _SMART_CUT_HINT:
+        notice = _SMART_CUT_HINT + "\n\n" + notice
     return {"strategy": strategy,
-            "description": _PREP_METHOD_DESC[strategy] + "重跑会替换当前剪辑轨的切片，不改原片。",
+            "description": notice,
             "scene_visible": strategy == "scene_cut",
             "smart_visible": strategy == "smart_cut"}
 
 
 _INITIAL_PREP = _prep_initial_state(_UI_SETTINGS.get("p_strategy"))
 
-# 高级处理特性描述（modal 顶部按当前路线分页显示，选项去字母前缀同步）
-_ROUTE_DESC = {
-    "b": "**按台词选片** 联网发送音频和转写文字，按说话内容挑选片段。",
-    "c": "**按画面评分** 联网发送部分画面，让 AI 打分并选出高分片段。",
-    "d": "**智能选片** 联网发送部分画面和文字，由 AI 挑选精彩片段和必要的前后铺垫。",
-    "e": "**运动增强** 联网发送部分画面和文字，结合镜头移动情况挑选片段。",
-    "f": "**本地小模型** 在这台电脑上选片，不上传素材。WeMM 看画面也听声音，缺少模型时可联网自动下载。",
-}
-if not _NATIVE_DESKTOP:
-    _ROUTE_DESC["f"] += "Qwen3-VL 和 InternVL3.5 只看画面。"
+# 只在对应的云端入口提示传输内容；本地模式不占提示行。
+_CLOUD_FRAMES = "向云端发送部分画面，可能收费。"
+_CLOUD_SELECTION = "向云端发送部分画面和文字，可能收费。"
+_ROUTE_NOTICES = {"b": "向云端发送音频和转写文字，可能收费。", "c": _CLOUD_FRAMES,
+                  "d": _CLOUD_SELECTION, "e": _CLOUD_SELECTION, "f": ""}
 
 
 def _route_state(route, automatic=True):
@@ -4964,25 +4941,15 @@ def _route_state(route, automatic=True):
         route = None
     key = ROUTE_KEY.get(route)
     supports_auto = key in ("d", "e", "f")
+    invalid = "请重新选择处理方式。"
     if SCENE_LAB:
-        summary = "从当前剪辑轨选片，不改原片。"
-        description = "请重新选择处理方式。"
-        if key in ("d", "e"):
-            summary += "云端会联网发送部分画面和文字，可能收费。"
-            description = "仅发送画面和文字，不发送音频。AI 会比较全部切片，整段保留或合并相邻片段。"
-        elif key == "f":
-            summary += "本地分析不上传素材，缺少模型时联网自动下载。"
-            description = "WeMM 分析全部切片的画面和声音。可在「通用 → 本地模型」提前下载。"
-            description += ("有素材时可后台预读模型，点击「开始运行」才分析。"
-                            if _warm_enabled() else "点击「开始运行」时按需加载模型。")
-            description += ("\n\n同一事件最多留一段审核通过的切片。按需双向比选会交换顺序比较，"
-                            "有争议就补比，结果明确就跳过。补片只作建议。")
-        return {"label": _ROUTE_LABELS[key] if supports_auto else None, "summary": summary,
-                "description": description, "supports_auto": supports_auto, "automatic": automatic,
+        return {"label": _ROUTE_LABELS[key] if supports_auto else None,
+                "summary": _ROUTE_NOTICES[key] if supports_auto else invalid,
+                "supports_auto": supports_auto, "automatic": automatic,
                 "interval": False, "targets": False, "asr": False,
                 "local": key == "f", "cloud": key in ("d", "e")}
     return {"label": _ROUTE_LABELS.get(key),
-            "description": _ROUTE_DESC.get(key, "请重新选择高级处理方式"),
+            "description": _ROUTE_NOTICES.get(key, invalid),
             "supports_auto": supports_auto, "automatic": automatic,
             "interval": key == "c" or (key in ("d", "e") and not automatic),
             "targets": supports_auto and not automatic,
@@ -5037,8 +5004,12 @@ _INITIAL_MANUAL = _saved_manual(_UI_SETTINGS)
 
 def _route_visibility(view):
     cloud = view["cloud"]
-    local_options = {wemm_batch: gr.update(visible=view["local"]),
-                     route_summary: gr.update(value=view["summary"])} if SCENE_LAB else {}
+    if SCENE_LAB:
+        options = {wemm_batch: gr.update(visible=view["local"]),
+                   route_details: gr.update(visible=view["local"]),
+                   route_summary: gr.update(value=view["summary"], visible=bool(view["summary"]))}
+    else:
+        options = {route_desc: gr.update(value=view["description"], visible=bool(view["description"]))}
     # 切路线不读取或提交云端设置，进入本地时清空页面上的口令。
     key_update = gr.update(visible=cloud, value="", placeholder="")
     return {route_mode: (view["label"], view["automatic"]),
@@ -5047,10 +5018,9 @@ def _route_visibility(view):
                               elem_classes=["manual-only"] if view["supports_auto"] else []),
             d_box: gr.update(visible=view["targets"]),
             auto: gr.update(visible=view["supports_auto"]),
-            route_desc: gr.update(value=view["description"]),
             local_model: gr.update(visible=view["local"]),
             provider: gr.update(visible=cloud), api_key_in: key_update,
-            model_row: gr.update(visible=cloud), cloud_shown: cloud, **local_options}
+            model_row: gr.update(visible=cloud), cloud_shown: cloud, **options}
 
 
 def _select_route(label, automatic, previous):
@@ -5085,7 +5055,7 @@ def _restore_route():
     view = _saved_route(settings)
     updates = _route_visibility(view)
     updates[route] = gr.update(value=view["label"], interactive=True)
-    updates[route_cfg_btn] = gr.update(interactive=True)
+    updates[route_cfg_btn] = gr.update(value=route_cfg_btn.value, interactive=True)
     updates[auto]["value"] = view["automatic"]
     if SCENE_LAB:
         updates[advanced_mode] = gr.update(value=view["label"], interactive=True)
@@ -5104,7 +5074,7 @@ def _restore_route():
     updates[model_sel] = _model_choices(owner)
     strategy = _prep_initial_state(settings.get('p_strategy'))['strategy']
     updates[p_strategy] = gr.update(value=strategy, interactive=True)
-    updates[prep_cfg_btn] = gr.update(interactive=True)
+    updates[prep_cfg_btn] = gr.update(value=prep_cfg_btn.value, interactive=True)
     updates.update(_prep_visibility(strategy))
     for comp in prep_inputs:
         key = comp.elem_id
@@ -5196,15 +5166,14 @@ def _select_assess_model(model, key, owner):
 
 
 def _select_prep_strategy(strategy):
-    if not isinstance(strategy, str) or strategy not in _PREP_METHOD_DESC:
+    if not isinstance(strategy, str) or strategy not in _PREP_METHODS:
         return gr.skip()
     _save_setting('p_strategy', strategy)
     return _prep_visibility(strategy)
 
 
 def _prep_visibility(strategy):
-    """预处理方法切换：modal 只显示当前方法的特性描述 + 相关参数组
-    （底部折叠的「质量筛选」由四种方法共用）。"""
+    """切换参数组，同时清除上一种切法的依赖提示。"""
     return {prep_desc: gr.update(
                 value=_prep_initial_state(strategy)["description"]),
             prep_scene_group: gr.update(visible=strategy == "scene_cut"),
@@ -5213,12 +5182,12 @@ def _prep_visibility(strategy):
 
 
 @contextmanager
-def _settings_panel(elem_id, title):
+def _settings_panel(elem_id):
     # 标题栏独立于滚动区。其余确认弹窗继续使用原有布局。
     with gr.Group(elem_id=elem_id, elem_classes=["pop-wrap", "pop-hidden", "settings-panel"]):
         with gr.Column(min_width=0, elem_classes=["modal-card"]):
             with gr.Row(elem_classes=["modal-head"]):
-                gr.Markdown(f"## {title}", elem_classes=["panel-title"])
+                gr.Markdown("## 设置", elem_classes=["panel-title"])
                 gr.Button("关闭", icon=_icon("x"), elem_classes=["pop-close"],
                           scale=0, min_width=34)
             # 每一类只挂一份 Gradio 表单，左栏齿轮和设置分类访问完全相同的控件。
@@ -5255,14 +5224,14 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
                                   elem_id="vid_acc") as vid_acc:
                     # 轻量形态：上传 + 只显示文件名（非播放器），
                     # 右上角自带 Clear（有视频才出现，点击全复位）
-                    video = gr.File(label="导入视频",
+                    video = gr.File(label="导入视频", show_label=False,
                                     file_types=["video"],
                                     elem_id="video_src")
                 # ---------- 预处理模块（box：标题 + 方法下拉&⚙ 一行 + 全宽开始） ----------
                 with gr.Group(elem_classes=["side-box"]):
                     gr.Markdown("**预处理**")
                     with gr.Row(elem_id="prep_row"):
-                        # 预切片方式四选一；长说明挪进 ⚙ 参数 modal 顶部
+                        # 切法与设置面板中的对应参数组同步。
                         p_strategy = gr.Dropdown(
                             [("智能镜头切" if _SMART_CUT_AVAILABLE else "智能镜头切（缺依赖）", "smart_cut"),
                              ("按场景变换切", "scene_cut"),
@@ -5307,12 +5276,12 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
                                            interactive=False, icon=_icon("download"),
                                            elem_id="export_btn", elem_classes=["btn-gray-ghost"])
                     gr.HTML('<button type="button" id="download_track" disabled '
-                            'title="把当前轨道的全部切片按顺序合成一个 MP4 文件，直接保存到电脑">'
+                            'title="当前轨全部切片（MP4）">'
                             + _svg("download") + '下载视频</button>', min_width=0,
                             elem_classes=["download-slot"])
                 gr.HTML('<div class="project-actions">'
-                        '<button id="save_project" type="button" disabled title="保存全部项目、素材和修改记录，方便下次继续剪辑（Ctrl+S）">保存项目</button>'
-                        '<button id="open_project" type="button" title="打开保存过的项目，替换当前工作区">打开项目</button></div>',
+                        '<button id="save_project" type="button" disabled title="保存工作区（Ctrl+S）">保存项目</button>'
+                        '<button id="open_project" type="button" title="替换当前工作区">打开项目</button></div>',
                         elem_id="project_row", min_width=0)
                 assess_cfg_btn = gr.Button(
                     _ASSESS_LABEL, elem_id="assess_cfg_btn", interactive=False,
@@ -5352,30 +5321,26 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
             # 右边栏：切片信息卡 + 分数/描述编辑 + 日志（内部滚动）
             with gr.Column(scale=0, min_width=300,
                            elem_classes=["nle-side"]):
-                clip_info = gr.HTML(
-                    "<div class='ci-title'>片段信息</div>"
-                    "<div style='color:#666;font-size:12px'>"
-                    f"{_CLIP_INFO_PH}</div>", visible=True,
-                    elem_id="clip_info", elem_classes=["gr-panel"])
+                clip_info = gr.HTML(_EMPTY_CLIP_INFO, visible=True,
+                                    elem_id="clip_info", elem_classes=["gr-panel"])
                 with gr.Accordion("日志", open=True, elem_id="log_acc"):
                     # 三合一：思考流 / Trace / 预处理日志统一写入（段落分隔头区分）
                     log_all = gr.Textbox(lines=1,
                                          autoscroll=True,
                                          interactive=False,
-                                         placeholder="先导入视频，再点「开始预处理」切片。",
+                                         label="日志", placeholder="暂无记录",
                                          elem_id="trace_log",
                                          show_label=False, container=False)
 
         # ---------- 设置面板：标题固定，内容独立滚动 ----------
-        with _settings_panel("general_pop_wrap", "通用设置"):
-            gr.Markdown("**右键切片评估** 右键剪辑轨上的切片，选「AI 评估」只分析这一段，不影响高级处理。",
+        with _settings_panel("general_pop_wrap"):
+            gr.Markdown("**右键切片评估**",
                         elem_classes=["modal-desc"], elem_id="assess_heading")
             assess_mode = gr.Radio(
-                _ASSESS_MODES, label="评估方式", elem_id="assess_mode",
-                info="本地不上传，缺模型时联网下载。云端会分次发送采样画面，可能收费。",
+                _ASSESS_MODES, label="右键切片评估", show_label=False, elem_id="assess_mode",
                 elem_classes=["settings-choice"], interactive=True, value=_INITIAL_ASSESS["mode"])
             assess_local = gr.Dropdown(
-                _LOCAL_CHOICES, label="本地模型", elem_id="assess_local",
+                _LOCAL_CHOICES, label="评估模型", elem_id="assess_local",
                 value=_INITIAL_ASSESS["local"], visible=_INITIAL_ASSESS["mode"] == "local",
                 interactive=True, allow_custom_value=False, filterable=False)
             with gr.Row(elem_classes=["cloud-pair"]):
@@ -5386,7 +5351,7 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
                     filterable=False, min_width=190)
                 assess_api_key = _key_box("assess_api_key", _INITIAL_ASSESS["mode"] == "cloud")
             assess_model = gr.Dropdown(
-                label="视觉模型 · 可手动输入后回车", elem_id="assess_model",
+                label="视觉模型", elem_id="assess_model", info=_CLOUD_FRAMES,
                 visible=_INITIAL_ASSESS["mode"] == "cloud", interactive=True,
                 allow_custom_value=True, **_INITIAL_ASSESS["model"])
             # 与模型列表同一回包，防止切换中的旧模型被保存或发往另一家。
@@ -5395,35 +5360,29 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
                 general_overwrite_track = _overwrite_checkbox("general_overwrite_track")
             with gr.Row(elem_id="undo_limit_row", elem_classes=["settings-pair"]):
                 undo_limit = gr.Number(
-                    elem_id="undo_limit", label="最多可撤销的步数", interactive=False,
+                    elem_id="undo_limit", label="每轨撤销步数（1–100）", interactive=False,
                     value=_undo_limit_value(_UI_SETTINGS.get("undo_limit")) or 20,
                     minimum=1, maximum=100, step=1, precision=0,
-                    info="每轨 1–100 步。调低会清除较早记录。")
+                    info="调低会清除较早记录。")
             accel_device, accel_status, accel_refresh = device_ui.panel(
                 app, _local_editor, _load_device(), _save_device, portable=config.PORTABLE or _NATIVE_DESKTOP)
-            if _NATIVE_DESKTOP:
-                with gr.Accordion("哪些功能能用显卡？", open=False, elem_classes=["quality-filters"]) as device_help:
-                    gr.Markdown("Mac 上的 WeMM 和 ViCLIP 使用 CPU。选「自动」可加速生成视频。" if sys.platform == "darwin"
-                                else "WeMM 和 ViCLIP 可用 NVIDIA 显卡或 CPU。其他显卡只加速生成视频。智能镜头切使用 CPU。",
-                                elem_classes=["modal-desc"])
             weight_ui.panel(_local_editor)
             _model_proxy_panel(app)
 
-        with _settings_panel("prep_pop_wrap", "预处理"):
+        with _settings_panel("prep_pop_wrap"):
             prep_desc = gr.Markdown(_INITIAL_PREP["description"], elem_classes=["modal-desc"])
             with gr.Group(visible=_INITIAL_PREP["scene_visible"]) as prep_scene_group:
-                scene_th = _prep_slider('scene_th', '画面变化敏感度', '调高后切片更多、更短。')
+                scene_th = _prep_slider('scene_th', '画面变化敏感度')
             with gr.Group(visible=_INITIAL_PREP["smart_visible"]) as prep_smart_group:
-                smart_th = _prep_slider('smart_th', '镜头切分要求', '调高后切片更少。')
+                smart_th = _prep_slider('smart_th', '镜头切分要求')
             with gr.Column(min_width=0, elem_classes=["settings-stack"]) as prep_len_group:
                 with gr.Row(elem_classes=["settings-pair"]):
                     with gr.Column(min_width=220):
                         min_clip_d = _prep_slider('min_clip_d', '每段最短（秒）', **_merge_controls(_saved_merge_encoder(_UI_SETTINGS)))
                     with gr.Column(min_width=220):
-                        max_clip_d = _prep_slider('max_clip_d', '每段最长（秒）', '超长则均分，0 不限。')
+                        max_clip_d = _prep_slider('max_clip_d', '每段最长（秒）· 0 不限')
                 merge_encoder = gr.Radio(
                     _MERGE_ENCODERS, label="合并相邻切片", elem_id="merge_encoder",
-                    info="启用合并时，缺少模型会联网自动下载，不会上传视频。",
                     elem_classes=["settings-choice"], interactive=True,
                     value=_saved_merge_encoder(_UI_SETTINGS))
             with gr.Accordion("合并数量与相似度", open=False, elem_classes=["quality-filters"],
@@ -5434,31 +5393,31 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
                             label="目标切片数", elem_id="target_clips", interactive=True,
                             minimum=0, maximum=9999, step=1, precision=0,
                             value=_saved_prep_target(_UI_SETTINGS),
-                            info="0 按相似度合并；正数尽量合到指定段数。")
+                            info="0 按相似度合并")
                     with gr.Column(min_width=220):
-                        merge_threshold = _prep_slider('merge_threshold', '合并所需的相似度', '0 最宽松，调高后合并更少。',
+                        merge_threshold = _prep_slider('merge_threshold', '合并相似度', '0 最宽松',
                                                        interactive=_saved_prep_target(_UI_SETTINGS) == 0)
-                merge_help = gr.Markdown("极速和精细都用 MobileNet，精细还会按需使用 ViCLIP。可在「通用 → 本地模型」提前下载。",
-                                         elem_classes=["modal-desc"])
             with gr.Accordion("质量筛选", open=False, elem_classes=["quality-filters"]):
                 use_black = gr.Checkbox(value=_PREP_CHECKS['use_black'], elem_id='use_black', label='去掉黑屏')
-                black_th = _prep_slider('black_th', '黑屏识别范围', '调高也会去掉较暗的画面，夜景建议调低。')
-                use_freeze = gr.Checkbox(value=_PREP_CHECKS['use_freeze'], elem_id='use_freeze', label='去掉长时间不动的画面')
-                freeze_d = _prep_slider('freeze_d', '静止时长（秒）', '静止达到此时长才去掉。')
+                black_th = _prep_slider('black_th', '黑屏识别范围')
+                use_freeze = gr.Checkbox(value=_PREP_CHECKS['use_freeze'], elem_id='use_freeze', label='去掉静止画面')
+                freeze_d = _prep_slider('freeze_d', '静止时长（秒）')
                 use_blur = gr.Checkbox(value=_PREP_CHECKS['use_blur'], elem_id='use_blur', label='去掉模糊画面')
-                blur_th = _prep_slider('blur_th', '模糊识别范围', '调高也会去掉轻微模糊的画面。')
-                use_motion = gr.Checkbox(value=_PREP_CHECKS['use_motion'], elem_id='use_motion', label='去掉剧烈晃动的画面')
-                motion_sensitivity = _prep_slider('motion_sensitivity', '晃动敏感度', '越高去掉越多。0 仍筛选，取消勾选才关闭。')
-                repeat_strength = _prep_slider('repeat_strength', '去除重复画面的强度', '0 关闭。越高保留的重复画面越短。')
+                blur_th = _prep_slider('blur_th', '模糊识别范围')
+                use_motion = gr.Checkbox(value=_PREP_CHECKS['use_motion'], elem_id='use_motion', label='去掉剧烈晃动')
+                motion_sensitivity = _prep_slider('motion_sensitivity', '晃动敏感度', '0 仍筛选')
+                repeat_strength = _prep_slider('repeat_strength', '画面去重强度', '0 关闭')
 
-        with _settings_panel("route_pop_wrap", "高级处理"):
+        with _settings_panel("route_pop_wrap"):
             if SCENE_LAB:
                 advanced_mode = gr.Radio(
                     ROUTE_CHOICES, label="处理方式", elem_id="advanced_mode",
                     elem_classes=["settings-choice"], interactive=False, value=_INITIAL_ROUTE["label"])
-                route_summary = gr.Markdown(_INITIAL_ROUTE["summary"], elem_classes=["modal-desc"])
+                route_summary = gr.Markdown(_INITIAL_ROUTE["summary"], visible=bool(_INITIAL_ROUTE["summary"]),
+                                            elem_classes=["modal-desc"])
             else:
-                route_desc = gr.Markdown(_INITIAL_ROUTE["description"], elem_classes=["modal-desc"])
+                route_desc = gr.Markdown(_INITIAL_ROUTE["description"], visible=bool(_INITIAL_ROUTE["description"]),
+                                         elem_classes=["modal-desc"])
             with gr.Group(visible=_INITIAL_ROUTE["asr"]) as b_box:
                 asr_model = gr.Textbox(value=config.get_asr_model(), interactive=False, label="语音识别模型")
             with gr.Column(min_width=0, elem_classes=["settings-stack"]):
@@ -5476,13 +5435,12 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
                     api_key_in = _key_box("advanced_api_key", _INITIAL_ROUTE["cloud"])
                 with gr.Row(visible=_INITIAL_ROUTE["cloud"], elem_classes=["model-row"]) as model_row:
                     model_sel = gr.Dropdown(
-                        label="模型 · 可手动输入", choices=[initial_model], value=initial_model,
+                        label="模型", choices=[initial_model], value=initial_model,
                         min_width=0, interactive=True, allow_custom_value=True)
                     model_refresh = gr.Button("刷新", icon=_icon("reset"), scale=0, min_width=78,
                                               elem_id="model_refresh")
             auto = gr.Checkbox(
-                label="全自动剪辑", info=("选好后自动生成成片。关闭可先检查切片。" if SCENE_LAB
-                                    else "自动决定片数和时长并生成成片。关闭可自行设置。"),
+                label="选片后自动生成成片" if SCENE_LAB else "自动选片并生成成片",
                 elem_id="advanced_auto", interactive=True,
                 visible=_INITIAL_ROUTE["supports_auto"], value=_INITIAL_ROUTE["automatic"])
             if SCENE_LAB:
@@ -5490,7 +5448,7 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
             with gr.Group(visible=_INITIAL_ROUTE["interval"],
                           elem_classes=["manual-only"] if _INITIAL_ROUTE["supports_auto"] else []) as cd_box:
                 interval = gr.Number(label="取样间隔（秒）", interactive=True, value=_INITIAL_MANUAL["interval"],
-                                     info="0 自动，越大取样越少。")
+                                     info="0 自动")
             with gr.Row(visible=_INITIAL_ROUTE["targets"], elem_classes=["manual-only", "settings-pair"]) as d_box:
                 with gr.Column(min_width=220, elem_classes=["target-option"]):
                     auto_clips = gr.Checkbox(label="自动", elem_id="auto_clips", interactive=True,
@@ -5507,10 +5465,9 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
                         elem_classes=["settings-slider"], interactive=True,
                         value=_MANUAL_FIELDS["target_duration"][2], label="目标总时长（秒）")
             if SCENE_LAB:
-                with gr.Accordion("选片说明与性能", open=False, elem_classes=["quality-filters"]) as route_details:
-                    route_desc = gr.Markdown(_INITIAL_ROUTE["description"], elem_classes=["modal-desc"])
+                with gr.Accordion("性能", open=False, visible=_INITIAL_ROUTE["local"],
+                                  elem_classes=["quality-filters"]) as route_details:
                     wemm_batch = gr.Checkbox(label="批量生成", elem_id="wemm_batch",
-                                             info="WeMM 在支持 BF16 的 NVIDIA 显卡上每次处理两片，显存预检未通过时逐片处理。",
                                              visible=_INITIAL_ROUTE["local"], interactive=False,
                                              value=_UI_SETTINGS.get("wemm_batch") is not False)
 
@@ -5520,11 +5477,11 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
             with gr.Group(elem_classes=["modal-card"]):
                 with gr.Row(elem_classes=["modal-head"]):
                     gr.Markdown("**删除项目**")
-                    gr.Button("✕", elem_classes=["pop-close"],
+                    gr.Button("关闭", icon=_icon("x"), elem_classes=["pop-close"],
                               size="sm", scale=0, min_width=30)
                 with gr.Column(elem_classes=["modal-body"]):
                     gr.HTML("<div id='task_del_msg' class='task-del-msg'>"
-                            "删除项目？轨道和切片将一并删除</div>")
+                            "轨道和切片将一并删除，未保存的修改会丢失。</div>")
                     with gr.Row():
                         task_del_cancel = gr.Button(
                             "取消", elem_id="task_del_cancel",
@@ -5539,7 +5496,7 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
             with gr.Group(elem_classes=["modal-card"]):
                 with gr.Row(elem_classes=["modal-head"]):
                     gr.Markdown("**重命名项目**")
-                    gr.Button("✕", elem_classes=["pop-close"],
+                    gr.Button("关闭", icon=_icon("x"), elem_classes=["pop-close"],
                               size="sm", scale=0, min_width=30)
                 with gr.Column(elem_classes=["modal-body"]):
                     task_rename_input = gr.Textbox(
@@ -5763,7 +5720,7 @@ with gr.Blocks(title="AI剪辑Demo", analytics_enabled=False) as app:
         control.input(functools.partial(_save_setting, name), [control], None,
                       trigger_mode="always_last", concurrency_id=name, concurrency_limit=1,
                       show_progress="hidden")
-    route_outputs = [route_mode, b_box, cd_box, d_box, auto, route_desc, local_model,
+    route_outputs = [route_mode, b_box, cd_box, d_box, auto, route_details if SCENE_LAB else route_desc, local_model,
                      provider, api_key_in, model_row, cloud_shown]
     if SCENE_LAB:
         route_outputs.extend([route_summary, wemm_batch])

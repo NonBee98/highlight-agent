@@ -2,44 +2,40 @@
 
 [返回首页](../README.md) · [时间轴](editing.md) · [命令行](cli.md)
 
-用 64 位 CPython 3.12。Windows 和 Linux 支持 x86-64；Mac 支持 Intel 机型，系统至少为 macOS 13。Apple 芯片的原生 Python 暂不支持。
+编辑器需要 64 位 CPython 3.12 或更高版本。Windows 和 Linux 支持 x86-64；Mac 支持 Intel 机型，系统至少为 macOS 13。Apple 芯片的原生 Python 暂不支持。
+
+## 用 pip 安装或升级
+
+在要使用的 Python 环境中运行。pip 直接从 GitHub 获取 `main` 分支的源码，安装编辑器和 FFmpeg，不需要 Git。更新前先保存项目，回到终端按 `Ctrl+C` 停止编辑器，在原环境重跑同一条命令：
+
+```sh
+python -m pip install --upgrade --only-binary=:all: https://github.com/NonBee98/highlight-agent/archive/refs/heads/main.zip
+```
+
+运行 `highlight-agent`，打开 <http://127.0.0.1:7860/>。找不到启动命令时，用 `python -m highlight_agent`。端口已占用可用 `highlight-agent --port 7861`。ViCLIP 和 WeMM 还需要[本地 AI 运行库](#pytorch-和显卡)。
+
+如果用过 `install.py`，先按下表激活原 `.venv`，再执行上面的更新命令。不要从 PyPI 按同名项目安装。
 
 ## 从源码安装
 
-把源码解压到可写目录，在有 `install.py` 的那一层运行：
+已有源码、希望按锁定版本创建独立环境时，在有 `install.py` 的那一层运行：
 
 ```sh
 python install.py
 ```
 
-安装器在当前目录创建 `.venv`。编辑器和 FFmpeg 装在这里，PyTorch 另装在用户数据目录里。只有剪辑、预览和导出需求，可以改用 `python install.py --editor-only`。
+安装器用当前 Python 在源码目录创建 `.venv`，装入编辑器和 FFmpeg。只做剪辑、预览和导出可以用 `python install.py --editor-only`。
+
+默认还会检查用户数据目录里的独立 AI 环境。Windows 和 Linux 新建这个环境需要 CPython 3.12；用更新的 Python 时会复用已通过校验的环境，没有就只安装编辑器。[补装 AI](#pytorch-和显卡)不用重装原编辑器。Intel Mac 的独立环境自带解释器。
+
+`install.py` 随附标准 CPython 3.12–3.15 的编辑器安装锁。Linux 的 3.15 锁中，orjson 需要 glibc 2.39 或更高版本。当前 Python 没有对应锁时，请用[上面的 pip 命令](#用-pip-安装或升级)查找兼容的预编译包。
 
 | 系统 | 激活环境 | 不激活，直接启动 |
 | --- | --- | --- |
 | Windows PowerShell | `.\.venv\Scripts\Activate.ps1` | `.\.venv\Scripts\highlight-agent.exe` |
 | Linux、Intel Mac | `source .venv/bin/activate` | `.venv/bin/highlight-agent` |
 
-激活后运行 `highlight-agent`，浏览器打开 <http://127.0.0.1:7860/>。退出前先保存项目，再回到终端按 `Ctrl+C`。端口已经占用时，用 `highlight-agent --port 7861`，网址的端口也换成 `7861`。
-
-`.venv` 已存在时安装器会停止。要更新原来的安装，激活这个环境后按下一节操作。不要在里面再建一层环境。
-
-## 用 pip 安装或升级
-
-已在用 Conda 或 venv 的用户可以跳过 `install.py`。关闭编辑器，激活要用的 Python 3.12 环境，在这份源码的根目录运行：
-
-```sh
-python -m pip install --upgrade --only-binary=:all: .
-```
-
-安装成功后，手动剪辑可以直接启动。要运行 ViCLIP 和 WeMM，再执行：
-
-```sh
-python -m highlight_agent.bootstrap --auto
-```
-
-等终端显示运行库已就绪，再运行 `highlight-agent`。如果找不到启动命令，先在同一个环境执行 `python -m pip show highlight-agent`。已安装也可以用 `python -m highlight_agent` 启动。不要从 PyPI 按同名项目安装。
-
-直接用 pip 时，兼容的依赖可以沿用。一键安装使用各平台验证过的版本和文件摘要。FFmpeg 工具包与内置校验值配套，单独升级它可能会导致启动失败。
+`.venv` 已存在时安装器会停止。已有虚拟环境且想安装手头的源码，可在源码根目录运行 `python -m pip install --upgrade --only-binary=:all: .`。pip 会沿用兼容的依赖。FFmpeg 工具包与内置校验值配套，不要单独升级。
 
 ### Mac 找不到 av 或 OpenCV
 
@@ -51,26 +47,38 @@ python -V
 python -m pip debug --verbose 2>/dev/null | grep -m1 macosx_
 ```
 
-系统已经是 macOS 13 或更高，但 pip 仍显示 `macosx_10_16` 时，换用能识别真实系统版本的 x86-64 Python 3.12 环境。不要伪造平台标签。系统和解释器都符合要求、镜像缺包时，可在本次安装中指定官方源：
+系统已经是 macOS 13 或更高，但 pip 仍显示 `macosx_10_16` 时，换用能识别真实系统版本的 x86-64 Python 3.12+ 环境。不要伪造平台标签。系统和解释器都符合要求、镜像缺包时，可在本次安装中指定官方源：
 
 ```sh
-SYSTEM_VERSION_COMPAT=0 python -m pip --isolated install --index-url https://pypi.org/simple --only-binary=:all: .
+SYSTEM_VERSION_COMPAT=0 python -m pip --isolated install --upgrade --index-url https://pypi.org/simple --only-binary=:all: https://github.com/NonBee98/highlight-agent/archive/refs/heads/main.zip
 ```
 
 如果第一条安装命令失败，先处理第一处错误。此时 `No module named highlight_agent` 或 `command not found` 通常是安装没完成。
 
 ## PyTorch 和显卡
 
+用 pip 安装的编辑器，或之前只安装了编辑器时，关闭编辑器后按平台操作：
+
+- **Windows / Linux，编辑器使用 CPython 3.12**，或 **Intel Mac，编辑器使用任意受支持版本**：在编辑器环境运行 `python -m highlight_agent.bootstrap --auto`。
+- **Windows / Linux，编辑器使用 Python 3.13 或更新版本**：受管 AI 依赖使用 `cp312-cp312` 二进制包。已有通过校验的运行库可直接复用。需要新建时，另建并激活一个 64 位 CPython 3.12 虚拟环境，依次执行以下两行。不要替换原编辑器的 Python。
+
+```sh
+python -m pip install --upgrade --only-binary=:all: https://github.com/NonBee98/highlight-agent/archive/refs/heads/main.zip
+python -m highlight_agent.bootstrap --auto
+```
+
+两个环境使用同一用户和数据目录。如果自定义了 `HIGHLIGHT_HOME` 或 `HIGHLIGHT_RUNTIME_ROOT`，请保持两边一致。等运行库校验通过后，保留基础 Python 3.12，切回原编辑器环境启动。以后需要新建、修复或升级运行库，也在上述准备 AI 的环境里操作。
+
 Windows 和 Linux 上，安装器检查可见的 NVIDIA 显卡、驱动和 BF16 支持，再选择 CUDA 或 CPU 版。Intel Mac 上两款模型用 CPU。视频能用硬件编码，不代表模型也能用显卡。
 
-- **换显卡**：装好驱动，关闭编辑器，在原环境再执行 `python -m highlight_agent.bootstrap --auto`。升级成功后保留原 CPU 环境。在「设置 → 通用 → 加速设备」选「自动」。
+- **换显卡**：装好驱动，关闭编辑器，在准备 AI 的 3.12 环境再执行 `python -m highlight_agent.bootstrap --auto`。升级成功后保留原 CPU 环境。在「设置 → 通用 → 加速设备」选「自动」。
 - **显卡临时不可用**：自动模式可用 CPU 运行原模型。指定某张卡时不会擅自换卡。
 - **从旧版本升级**：旧安装有时缺少校验标记。`--auto` 能识别旧版安装结构时会另建环境，先用已有依赖缓存，校验通过才切换。原目录不动。
 - **另一个安装任务正在运行**：等它结束，不要删锁文件。
 
 ### 编辑器能打开，但 AI 组件没装好
 
-`Successfully installed highlight-agent` 只说明编辑器已安装。看到「未覆盖」「缺少校验标记」或「未完成安装」时，先确认没有其他安装任务。关闭编辑器，在安装编辑器的环境里运行：
+`Successfully installed highlight-agent` 只说明编辑器已安装。看到「未覆盖」「缺少校验标记」或「未完成安装」时，先确认没有其他安装任务。关闭编辑器，在上面准备 AI 的环境里运行：
 
 ```sh
 python -m highlight_agent.bootstrap --repair
@@ -115,7 +123,7 @@ highlight-agent
 
 先在有网络时装好运行库、下载需要的模型，再设置 `HIGHLIGHT_OFFLINE=1` 或 `HF_HUB_OFFLINE=1` 禁止自动下载。离线剪辑请使用本地模型，不要主动点下载或选择云端服务。只有明确设置 `HIGHLIGHT_AUTO_RUNTIME=1` 才会在启动编辑器时尝试补装缺失的运行库。
 
-同一平台离线重装的例子，适用于 Linux 或 Intel Mac。联网时在源码目录准备 CPU 依赖：
+离线重装请使用同一平台、相同 Python 小版本。以下 CPU 全量安装示例适用于 Linux（CPython 3.12）或 Intel Mac。仅装编辑器时，把两条命令中的 `--cpu` 都换成 `--editor-only`。联网时在源码目录准备依赖：
 
 ```sh
 python install.py --cpu --prepare-only --bundle ./offline
@@ -127,4 +135,4 @@ python install.py --cpu --prepare-only --bundle ./offline
 python install.py --cpu --offline --bundle ./offline
 ```
 
-Windows 的离线安装需要 `--bundle` 指定的目录里同时有 `editor/` 和 `wemm-win-amd64/`。前者可在 Windows x64 的 Python 3.12 环境中用 `python -m pip download --only-binary=:all: -r requirements-windows.lock -d offline/editor` 准备，后者用已安装的编辑器执行 `python -m highlight_agent.bootstrap --cpu --prepare-only --bundle ./offline` 准备。两步都完成后再用上面的离线重装命令。CPU 和 CUDA 依赖不能混用。依赖包不含模型权重。
+Windows x64 先用目标编辑器的 Python 运行 `python -m pip download --only-binary=:all: --require-hashes -r requirements-windows.lock -d offline/editor`。仅装编辑器时使用 `python install.py --editor-only --offline --bundle ./offline`。全量安装另需 `wemm-win-amd64/`：用已安装本项目的 CPython 3.12 执行 `python -m highlight_agent.bootstrap --cpu --prepare-only --bundle ./offline`，再用 3.12 执行上面的离线重装命令。CPU 和 CUDA 依赖不能混用。依赖包不含模型权重。

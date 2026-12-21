@@ -227,14 +227,18 @@ class Network(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.cancel.clear()
                 self.release.clear()
+                blocked = threading.Event()
                 def block():
+                    blocked.set()
                     self.release.wait(2)
                     return Reply(DATA) if mode == 'headers' else DATA
                 response = block if mode == 'headers' else Reply(block) if mode == 'body' else Reply(status=503)
                 report = self.report
                 def stop(f, text, milestone):
                     report(f, text, milestone)
-                    if '等待网络' in text or '正在重试' in text:
+                    # A cold import may trigger a wait notice before the fake
+                    # transport reaches the requested cancellation point.
+                    if (blocked.is_set() and '等待网络' in text) or (mode == 'backoff' and '正在重试' in text):
                         self.cancel.set()
                 started = time.monotonic()
                 with patch.object(self, 'report', stop), patch.object(wm, '_BACKOFF', 5):

@@ -199,8 +199,11 @@ class WarmTests(unittest.TestCase):
         self.root.mkdir()
         self.device = accel.Device('test', 'Test', 'cuda', 0, 'GPU-12345678-1234-1234-1234-123456789abc')
         self.pool = wp._Pool()
+        # The editor and its fork worker can run different interpreters. Some
+        # standalone editor builds omit fcntl seal constants required by the worker.
+        python = Path(os.environ.get('HIGHLIGHT_TEST_WORKER_PYTHON', sys.executable))
         self.enterContext(patch.multiple(rt, _CACHE=self.root, _ROOT=temp.name, _WORKER=Path(__file__).resolve(),
-                                         _PYTHON=Path(sys.executable), _LOAD_TIMEOUT=5, _ASK_TIMEOUT=4))
+                                         _PYTHON=python, _LOAD_TIMEOUT=5, _ASK_TIMEOUT=4))
         self.enterContext(patch.object(wp, 'pool', self.pool))
         self.candidate = self.enterContext(patch.object(wp, '_candidate', return_value=self.device))
         self.enterContext(patch.object(wp.worker._CpuBudget, '_require_ram'))

@@ -35,7 +35,10 @@ class PrepDefaultTest(unittest.TestCase):
         state = scope["_INITIAL_PREP"]
         args, kwargs = gr.Dropdown.call_args
         labels = {value: label for label, value in args[0]}
-        self.assertEqual(set(labels), {"smart_cut", "scene_cut", "keyframe_cut", "motion_cut"})
+        self.assertEqual(args[0], [("智能镜头切" if set(installed) == {"torch", "transnetv2_pytorch"}
+                                    else "智能镜头切（缺依赖）", "smart_cut"),
+                                   ("按场景变换切", "scene_cut"), ("按关键帧切", "keyframe_cut"),
+                                   ("运动分析切", "motion_cut")])
         self.assertEqual(kwargs["value"], state["strategy"])
         self.assertEqual(state["scene_visible"], state["strategy"] == "scene_cut")
         self.assertEqual(state["smart_visible"], state["strategy"] == "smart_cut")
@@ -49,7 +52,7 @@ class PrepDefaultTest(unittest.TestCase):
                 with self.subTest(installed=installed, settings=settings):
                     state, _ = self.initial(installed, **settings)
                     self.assertEqual(state["strategy"], expected)
-                    self.assertNotIn("缺少可选依赖", state["description"])
+                    self.assertEqual(state["description"], "重跑会替换当前剪辑轨的全部切片。")
 
     def test_saved_preference_takes_priority(self):
         for installed in ((), ("torch", "transnetv2_pytorch")):
@@ -59,11 +62,13 @@ class PrepDefaultTest(unittest.TestCase):
                     self.assertEqual(state["strategy"], strategy)
                     if not installed and strategy == "smart_cut":
                         self.assertIn("缺依赖", labels[strategy])
+                        self.assertIn("缺少", state["description"])
+                        self.assertIn("重跑会替换当前剪辑轨的全部切片。", state["description"])
                         for hint in ("torch", "transnetv2_pytorch", "重启", "按场景变换切"):
                             self.assertIn(hint, state["description"])
                     else:
                         self.assertNotIn("缺依赖", labels[strategy])
-                        self.assertNotIn("缺少可选依赖", state["description"])
+                        self.assertEqual(state["description"], "重跑会替换当前剪辑轨的全部切片。")
 
 
 if __name__ == "__main__":

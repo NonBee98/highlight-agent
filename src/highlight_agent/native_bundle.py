@@ -35,9 +35,10 @@ def _safe(path):
 
 
 def _roots():
-    if (sys.platform not in ('win32', 'darwin') or sys.version_info[:2] != (3, 12)
+    # Inspecting and reusing a verified prefix doesn't create a new venv.
+    if (sys.platform not in ('win32', 'darwin') or sys.version_info[:2] < (3, 12)
             or sys.implementation.name != 'cpython' or sys.maxsize < 2**32):
-        raise RuntimeError('需要 Windows x64 或 Intel macOS 13 及以上的 CPython 3.12。')
+        raise RuntimeError('需要 Windows x64 或 Intel macOS 13 及以上的 CPython 3.12+。')
     media_platform()  # includes the macOS 10.16 compatibility-mode probe
     if os.getenv('HIGHLIGHT_PORTABLE') == '1' or 'HIGHLIGHT_WEMM_PYTHON' in os.environ:
         raise RuntimeError('便携版或外置解释器模式下不自动安装运行库。')
@@ -50,6 +51,7 @@ def _roots():
 
 def available():
     try:
+        boot._require_worker_python()
         home, worker = _roots()
         return (not os.path.lexists(worker) and not os.path.lexists(home / '.ai-repair-ready')
                 and not os.path.lexists(home / '.wemm-installing')
@@ -198,16 +200,20 @@ def _worker(root, tmp, env, files, conda):
         raise
 
 
-_PREFIX = """
+def _prefix(version):
+    return f"""
 import os, sys, sysconfig
 from pathlib import Path
 root = Path(sys.argv[1]).resolve(strict=True)
-if (sys.version_info[:2] != (3, 12) or not os.path.samefile(root, sys.prefix)
+if (sys.version_info[:2] != {version!r} or not os.path.samefile(root, sys.prefix)
         or (sys.platform == 'win32' and sys.prefix == sys.base_prefix)
         or any(not Path(sysconfig.get_path(k)).resolve().is_relative_to(root)
                for k in ('purelib', 'platlib', 'scripts'))):
     sys.exit('独立解释器校验失败')
 """
+
+
+_PREFIX = _prefix((3, 12))  # Native worker ABI, including Intel Mac's own conda Python.
 _PROBE = """
 from importlib.metadata import distribution
 from pathlib import Path
@@ -251,6 +257,7 @@ def install(mode, *, offline, bundle, prepare_only):
 
 def _install(mode, *, offline, bundle, prepare_only):
     home, root = _roots()
+    boot._require_worker_python()
     cache = _safe(Path(bundle).expanduser().absolute() if bundle is not None else home / 'offline')
     folder = _safe(cache / ('wemm-osx-64' if sys.platform == 'darwin' else 'wemm-win-amd64'))
     boot._outside_workers(home, cache)

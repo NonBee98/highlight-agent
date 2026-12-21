@@ -125,6 +125,7 @@ class Recovery(unittest.TestCase):
         self.cuda.assert_not_called()
 
     @unittest.skipUnless(sys.platform == 'win32', 'Windows paths and locks')
+    @patch.object(sys, 'version_info', (3, 12, 0))
     def test_windows_recovered_cpu_can_upgrade_and_fall_back(self):
         self.files(self.home)
         self.assertEqual(boot.ai_state(), 'legacy')
@@ -150,6 +151,7 @@ class Recovery(unittest.TestCase):
         self.assertEqual(self.install.call_count, 2)
 
     @unittest.skipUnless(sys.platform == 'win32', 'Windows paths and locks')
+    @patch.object(sys, 'version_info', (3, 12, 0))
     def test_interrupted_and_unmanaged_preserved_even_after_child_failure(self):
         self.root.mkdir()
         note = self.root / 'mine'
@@ -210,6 +212,7 @@ class Recovery(unittest.TestCase):
         self.assertEqual(self.install.call_count, 2)
 
     @unittest.skipUnless(sys.platform == 'win32', 'Windows paths and locks')
+    @patch.object(sys, 'version_info', (3, 12, 0))
     def test_repair_slots_are_bounded_and_exclude_runtime_and_cache(self):
         self.root.mkdir()
         for name in boot._REPAIR_SLOTS:
@@ -225,6 +228,7 @@ class Recovery(unittest.TestCase):
         self.install.assert_not_called()
 
     @unittest.skipUnless(sys.platform == 'win32', 'Windows paths and locks')
+    @patch.object(sys, 'version_info', (3, 12, 0))
     def test_incomplete_verified_worker_is_neither_ready_nor_reused(self):
         site = self.files(self.home)
         (self.root / '.highlight-verified').touch()
@@ -281,14 +285,15 @@ class Recovery(unittest.TestCase):
         self.install.side_effect = self.real_isolated
         with redirect_stderr(io.StringIO()) as error:
             self.assertEqual(boot.main(['--repair', '--offline']), 1)
-        self.assertIn('校验', error.getvalue())
+        self.assertIn('CPython 3.12' if boot.needs_worker_python() else '校验', error.getvalue())
         self.assertNotIn(str(self.home), error.getvalue())
         self.assertEqual(wheel.read_bytes(), b'corrupt')
         self.assertFalse(boot.ai_busy())
         self.assertFalse(self.slot.exists())
         self.assertFalse(self.receipt.exists())
         self.install.side_effect = self.child
-        self.assertEqual(boot.main(['--repair']), 0)
+        with patch.object(sys, 'version_info', (3, 12, 0)):
+            self.assertEqual(boot.main(['--repair']), 0)
         self.assertEqual(boot.ai_state(), 'ready')
         self.assertTrue((self.root / '.installing').is_file())
 

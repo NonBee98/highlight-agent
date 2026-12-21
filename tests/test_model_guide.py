@@ -46,6 +46,8 @@ class ModelGuide(unittest.TestCase):
         parsed = Links(markup)
         self.assertTrue(markup.startswith('<details id="weight_manual"'))
         self.assertIn('<summary>保存位置与手动下载</summary>', markup)
+        self.assertIn('请勿覆盖同名文件', markup)
+        self.assertNotIn('使用说明', markup)
         self.assertTrue(all('open' not in item for item in parsed.disclosures))
         self.assertFalse(parsed.tags & {'img', 'iframe', 'script', 'link', 'input', 'form'})
         for link in parsed.items:
@@ -87,7 +89,8 @@ class ModelGuide(unittest.TestCase):
         markup = guide.location('wemm', tuple(guide.NAMES), info='技术说明 <test>')
         self.assertIn(escape(str(wm._path('wemm'))), markup.split('<div class="weight-steps"', 1)[0])
         self.assertEqual([item['id'] for item in Links(markup).disclosures],
-                         ['weight_manual', 'weight_files', 'weight_others', 'weight_info'])
+                         ['weight_manual', 'weight_files', 'weight_others'])
+        self.assertEqual(markup.count('<div id="weight_info">'), 1)
         self.assertIn('技术说明 &lt;test&gt;', markup.split('id="weight_info"')[1])
         self.assertIn('下载或检查', markup)
         self.assertIn('不要运行', markup)
@@ -101,6 +104,7 @@ class ModelGuide(unittest.TestCase):
         failed = guide.location('wemm', tuple(guide.NAMES), failed=True)
         self.assertEqual(self.links(failed), links[1:])  # Official page already in the visible alert.
         self.assertNotIn('下载或检查', failed)
+        self.assertNotIn('weight_info', failed)
 
     def test_invalid_key_or_bad_root_never_becomes_a_link_or_a_path(self):
         for key in ('../../private', 'https://invalid.example', None, [], 'wemm'):

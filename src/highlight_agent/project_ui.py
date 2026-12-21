@@ -132,7 +132,7 @@ PROJECT_JS = r"""
     if (!ready) {
       pending.stable = 0;
       if (Date.now() > pending.deadline) {
-        projectField('message').textContent = '修改记录已恢复，视频还没跳到上次的位置。可以重试加载。';
+        projectField('message').textContent = '编辑记录已恢复，视频定位失败。';
         projectField('confirm').textContent = '重试加载'; projectField('confirm').disabled = !v;
       }
       return;
@@ -145,15 +145,15 @@ PROJECT_JS = r"""
 
   var operations = {save:'保存项目',open:'打开项目',edl:'导出剪辑表',video:'下载视频',monitor:'保存当前播放的视频'};
   var actionHints = {
-    prep_start:'把视频分成切片。重跑会替换当前轨的切片，不改原片。',
-    advanced_start:'AI 从当前轨选片。云端模式会发送画面。',
-    prep_cfg_btn:'设置切片长短、合并方式和要跳过的画面',
-    route_cfg_btn:'设置选片模型，决定是否自动生成成片',
-    render_btn:'合成当前轨全部切片，在新标签预览。',
-    export_btn:'保存切片时间和说明，不是视频。要 MP4 请点「下载视频」。',
-    new_edit_track:'添加一条空白剪辑轨，不改变已有切片',
-    assess_cfg_btn:'设置剪辑方式、加速设备、模型下载和切片评估',
-    model_refresh:'联网获取所选服务商的模型列表'
+    prep_start:'重跑会替换当前剪辑轨的切片',
+    advanced_start:'从当前剪辑轨选片',
+    prep_cfg_btn:'预处理设置',
+    route_cfg_btn:'高级处理设置',
+    render_btn:'在新标签预览成片',
+    export_btn:'导出剪辑表（JSON）',
+    new_edit_track:'新建剪辑轨',
+    assess_cfg_btn:'设置',
+    model_refresh:'刷新模型列表'
   };
   var extensions = {save:'.hproj',edl:'.json',video:'.mp4',monitor:'.mp4'};
   function projectField(id) { return projectDialog.querySelector('#project_' + id); }
@@ -170,10 +170,10 @@ PROJECT_JS = r"""
     projectOp.sent = Date.now();
     projectControls(projectOp, true);
     if (cmd.action === 'list' || cmd.action === 'browse') {
-      projectField('message').textContent = cmd.action === 'browse' ? '请在系统窗口中选择文件夹…' : '正在读取工作目录…';
+      projectField('message').textContent = cmd.action === 'browse' ? '请选择文件夹…' : '正在读取工作目录…';
     } else {
       projectField('cancel').disabled = cmd.action !== 'open';
-      projectField('message').textContent = ({save:'正在保存工作区与素材…',open:'正在校验项目与素材，可随时取消…',
+      projectField('message').textContent = ({save:'正在保存工作区与素材…',open:'正在校验项目与素材…',
         edl:'正在导出剪辑表…',video:'正在把切片合成视频…',monitor:'正在保存视频…'})[cmd.action];
       if (cmd.action === 'video') { projectOp.rendering = true; beginProcessing(cmd.task_id); }
     }
@@ -233,7 +233,7 @@ PROJECT_JS = r"""
       var action = job.action, input = projectField('name'), name = input.value.trim();
       if (action === 'open') name = projectField('choices').value;
       if (!name || /[\\/:*?"<>|]/.test(name) || /^[.]/.test(name)) {
-        projectField('message').textContent = '请填写有效文件名，不要包含文件夹路径。'; return;
+        projectField('message').textContent = '文件名无效，请勿包含路径。'; return;
       }
       var cmd = {action:action, name:name, task_id:job.task, track_id:job.track};
       if (job.folder) cmd.folder = job.folder;
@@ -255,7 +255,7 @@ PROJECT_JS = r"""
         }
         if (!job.task) return openSelected(true);
         return showEditorDialog({title:'替换当前工作区？', detail:name, accept:'打开项目',
-          message:'打开此项目将替换当前工作区，未保存的修改会丢失。'}, openSelected);
+          message:'未保存的修改会丢失。'}, openSelected);
       }
       if (action === 'video' || action === 'edl') cmd.bounds = job.bounds;
       if (action !== 'save') { sendCommand(cmd); return; }
@@ -335,9 +335,9 @@ PROJECT_JS = r"""
       if (elapsed > 30000) {
         projectField('cancel').disabled = commit;
         projectField('message').textContent = commit ? '正在打开项目，请勿关闭页面。' :
-          job.pending === 'browse' ? '请查看系统文件夹选择窗口，选好后确认或取消。' :
+          job.pending === 'browse' ? '请在系统窗口中选择文件夹。' :
           job.pending === 'list' ? '仍在读取工作目录，可取消后重试。' :
-          job.action === 'open' ? '仍在读取项目，可取消并保留当前工作区。' : '操作未结束。关闭窗口不会取消后台任务。';
+          job.action === 'open' ? '仍在读取项目，可取消。' : '关闭窗口不会取消后台任务。';
       }
       return;
     }
@@ -385,13 +385,13 @@ PROJECT_JS = r"""
         var selectBox = projectField('choices');
         selectBox.replaceChildren();
         data.names.forEach(function (name) { selectBox.add(new Option(name,name)); });
-        projectField('message').textContent = data.names.length ? '' : '此文件夹中没有已保存的项目，请更改位置。';
+        projectField('message').textContent = data.names.length ? '' : '未找到项目，请更改位置。';
         if (data.names.length) { selectBox.selectedIndex = 0; selectBox.focus(); }
       } else {
-        projectField('message').textContent = job.action === 'save' ? '同名另存新版本。移动项目时请带上 project_media 文件夹。' :
-          job.action === 'monitor' ? '保存当前播放的视频，不合并切片。' :
-          job.action === 'edl' ? '只保存 ' + job.bounds.length + ' 段的时间和说明，不是视频。要 MP4 请点「下载视频」。' :
-          '将当前轨道的 ' + job.bounds.length + ' 个切片合成 MP4，不改原片。';
+        projectField('message').textContent = job.action === 'save' ? '同名另存。迁移时请带上 project_media 文件夹。' :
+          job.action === 'monitor' ? '不合并切片。' :
+          job.action === 'edl' ? job.bounds.length + ' 段 · JSON，不含视频' :
+          '当前轨 ' + job.bounds.length + ' 段 · 合成 MP4';
       }
       return;
     }

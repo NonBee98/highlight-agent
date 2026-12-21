@@ -118,17 +118,19 @@ class SparseUITest(unittest.TestCase):
         events = self.events()
         self.update.assert_called_once()
         self.assertEqual(self.update.call_args.args[0][0]['seg_ids'], [1])
-        text = '实际比较 4 对，同事件候选共 7 对，不含补片检查'
+        text = '主片比较：4/7 对（不含补片）'
         self.assertIn(text, events[-1]['log'])
         self.assertTrue(any(text in e.get('log', '') for e in events[:-1]))
         self.assertNotIn('模型自报', events[-1]['log'])
+        self.assertIn('入选：#1', events[-1]['log'])
+        self.assertNotRegex(events[-1]['log'], '检查切片后|补充建议|点「下载视频」')
 
     def test_bad_ranking_cannot_log_counts_or_commit(self):
         self.result['anchors'][1]['duels'].clear()
         events = self.events()
         self.update.assert_not_called()
         self.assertIn('校验不符', events[-1]['log'])
-        self.assertNotIn('实际比较', events[-1]['log'])
+        self.assertNotIn('主片比较', events[-1]['log'])
 
     def test_unresolved_after_extra_comparisons_keeps_track(self):
         from highlight_agent.agent.scene_anchor import compare_groups
@@ -145,18 +147,19 @@ class SparseUITest(unittest.TestCase):
         self.result.update(anchors=anchors, edl=[], warnings=session.warnings)
         events = self.events()
         self.update.assert_not_called()
-        self.assertIn('实际比较 7 对', events[-1]['log'])
+        self.assertIn('主片比较：7/7 对（不含补片）', events[-1]['log'])
         self.assertIn('需人工复核', events[-1]['log'])
         self.assertIn('已保留原轨道', events[-1]['log'])
 
-    def test_only_wemm_shows_sparse_help(self):
+    def test_no_ranking_tutorial_in_route_settings(self):
         with patch.object(self.ui, 'SCENE_LAB', True):
             for native in (False, True):
                 with self.subTest(native=native), patch.object(self.ui, '_NATIVE_DESKTOP', native):
-                    text = self.ui._route_state('f')['description']
-                    for term in ('按需双向比选', '补比', '跳过', '补片', '审核通过'):
-                        self.assertIn(term, text)
-                    if not native:
-                        self.assertIn('后台预读', text)
+                    view = self.ui._route_state('f')
+                    self.assertEqual(view['summary'], '')
+                    self.assertNotIn('description', view)
+                    self.assertNotRegex(str(view), '双向比选|补比|跳过|补片|审核通过|后台预读')
             for key in ('d', 'e'):
-                self.assertNotIn('双向比选', self.ui._route_state(key)['description'])
+                view = self.ui._route_state(key)
+                self.assertNotIn('description', view)
+                self.assertEqual(view['summary'], '向云端发送部分画面和文字，可能收费。')

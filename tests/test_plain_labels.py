@@ -4,6 +4,7 @@ from importlib import util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -56,7 +57,7 @@ class PlainLabels(unittest.TestCase):
                 update = ui._btns_upd(before)[key]
                 self.assertEqual((update['value'], update['interactive']), (button.value, enabled))
         out = ui.on_export_edl(state)
-        self.assertIn('不是视频', json.loads(out['file_notice'])['message'])
+        self.assertEqual(json.loads(out['file_notice'])['message'], '剪辑表已生成：sample.json（不含视频）')
         edl = json.loads(out['edl_out'])
         self.assertEqual(edl['track'], '测试轨')
         self.assertEqual(edl['clips'][0]['description'], '第一个切片')
@@ -68,26 +69,36 @@ class PlainLabels(unittest.TestCase):
         self.assertTrue(frames[0]['render_btn']['value'].startswith('⏳'))
         self.assertEqual(frames[-1]['render_btn']['value'], '生成成片')
         self.assertEqual(ui._cur_task(frames[-2]['tl_state'])['name'], '成片')
+        self.assertEqual(frames[-2]['clip_info']['value'], ui.clip_info.value)
         self.assertEqual(task['video_path'], 'sample.mp4')
 
-    def test_setting_effects_local_download_and_cloud_disclosure(self):
+    def test_setting_effects_and_contextual_cloud_disclosure(self):
         ui = self.ui
-        self.assertIn('自动下载', ui.merge_encoder.info)
-        self.assertIn('提前下载', ui.merge_help.value)
-        self.assertIn('不会上传视频', ui.merge_encoder.info)
-        for model in ('MobileNet', 'ViCLIP'):
-            self.assertIn(model, ui.merge_help.value)
-        self.assertNotIn('余弦', ui.merge_threshold.label)
-        self.assertIn('更多', ui.scene_th.info)
-        self.assertIn('更少', ui.smart_th.info)
-        for control in (ui.max_clip_d, ui.prep_target_clips, ui.merge_threshold, ui.repeat_strength, ui.motion_sensitivity):
-            self.assertIn('0', control.info)
-        self.assertIn('生成成片', ui.auto.info)
-        self.assertIn('替换', ui.advanced_overwrite_track.info)
-        self.assertIn('自动', ui.accel_device.info)
-        self.assertIn('处理器', ui.device_ui._status('cpu', {}, False))
-        self.assertIn('不上传', ui.assess_mode.info)
-        self.assertIn('云端', ui.assess_mode.info)
+        self.assertEqual(ui.merge_encoder.choices, [('极速 · MobileNet', 'mobilenet'),
+                                                    ('精细 · ViCLIP', 'viclip'), ('不合并', 'none')])
+        self.assertEqual(ui.merge_threshold.label, '合并相似度')
+        self.assertEqual((ui.scene_th.label, ui.smart_th.label), ('画面变化敏感度', '镜头切分要求'))
+        for control in (ui.scene_th, ui.smart_th, ui.min_clip_d, ui.merge_encoder, ui.black_th, ui.freeze_d,
+                        ui.blur_th, ui.accel_device, ui.assess_mode, ui.wemm_batch):
+            self.assertIsNone(control.info, control.elem_id)
+        for control in (ui.min_clip_d, ui.max_clip_d, ui.freeze_d, ui.interval, ui.target_duration):
+            self.assertIn('（秒）', control.label)
+        self.assertEqual(ui.max_clip_d.label, '每段最长（秒）· 0 不限')
+        self.assertIsNone(ui.max_clip_d.info)
+        for control, rule in [(ui.prep_target_clips, '0 按相似度合并'),
+                              (ui.merge_threshold, '0 最宽松'), (ui.repeat_strength, '0 关闭'),
+                              (ui.motion_sensitivity, '0 仍筛选'), (ui.interval, '0 自动')]:
+            self.assertEqual(control.info, rule)
+        self.assertEqual(ui.auto.label, '选片后自动生成成片')
+        self.assertIsNone(ui.auto.info)
+        for box in (ui.general_overwrite_track, ui.advanced_overwrite_track):
+            self.assertEqual(box.label, '高级处理替换当前轨全部切片')
+            self.assertIsNone(box.info)
+        self.assertEqual(ui.undo_limit.info, '调低会清除较早记录。')
+        self.assertEqual(ui.assess_model.info, '向云端发送部分画面，可能收费。')
+        self.assertFalse(ui.assess_model.visible)
+        for mode in ('cloud', 'local'):
+            self.assertIs(ui._assess_visibility(mode)[ui.assess_model]['visible'], mode == 'cloud')
         for old, key in [('LLM Agent', 'd'), ('运动增强 Agent', 'e'), ('本地小模型', 'f')]:
             title, = [title for title, value in ui.route.choices if value == old]
             self.assertEqual(ui.ROUTE_KEY[title], key)
@@ -95,16 +106,11 @@ class PlainLabels(unittest.TestCase):
             self.assertEqual(view['label'], old)
             self.assertEqual(view['cloud'], key != 'f')
             desc = view['summary']
-            self.assertEqual(ui._route_visibility(view)[ui.route_summary]['value'], desc)
-            self.assertIn('当前剪辑轨', desc)
-            self.assertIn('不改原片', desc)
-            self.assertNotIn('请先', desc)
-            if key == 'f':
-                self.assertIn('自动下载', desc)
-                self.assertIn('不上传', desc)
-            else:
-                self.assertIn('联网发送', desc)
-                self.assertIn('收费', desc)
+            update = ui._route_visibility(view)
+            self.assertEqual(update[ui.route_summary]['value'], desc)
+            self.assertIs(update[ui.route_summary]['visible'], key != 'f')
+            self.assertIs(update[ui.route_details]['visible'], key == 'f')
+            self.assertEqual(desc, '' if key == 'f' else '向云端发送部分画面和文字，可能收费。')
 
     def test_technical_options_collapsed_but_privacy_and_overwrite_visible(self):
         ui = self.ui
@@ -115,23 +121,82 @@ class PlainLabels(unittest.TestCase):
                 parent = parent.parent
             return parent
 
-        for accordion, controls in [(ui.merge_options, [ui.merge_help, ui.prep_target_clips, ui.merge_threshold]),
-                                    (ui.route_details, [ui.route_desc, ui.wemm_batch])]:
+        for accordion, controls in [(ui.merge_options, [ui.prep_target_clips, ui.merge_threshold]),
+                                    (ui.route_details, [ui.wemm_batch])]:
             self.assertIs(accordion.open, False)
             self.assertTrue(all(fold(c) is accordion for c in controls))
-        if ui._NATIVE_DESKTOP:
-            self.assertIs(ui.device_help.open, False)
+        self.assertFalse(hasattr(ui, 'device_help'))
+        self.assertFalse(hasattr(ui, 'merge_help'))
+        self.assertEqual([c.label for c in ui.app.blocks.values() if isinstance(c, ui.gr.Accordion)
+                          and 'quality-filters' in c.elem_classes], ['合并数量与相似度', '质量筛选', '性能'])
         for control in (ui.prep_desc, ui.merge_encoder, ui.route_summary, ui.advanced_overwrite_track,
-                        ui.auto, ui.assess_mode, ui.accel_device, ui.accel_status):
+                        ui.auto, ui.assess_mode, ui.assess_model, ui.accel_device, ui.accel_status):
             self.assertIsNone(fold(control))
         self.assertIn('替换', ui.prep_desc.value)
-        self.assertIn('BF16', ui.wemm_batch.info)
+        self.assertIsNone(ui.wemm_batch.info)
         for action in ('_select_route', '_restore_route'):
             self.assertIn(ui.route_summary, self.events[action].outputs)
         for key in ('f', 'd', 'e'):
             notice = ui._route_state(key)['summary']
             self.assertNotRegex(notice, 'BF16|双向比选|预读')
-            self.assertLessEqual(len(notice), 45)
+            self.assertLessEqual(len(notice), 22)
+
+    def test_device_status_reports_exceptions_not_instructions(self):
+        status = self.ui.device_ui._status
+        for portable in (False, True):
+            self.assertEqual(status('cpu', {}, portable), '')
+            self.assertEqual(status('auto', {'card': 'cuda'}, portable), '')
+            self.assertIn('使用 CPU', status('auto', {}, portable))
+            self.assertIn('重新检测', status('removed', {}, portable))
+            self.assertIn('不自动换卡', status('card', {'card': 'cuda'}, portable))
+        self.assertIn('本地 AI 使用 CPU', status('auto', {'card': 'qsv'}, False))
+        self.assertIn('仅加速视频', status('card', {'card': 'qsv'}, False))
+
+    def test_empty_state_and_icon_names(self):
+        ui = self.ui
+        self.assertEqual(ui.log_all.placeholder, '暂无记录')
+        self.assertEqual(ui.clip_info.value, ui._clip_info_reset()['value'])
+        with patch.object(ui, '_discard_wemm'):
+            reset, = ui.on_video_change(None, None, None, 'f', ui.WEMM)
+        self.assertEqual(reset[ui.clip_info]['value'], ui.clip_info.value)
+        for button in (ui.p_run, ui.start_btn, ui.render_btn, ui.export_btn, ui.assess_cfg_btn):
+            self.assertEqual(reset[button]['value'], button.value)
+        self.assertEqual(re.sub('<[^>]+>', '', ui.clip_info.value), '片段信息未选中切片')
+        self.assertIn('0 段', ui.GALLERY_HTML)
+        self.assertNotRegex(ui.NLE_CSS, '当前轨道暂无切片|上传视频后可预览')
+        self.assertEqual(ui.scene_ui.PREP_REQUIRED, '请选择有切片的剪辑轨。')
+        self.assertIn('未保存的修改会丢失', ui.NLE_JS)
+        self.assertIn('仅覆盖区间内的部分', ui.NLE_JS)
+        self.assertNotIn('点击切换', ui.NLE_JS)
+        self.assertNotIn('拖动或用方向键调整', ui.NLE_JS)
+        controls = re.findall(r'<button [^>]+>', ui._tl_toolbar() + ui.TRANSPORT_HTML)
+        self.assertEqual(len(controls), 16)
+        for control in controls:
+            self.assertRegex(control, r"aria-label='[^']+'")
+            self.assertRegex(control, r"title='[^'。；，]{1,16}'")
+        close_buttons = [c for c in ui.app.blocks.values() if 'pop-close' in (getattr(c, 'elem_classes', None) or [])]
+        self.assertEqual(len(close_buttons), 5)
+        for button in close_buttons:
+            self.assertEqual(button.value, '关闭')
+            self.assertTrue(button.icon)
+
+    @unittest.skipUnless(shutil.which('node'), 'requires Node.js')
+    def test_speed_hint_matches_restored_rate_and_accessible_name(self):
+        js = self.ui.NLE_JS
+        self.assertIn('setSpeedLabel(b, next)', js)
+        self.assertIn('setSpeedLabel(sb, window.NLE.rate)', js)
+        render = js[js.index('function setSpeedLabel('):js.index('function injectTc(')]
+        script = render + '''
+        const button = {setAttribute(key, text) {this[key] = text;}};
+        const labels = [2,3,1].map(rate => {
+            setSpeedLabel(button, rate);
+            return [button.textContent, button.title, button['aria-label']];
+        });
+        process.stdout.write(JSON.stringify(labels));
+        '''
+        proc = subprocess.run(['node', '-'], input=script, capture_output=True, timeout=10,
+                              text=True, encoding='utf-8', check=True)
+        self.assertEqual(json.loads(proc.stdout), [[f'{n}×', f'播放速度 {n}×', f'播放速度 {n}×'] for n in (2, 3, 1)])
 
     def test_failed_download_has_one_manual_path_not_a_runtime_or_cancel_hint(self):
         from highlight_agent import model_fetch
@@ -160,9 +225,11 @@ class PlainLabels(unittest.TestCase):
     def test_export_dialog_and_actual_tooltips(self):
         from highlight_agent.project_ui import PROJECT_JS
         ui = self.ui
-        self.assertIn("data-act='add' title='在当前播放位置", ui._tl_toolbar())
-        self.assertIn('不改原片', ui._tl_toolbar())
-        self.assertIn('不是视频', PROJECT_JS)
+        self.assertIn("data-act='add' title='在播放头添加切片'", ui._tl_toolbar())
+        self.assertIn("data-act='del' title='删除所选切片'", ui._tl_toolbar())
+        self.assertIn('JSON，不含视频', PROJECT_JS)
+        self.assertIn('段 · 合成 MP4', PROJECT_JS)
+        self.assertIn('不合并切片', PROJECT_JS)
         self.assertIn('导出剪辑表', PROJECT_JS)
         # 直接执行项目提示轮询，不启动页面或改写任何项目。
         script = r'''
@@ -181,8 +248,12 @@ class PlainLabels(unittest.TestCase):
         buttons = json.loads(proc.stdout)
         self.assertTrue(all(b.get('title') for b in buttons.values()))
         self.assertIn('新标签', buttons['render_btn']['title'])
-        self.assertIn('不是视频', buttons['export_btn']['title'])
-        self.assertIn('下载视频', buttons['export_btn']['title'])
+        self.assertEqual(buttons['export_btn']['title'], '导出剪辑表（JSON）')
+        self.assertEqual(buttons['prep_start']['title'], '重跑会替换当前剪辑轨的切片')
+        self.assertEqual(buttons['advanced_start']['title'], '从当前剪辑轨选片')
+        for button in buttons.values():
+            self.assertLessEqual(len(button['title']), 14)
+            self.assertNotRegex(button['title'], '。|，|；|请|点击')
 
 
 if __name__ == '__main__':

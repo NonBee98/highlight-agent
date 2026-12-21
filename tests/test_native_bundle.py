@@ -64,7 +64,7 @@ class NativeLock(unittest.TestCase):
                         self.assertEqual(env['MAMBA_ROOT_PREFIX'], str(tmp / 'mamba'))
 
 
-@unittest.skipUnless(os.name == 'posix' and sys.version_info[:2] == (3, 12), 'POSIX path simulation')
+@unittest.skipUnless(os.name == 'posix' and sys.version_info[:2] >= (3, 12), 'POSIX path simulation')
 class IntelInstaller(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / '我的 Library'

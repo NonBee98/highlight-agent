@@ -13,8 +13,8 @@ from unittest.mock import patch
 from highlight_agent import bootstrap as boot
 
 
-@unittest.skipUnless(sys.platform in ('linux', 'darwin') and sys.version_info[:2] == (3, 12),
-                     'CPython 3.12 on Linux or Intel Mac')
+@unittest.skipUnless(sys.platform in ('linux', 'darwin') and sys.version_info[:2] >= (3, 12),
+                     'CPython 3.12+ on Linux or Intel Mac')
 class Bootstrap(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -30,6 +30,7 @@ class Bootstrap(unittest.TestCase):
         self.enterContext(patch.object(boot, '_download', side_effect=AssertionError('network')))
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux-only managed environments')
+    @patch.object(sys, 'version_info', (3, 12, 0))
     def test_ai_gates_and_lock(self):
         self.assertTrue(boot.can_install_ai())
         for system in ('darwin', 'win32'):
@@ -54,6 +55,7 @@ class Bootstrap(unittest.TestCase):
     def test_gui_requires_local_click_and_preserves_weight_cancel(self):
         import gradio as gr
         from highlight_agent import weight_ui as ui
+        self.enterContext(patch.object(boot, 'needs_worker_python', lambda: False))
         with gr.Blocks(analytics_enabled=False) as panel:
             ui.panel(lambda request: request.local)
         callbacks = {f.name: f.fn for f in panel.fns.values()}
@@ -97,11 +99,15 @@ class Bootstrap(unittest.TestCase):
         with boot._venv(root, env) as python:
             self.assertIsNone(boot.transnet_python())
             site = root / 'lib/python3.12/site-packages'
+            site.mkdir(parents=True, exist_ok=True)  # Inert 3.12 worker tree, not the editor's site.
             for name in ('torch', 'transnetv2_pytorch', 'ffmpeg', 'numpy', 'tqdm'):
                 (site / (name + '.py')).write_text('raise AssertionError("no imports")\n')
             (root / '.installing').touch()
             self.assertIsNone(boot.transnet_python())
             (root / '.installing').unlink()
+            if boot.needs_worker_python():
+                self.assertIsNone(boot.transnet_python())  # No verified worker pair.
+            self.enterContext(patch.object(sys, 'version_info', (3, 12, 0)))
             self.assertEqual(boot.transnet_python(), python)
             with patch.object(subprocess, 'Popen', side_effect=InterruptedError) as launch:
                 with self.assertRaises(InterruptedError):
@@ -158,7 +164,7 @@ class Bootstrap(unittest.TestCase):
         self.assertEqual(env['PIP_CONFIG_FILE'], os.devnull)
         with patch.object(boot.subprocess, 'run', side_effect=AssertionError('driver')):
             self.assertFalse(boot._cuda(env))
-        with self.assertRaises(FileNotFoundError):
+        with patch.object(os, 'confstr', return_value='glibc 2.39', create=True), self.assertRaises(FileNotFoundError):
             boot._wheels(self.cache, 'linux', True, editor=True)
         self.assertEqual(list(self.cache.iterdir()), [])
 
@@ -197,6 +203,11 @@ class Bootstrap(unittest.TestCase):
     @unittest.skipUnless(sys.platform == 'linux', 'Linux-only AI dependency manager')
     def test_installed_ai_uses_new_environments_and_rolls_back_both(self):
         from highlight_agent import ai_bundle
+        if boot.needs_worker_python():
+            with self.assertRaisesRegex(boot.InstallError, 'CPython 3.12'):
+                boot.install_ai(offline=True, bundle=self.cache)
+            self.assertFalse(self.home.exists())
+            return
         pip = self.cache / 'pip.whl'
         with patch.object(boot, '_wheels', return_value=(pip, [])) as wheels, \
              patch.object(ai_bundle, 'prepare', return_value='cpu') as prepare, \

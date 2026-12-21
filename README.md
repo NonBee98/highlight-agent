@@ -4,33 +4,25 @@
 
 [安装与升级](docs/install.md) · [时间轴操作](docs/editing.md) · [命令行](docs/cli.md)
 
-## 安装
+## 一键安装或更新
 
-需要 64 位 Python 3.12。支持 Windows x64、Linux x86-64 和 Intel Mac，Mac 需要 macOS 13 或更高版本。
-
-在解压后的源码目录运行：
+使用 64 位 Python 3.12 或更高版本。无需 Git，也不用手动下载源码。更新前保存项目、关闭编辑器，在原 Python 环境运行同一条命令：
 
 ```sh
-python install.py
+python -m pip install --upgrade --only-binary=:all: https://github.com/NonBee98/highlight-agent/archive/refs/heads/main.zip
 ```
 
-安装器会新建 `.venv`，装好编辑器、FFmpeg 和独立的 PyTorch 环境。有兼容的 NVIDIA 显卡时用 CUDA，否则用 CPU。模型文件等用到时再下载。
-
-| 系统 | 启动命令 |
-| --- | --- |
-| Windows PowerShell | `.\.venv\Scripts\highlight-agent.exe` |
-| Linux、Intel Mac | `.venv/bin/highlight-agent` |
-
-打开 <http://127.0.0.1:7860/>，拖入一段视频。选「按场景变换切」，点「开始预处理」。检查时间轴上的剪点，删掉不需要的片段，点「下载视频」。要让模型先挑一遍，选中剪辑轨再点「开始运行」。
-
-已有 Python 环境时也可以直接用 pip。手动剪辑只需第一行，使用本地模型再执行第二行。
+启动编辑器：
 
 ```sh
-python -m pip install --only-binary=:all: .
-python -m highlight_agent.bootstrap --auto
+highlight-agent
 ```
 
-- 保留所有剪点：在「预处理」把「合并相邻切片」设为「不合并」。
+支持 Windows x64、Linux x86-64 和 Intel Mac，macOS 需 13 或更新版本。pip 会安装编辑器和 FFmpeg。[本地 AI 运行库](docs/install.md#pytorch-和显卡)单独安装。
+
+打开 <http://127.0.0.1:7860/>，拖入一段视频。选「按场景变换切」，没有安装 AI 时把「合并相邻切片」设为「不合并」，点「开始预处理」。检查剪点，删掉不需要的片段，点「下载视频」。
+
+- 用本地模型挑选片段：先[准备 AI 环境](docs/install.md#pytorch-和显卡)，选中剪辑轨再点「开始运行」。
 - 在线选片：在「高级处理」选择云端方式，选服务商，填 API Key 并按回车。默认使用本地 WeMM。
 - 只评一段：在「通用 → 右键切片评估」选模型，再右键点切片，选「AI 评估」。
 

@@ -1,5 +1,5 @@
 """Device install policy with inert workers. No model, driver or package execution."""
-from contextlib import contextmanager, nullcontext, redirect_stderr
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import io
 import os
 from pathlib import Path
@@ -66,7 +66,7 @@ class DeviceInstall(unittest.TestCase):
     def test_default_local_check_and_settings_button(self):
         from highlight_agent import weight_ui
         import gradio as gr
-        with patch.object(boot, 'install_ai') as install:
+        with patch.object(boot, 'needs_worker_python', lambda: False), patch.object(boot, 'install_ai') as install:
             setup.start()
             phase, text = setup.snapshot()
             self.assertEqual(phase, 'skipped')
@@ -127,6 +127,7 @@ class DeviceInstall(unittest.TestCase):
         boot._isolated.assert_not_called()
 
     @unittest.skipUnless(sys.platform == 'win32', 'native Windows lock and paths')
+    @patch.object(sys, 'version_info', (3, 12, 0))
     def test_second_editor_explicit_mode_reuses_only_matching_verified_worker(self):
         for mode, tag, other in (('cpu', 'cpu', 'cuda'), ('cuda', 'cu128', 'cpu')):
             home = self.home / tag
@@ -153,6 +154,7 @@ class DeviceInstall(unittest.TestCase):
         boot._isolated.assert_not_called()
 
     @unittest.skipUnless(sys.platform == 'win32', 'native Windows lock and paths')
+    @patch.object(sys, 'version_info', (3, 12, 0))
     def test_clean_auto_picks_locked_wheels_and_repeat_does_not_reinstall(self):
         for gpu, tag in ((True, 'cu128'), (False, 'cpu')):
             home = self.home / tag
@@ -176,6 +178,7 @@ class DeviceInstall(unittest.TestCase):
                     boot.install_ai('auto')
 
     @unittest.skipUnless(sys.platform == 'win32', 'Windows isolated child launch contract')
+    @patch.object(boot, 'needs_worker_python', lambda: False)
     def test_cpu_upgrade_commits_after_child_and_both_clients_use_it(self):
         old = self.worker(self.home)
         cache = self.home / 'local wheels'
@@ -224,6 +227,7 @@ class DeviceInstall(unittest.TestCase):
 
     real_isolated = staticmethod(boot._isolated)
 
+    @patch.object(sys, 'version_info', (3, 12, 0))
     def test_upgrade_failure_or_wrong_build_cannot_publish(self):
         if sys.platform == 'darwin':
             self.skipTest('no CUDA on macOS')
@@ -254,6 +258,7 @@ class DeviceInstall(unittest.TestCase):
                 if failure == 'foreign-marker':
                     self.assertEqual((home / '.ai-cuda-ready').read_bytes(), b'foreign')
 
+    @patch.object(sys, 'version_info', (3, 12, 0))
     def test_install_lock_unsafe_cache_and_preexisting_slot(self):
         old = self.worker(self.home)
         with native._install_lock(self.home):
@@ -317,6 +322,80 @@ class DeviceInstall(unittest.TestCase):
         self.cuda.assert_not_called()
         boot._isolated.assert_not_called()
 
+    @patch.object(sys, 'version_info', (3, 14, 0))
+    def test_new_editor_reuses_verified_windows_or_linux_worker_only(self):
+        for system in (['linux', 'win32'] if os.name == 'nt' else ['linux']):
+            with self.subTest(system=system), self.source(system) as (home, source):
+                for flag in ('--cpu', '--cuda', '--auto', '--repair'):
+                    with redirect_stderr(io.StringIO()) as err:
+                        self.assertEqual(boot.main([flag]), 1)
+                    self.assertIn('CPython 3.12', err.getvalue())
+                exe = self.worker(home)
+                self.assertEqual(boot.ai_state(), 'ready')
+                self.assertEqual(boot.main(['--cpu']), 0)
+                self.assertEqual(boot.main(['--repair']), 0)
+                self.assertEqual(boot.main(['--auto']), 0)
+                self.assertEqual(boot.main(['--cuda']), 1)
+                if system == 'linux':
+                    self.assertEqual(boot.main([], source=source), 0)
+                    self.assertEqual(boot.transnet_python(), home / '.venv-transnet/bin/python')
+                (exe.parents[1] / '.highlight-verified').unlink()
+                self.assertEqual(boot.main(['--repair']), 1)
+                self.assertEqual(boot.main(['--auto']), 1)
+                self.assertEqual(exe.read_bytes(), b'inert')
+                self.assertFalse((home / '.ai-repair').exists())
+        self.cuda.assert_not_called()
+        boot._isolated.assert_not_called()
+
+    @patch.object(sys, 'version_info', (3, 13, 0))
+    def test_new_source_linux_editor_only_but_intel_conda_still_installs(self):
+        with self.source('linux') as (home, source), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(boot.main([], source=source), 0)
+            self.assertIn('仅安装了编辑器', out.getvalue())
+            self.assertIn('3.12', out.getvalue())
+            self.assertNotIn('已就绪', out.getvalue())
+            self.assertIn('highlight-agent', out.getvalue())
+            for flag in ('--cpu', '--cuda'):
+                self.assertEqual(boot.main([flag], source=source), 1)
+            self.assertFalse((home / '.venv-wemm').exists())
+            boot._isolated.assert_not_called()
+        with self.source('darwin') as (home, source), patch.object(boot, '_isolated', return_value='cpu') as child:
+            self.assertEqual(boot.main([], source=source), 0)
+            child.assert_called_once()
+            self.assertEqual(child.call_args.args[0], 'auto')
+        self.cuda.assert_not_called()
+
+    def test_cross_abi_linux_links_must_match_each_other_and_both_creator_records(self):
+        with self.source('linux') as (home, source), patch.object(sys, 'version_info', (3, 15, 0)):
+            self.worker(home)
+            creator = home / 'python3.12'
+            creator.write_bytes(b'inert')
+            creator.chmod(0o700)
+            cfg = f'home = {home}\nversion = 3.12.10\nexecutable = {creator}\n'
+            for root in (home / '.venv-wemm', home / '.venv-transnet'):
+                python = root / 'bin/python'
+                python.unlink()
+                if os.name == 'nt':  # No symlink privilege needed in the Windows harness.
+                    os.link(creator, python)
+                else:
+                    python.symlink_to(creator)
+                (root / 'pyvenv.cfg').write_text(cfg, encoding='utf-8')
+            if os.name == 'nt':
+                self.enterContext(patch.object(Path, 'is_symlink', lambda p: p.name == 'python'))
+            os.environ['HIGHLIGHT_RUNTIME_ROOT'] = str(home)
+            self.assertEqual(boot.ai_state(), 'ready')
+            self.assertEqual(boot.transnet_python(), python)
+            (root / 'pyvenv.cfg').write_text(cfg.replace('3.12.10', '3.13.1'), encoding='utf-8')
+            self.assertEqual(boot.ai_state(), 'incomplete')
+            self.assertIsNone(boot.transnet_python())
+            (root / 'pyvenv.cfg').write_text(cfg, encoding='utf-8')
+            python.unlink()
+            python.write_bytes(b'changed')
+            python.chmod(0o700)
+            self.assertEqual(boot.ai_state(), 'incomplete')
+            self.assertIsNone(boot.transnet_python())
+            boot._isolated.assert_not_called()
+
     def test_source_full_install_cannot_report_success_for_blocked_workers(self):
         for system in ('linux', 'darwin'):
             with self.subTest(system=system), self.source(system) as (home, source):
@@ -346,6 +425,7 @@ class DeviceInstall(unittest.TestCase):
         boot._isolated.assert_not_called()
         self.cuda.assert_not_called()
 
+    @patch.object(sys, 'version_info', (3, 12, 0))
     def test_source_offline_needs_ai_except_mac_editor_bundle_preparation(self):
         for system in ('linux', 'darwin'):
             with self.subTest(system=system), self.source(system) as (home, source), \
@@ -363,6 +443,7 @@ class DeviceInstall(unittest.TestCase):
                 self.assertEqual(child.call_args.args[:3], ('auto', True, home / 'offline'))
                 self.assertFalse((home / '.venv-wemm').exists())
 
+    @patch.object(sys, 'version_info', (3, 12, 0))
     def test_linux_auto_without_explicit_runtime_root(self):
         with self.source('linux') as (home, source):
             original = self.worker(home)
@@ -398,6 +479,7 @@ class DeviceInstall(unittest.TestCase):
             self.assertEqual(boot.main([], source=source), 0)
             self.assertEqual(os.environ['HIGHLIGHT_RUNTIME_ROOT'], str(home))
 
+    @patch.object(sys, 'version_info', (3, 12, 0))
     def test_linux_pair_selected_together_and_incomplete_pair_falls_back(self):
         with patch.object(sys, 'platform', 'linux'), patch.object(boot, '_platform', return_value='linux'), \
                 patch.object(boot, '_safe', lambda p: p), patch.object(native, 'private_dir'), \

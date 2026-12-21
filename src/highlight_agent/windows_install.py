@@ -20,7 +20,7 @@ from .paths import data_root
 
 
 # No recursive discovery, including inside the two Python packages.
-_PACKAGE = '''__init__ __main__ ai_bundle app bootstrap clip_gallery desktop_layout editor_dialog
+_PACKAGE = '''__init__ __main__ ai_bundle app bootstrap clip_gallery desktop_layout editor_dialog editor_wheels
 entrypoints frame_tools highlight_cli manual_physics media_tools mobile_restore model_fetch
 model_guide native_bundle native_bundle_lock nle_assets paths project_folder project_ui runtime_setup
 scene_ui ui_scale weight_manager weight_ui weight_win win_media windows_install workspace_split'''
@@ -62,7 +62,8 @@ _REQUIREMENT = re.compile(
     rf'(?:=={_VERSION}|>={_VERSION},<{_VERSION})'
 )
 _MARKERS = {
-    'sys_platform == "darwin" and platform_machine == "x86_64"',
+    'sys_platform == "darwin" and platform_machine == "x86_64" and python_version < "3.14"',
+    'sys_platform == "darwin" and platform_machine == "x86_64" and python_version >= "3.14"',
     'sys_platform != "darwin" or platform_machine != "x86_64"',
 }
 
@@ -83,10 +84,17 @@ def _check_lock(text):
     for line in text.splitlines():
         if not line or line.startswith('#'):
             continue
-        match = re.fullmatch(rf'([a-z0-9]+(?:-[a-z0-9]+)*)=={_VERSION} --hash=sha256:[0-9a-f]{{64}}', line)
-        if not match or match[1] in seen:
+        pin, sep, hashes = line.partition(' --hash=sha256:')
+        name, _, version = pin.partition('==')
+        if (not sep or not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', name) or name in seen
+                or not re.fullmatch(r'[0-9a-f]{64}(?: --hash=sha256:[0-9a-f]{64})*', hashes)):
             raise ValueError
-        seen.add(match[1])
+        if name == 'audioop-lts':
+            if version != '0.2.2; python_version >= "3.13"':
+                raise ValueError
+        elif not re.fullmatch(_VERSION, version):
+            raise ValueError
+        seen.add(name)
     if not {'pip', 'setuptools'} <= seen:
         raise ValueError
 
@@ -174,9 +182,10 @@ def _run(python, env, *args, cwd=None, show=False):
 
 
 _IMPORT = '''
-import highlight_agent, highlight_agent.bootstrap
+import highlight_agent, highlight_agent.bootstrap, highlight_agent.editor_wheels
 site = Path(sysconfig.get_path('purelib')).resolve() / 'highlight_agent'
-for module, name in [(highlight_agent, '__init__.py'), (highlight_agent.bootstrap, 'bootstrap.py')]:
+for module, name in [(highlight_agent, '__init__.py'), (highlight_agent.bootstrap, 'bootstrap.py'),
+                     (highlight_agent.editor_wheels, 'editor_wheels.py')]:
     if Path(module.__file__).resolve(strict=True) != site / name:
         sys.exit(1)
 '''
@@ -206,7 +215,8 @@ def _editor(source, target, pins, tmp, env, cache, offline):
     win_media._folder(pins, python.parent)
     win_media._reader(pins, python)
     win_media._reader(pins, target / 'pyvenv.cfg')
-    _run(python, env, '-c', native._PREFIX, target)
+    prefix = native._prefix(sys.version_info[:2])
+    _run(python, env, '-c', prefix, target)
     _run(python, env, '-m', 'ensurepip', '--default-pip')
 
     def pip(*args, cwd=None):
@@ -222,13 +232,15 @@ def _editor(source, target, pins, tmp, env, cache, offline):
     _check_wheel(wheel)
     pip('install', binary, *feed, '--no-deps', wheel)
     pip('check')
-    _run(python, env, '-c', native._PREFIX + _IMPORT, target)
+    _run(python, env, '-c', prefix + _IMPORT, target)
     return python
 
 
 def _install(source, args):
     if media_platform() != 'windows':
-        raise StartupError('仅支持 Windows x64 CPython 3.12。')
+        raise StartupError('仅支持 Windows x64 CPython 3.12+。')
+    if bootstrap._editor_minor() not in (12, 13, 14, 15):  # requirements-windows.lock
+        raise bootstrap.InstallError('editor-abi')
     target = _local(source) / '.venv'
     bootstrap._require_new(target)
     home = native._safe(_local(data_root()))
@@ -241,8 +253,10 @@ def _install(source, args):
     if any(p.is_relative_to(target) for p in (home, runtime, cache)):
         raise ValueError
     offline = args.offline or bootstrap.offline_requested()
-    skip = (args.mode == 'editor-only' or os.getenv('HIGHLIGHT_PORTABLE') == '1'
-            or 'HIGHLIGHT_WEMM_PYTHON' in os.environ
+    external = os.getenv('HIGHLIGHT_PORTABLE') == '1' or 'HIGHLIGHT_WEMM_PYTHON' in os.environ
+    if external and args.mode in ('cpu', 'cuda'):
+        raise bootstrap.InstallError('external')
+    skip = (args.mode == 'editor-only' or external
             or (args.mode == 'auto' and os.getenv('HIGHLIGHT_AUTO_RUNTIME') == '0'))
     with ExitStack() as stack:
         win_media.pin_directory(stack, source)
@@ -263,6 +277,8 @@ def _install(source, args):
         if skip:
             print('仅安装编辑器，未修改独立 PyTorch 运行库。')
             return 0
+        if bootstrap._editor_without_ai(args.mode):
+            return 0
         env.update(HIGHLIGHT_HOME=str(home), HIGHLIGHT_RUNTIME_ROOT=str(runtime))
         cmd = ['-m', 'highlight_agent.bootstrap', '--' + args.mode]
         if args.bundle is not None:
@@ -273,17 +289,21 @@ def _install(source, args):
         try:
             _run(python, env, *cmd, show=True)
         except (OSError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
+            if bootstrap.needs_worker_python():
+                print('独立运行库未完成，已保留编辑器。请在 CPython 3.12 环境中检查或修复运行库。', file=sys.stderr)
+                return 130 if isinstance(exc, KeyboardInterrupt) else 1
             print('独立运行库未完成，已保留可用编辑器。请在源码目录重试：',
                   r'.\.venv\Scripts\python.exe -I -m highlight_agent.bootstrap --' + args.mode,
                   '--bundle "DIR"' if args.bundle is not None else '', '--offline' if offline else '',
                   '（DIR 替换为原依赖包目录）' if args.bundle is not None else '', file=sys.stderr)
             return 130 if isinstance(exc, KeyboardInterrupt) else 1
-    print('编辑器和独立 PyTorch 运行库安装完成。')
+    print('编辑器已安装，复用已校验的独立 PyTorch 运行库。' if bootstrap.needs_worker_python()
+          else '编辑器和独立 PyTorch 运行库安装完成。')
     return 0
 
 
 def main(argv=None, *, source):
-    parser = argparse.ArgumentParser(description='Windows x64 CPython 3.12：新建 .venv 并准备独立 PyTorch，不下载权重。',
+    parser = argparse.ArgumentParser(description='Windows x64 CPython 3.12+：新建 .venv。新建独立 PyTorch 环境需要 3.12。',
                                      allow_abbrev=False)
     modes = parser.add_mutually_exclusive_group()
     for mode in ('auto', 'cpu', 'cuda', 'editor-only'):
@@ -299,7 +319,11 @@ def main(argv=None, *, source):
         return 130
     except FileExistsError:
         print('已有安装目录，未覆盖或执行。请在新解压的源码目录重试。', file=sys.stderr)
+    except bootstrap.InstallError as exc:
+        if exc.reason == 'worker-abi':
+            print('已保留编辑器，未安装 PyTorch。', file=sys.stderr)
+        print('安装停止：' + str(exc) + '。', file=sys.stderr)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError,
             StartupError, zipfile.BadZipFile):
-        print('安装停止。请检查 Windows x64 Python 3.12、本地路径、源码和依赖包后重试。', file=sys.stderr)
+        print('安装停止。请检查 Windows x64 Python 3.12+、本地路径、源码和依赖包后重试。', file=sys.stderr)
     return 1

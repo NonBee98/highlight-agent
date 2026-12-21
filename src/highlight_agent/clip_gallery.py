@@ -32,9 +32,6 @@ GALLERY_CSS = r"""
   gap: 6px; align-content: start; min-height: 0; flex: 1 1 0; overflow: hidden auto;
   overscroll-behavior: contain; overflow-anchor: none; scrollbar-width: thin; scrollbar-color: #48505a transparent;
 }
-#clip_gallery .gallery-grid:empty::before {
-  content: '当前轨道暂无切片'; grid-column: 1 / -1; padding-left: 3px; color: var(--studio-dim); font-size: 12px;
-}
 #clip_gallery button.gallery-item {
   display: block; position: relative; width: 100%; min-width: 0; min-height: auto; aspect-ratio: 16/9;
   padding: 0; margin: 0; overflow: hidden; border-radius: 6px; box-sizing: border-box; cursor: pointer;

@@ -123,6 +123,7 @@ class WindowsInstall(unittest.TestCase):
             self.assertEqual({p.name for p in (ROOT / folder).glob(pattern)}, {p.name for p in (build / folder).glob(pattern)})
         self.run_child.assert_not_called()
 
+    @patch.object(sys, 'version_info', (3, 12, 0))
     def test_online_default_checks_editor_then_waits_for_auto(self):
         self.stage()
         self.assertEqual(self.invoke(), 0, self.err.getvalue())
@@ -145,6 +146,41 @@ class WindowsInstall(unittest.TestCase):
         self.assertNotEqual(self.invoke(), 0)
         self.run_child.assert_not_called()
         self.assertEqual((self.target / 'Scripts/python.exe').read_bytes(), b'inert')
+
+    def test_new_python_uses_current_editor_prefix_not_the_worker_abi(self):
+        self.stage()
+        for minor in (13, 14, 15):
+            with self.subTest(minor=minor), patch.object(sys, 'version_info', (3, minor, 0)):
+                self.run_child.reset_mock()
+                self.assertEqual(self.invoke(), 0, self.err.getvalue())
+                commands = self.commands()
+                self.assertNotIn('highlight_agent.bootstrap', [part for c in commands for part in c])
+                self.assertIn(['-c', install.native._prefix((3, minor)), str(self.target)], commands)
+                self.assertEqual(commands[-1][1], install.native._prefix((3, minor)) + install._IMPORT)
+                self.assertIn('(3, 12)', install.native._PREFIX)
+                self.assertTrue(any('--require-hashes' in c for c in commands))
+                self.assertIn('仅安装了编辑器', self.out.getvalue())
+                self.assertIn('3.12', self.out.getvalue())
+                self.assertIn('python -m highlight_agent.bootstrap --auto', self.out.getvalue())
+                self.assertNotIn('安装完成', self.out.getvalue())
+                self.assertFalse(self.home.exists())
+                shutil.rmtree(self.target)
+
+    def test_missing_worker_fails_explicit_modes_and_unlocked_abi_explains_pip(self):
+        self.stage()
+        with patch.object(sys, 'version_info', (3, 99, 0)):
+            self.assertEqual(self.invoke(), 1)
+            self.assertIn('python -m pip install --only-binary=:all: .', self.err.getvalue())
+            self.run_child.assert_not_called()
+            self.assertFalse(self.target.exists())
+        with patch.object(sys, 'version_info', (3, 13, 0)):
+            for mode in ('--cpu', '--cuda'):
+                self.assertEqual(self.invoke(mode), 1)
+                self.assertTrue(self.target.exists())
+                self.assertNotIn('安装完成', self.out.getvalue())
+                self.assertIn('CPython 3.12', self.err.getvalue())
+                self.assertFalse(any('highlight_agent.bootstrap' in c for c in self.commands()))
+                shutil.rmtree(self.target)
 
     def test_new_process_reads_explicit_defaults_and_can_override(self):
         self.stage()
@@ -226,6 +262,7 @@ if name == 'install':
                 _, err = proc.communicate(timeout=30)
             self.assertEqual(proc.returncode, 0, err)
 
+    @patch.object(sys, 'version_info', (3, 12, 0))
     def test_offline_cpu_and_mask(self):
         self.stage()
         for name in ('setuptools', 'pip', 'dep'):
@@ -263,6 +300,7 @@ if name == 'install':
                 shutil.rmtree(self.target)
         self.assertNotIn('安装完成', self.out.getvalue())
 
+    @patch.object(sys, 'version_info', (3, 12, 0))
     def test_worker_failure_keeps_editor_and_retry(self):
         self.stage()
         self.fail = 'highlight_agent.bootstrap'
@@ -275,7 +313,8 @@ if name == 'install':
 
     def test_rollback_only_own_directory(self):
         self.stage()
-        for self.fail in ('venv', 'ensurepip', 'check', install.native._PREFIX + install._IMPORT):
+        prefix = install.native._prefix(sys.version_info[:2])
+        for self.fail in ('venv', 'ensurepip', 'check', prefix + install._IMPORT):
             with self.subTest(step=self.fail):
                 self.assertNotEqual(self.invoke(), 0)
                 self.assertFalse(self.target.exists())

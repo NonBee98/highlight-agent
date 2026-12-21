@@ -11,7 +11,7 @@ from . import acceleration as accel
 DEFAULT_DEVICE = 'auto'
 DEFAULT_STRATEGY = 'scene_cut'
 SETTING = 'accel_device'
-NOT_READY = '所选设备不可用，或不支持这项操作。到「设置 → 通用 → 加速设备」选「自动」或 CPU，也可以点「重新检测」。'
+NOT_READY = '设备不可用或不支持此操作。请在「设置 → 通用 → 加速设备」重新检测或选 CPU。'
 CLI_NOT_READY = '加速设备无效、未就绪或不支持此操作。请用 highlight devices 查看设备，或指定 --device cpu。'
 _STAGES = {'encode': '视频编码', 'decode': '视频解码', 'wemm': 'WeMM', 'viclip': 'ViCLIP',
            'transnet': 'TransNet', 'mobile': 'MobileNet'}
@@ -20,6 +20,7 @@ CSS = """
 #nle-tab #general_pop_wrap .modal-body { --panel-gap: 10px; }
 #nle-tab #general_pop_wrap #accel_row { align-items: flex-end !important; gap: 10px !important; }
 #nle-tab #general_pop_wrap #accel_refresh { height: 36px; min-height: 36px; font-size: 13px; }
+#nle-tab #general_pop_wrap #accel_status:not(:has([role=status]:not(:empty))) { display: none !important; }
 #nle-tab #general_pop_wrap #accel_status [role=status] {
   font-size: 13px; line-height: 19px; color: var(--panel-muted); overflow-wrap: anywhere;
 }
@@ -69,22 +70,16 @@ def device_options(refresh=False):
 
 def _status(value, kinds, portable):
     if value == 'cpu':
-        return '只用处理器（CPU），速度可能较慢。'
+        return ''
     if value == DEFAULT_DEVICE and not kinds:
-        return '未发现可用显卡，已选用 CPU。'
+        return '未检测到可用显卡，使用 CPU。'
     if value != DEFAULT_DEVICE and value not in kinds:
-        return '所选显卡未就绪，不会自动换卡。请重新检测或选择其他设备。'
-    auto = value == DEFAULT_DEVICE
-    cuda = 'cuda' in kinds.values() if auto else kinds[value] == 'cuda'
-    if portable:
-        items = '显卡可加速生成视频。'
-    elif cuda:
-        items = '显卡可加速视频和本地 AI。'
-    elif auto:
-        items = '显卡加速视频，本地 AI 用 CPU。'
-    else:
-        return '此显卡仅加速视频。本地 AI 请选「自动」或 CPU。'
-    return items + ('不可用时改用 CPU。' if auto else '不可用时停止，不自动换卡。')
+        return '显卡不可用，请重新检测或更换设备。'
+    if value == DEFAULT_DEVICE:
+        return '本地 AI 使用 CPU。' if not portable and 'cuda' not in kinds.values() else ''
+    if not portable and kinds[value] != 'cuda':
+        return '此显卡仅加速视频。本地 AI 请选择「自动」或 CPU。'
+    return '显卡不可用时停止，不自动换卡。'
 
 
 def panel(app, local_editor, saved, save, *, portable=False):
@@ -101,7 +96,7 @@ def panel(app, local_editor, saved, save, *, portable=False):
         value = accel.select(saved)
     except (accel.DeviceError, OSError):
         value = accel.select('cpu')
-        warning = '上次选择的设备未就绪或设置无效，已使用 CPU。请手动重新选择以启用显卡。'
+        warning = '原设备不可用，已使用 CPU。请重新选择显卡。'
 
     def status(value, kinds, notice=''):
         text = notice or warning or _status(value, kinds, portable)
@@ -109,7 +104,6 @@ def panel(app, local_editor, saved, save, *, portable=False):
 
     with gr.Row(elem_id='accel_row'):
         picker = gr.Dropdown(choices, value=value, elem_id='accel_device', label='加速设备',
-                             info='推荐「自动」。更改只影响新任务。',
                              interactive=False, filterable=False, allow_custom_value=False,
                              min_width=0, scale=1)
         refresh = gr.Button('重新检测', elem_id='accel_refresh', scale=0, min_width=86)
@@ -146,14 +140,14 @@ def panel(app, local_editor, saved, save, *, portable=False):
         with lock:
             options = device_options()
             if type(key) is not str or key not in {k for _, k in options[0]}:
-                return view(options, '未更改设备。请从列表选择，或重新检测显卡。')
+                return view(options, '设备无效，请重新选择或检测。')
             try:
                 selected = accel.select(key)
             except (accel.DeviceError, OSError):
-                return view(device_options(), '所选设备未就绪，未更改设置。请重新检测。')
+                return view(device_options(), '切换失败，请重新检测。')
             warning = ''
             if not save(selected):
-                warning = '设备已切换，但设置未能保存，仅本次启动有效。'
+                warning = '设置未保存，设备切换仅本次有效。'
             return view(options)
 
     outputs = [picker, info]

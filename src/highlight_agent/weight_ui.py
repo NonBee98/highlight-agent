@@ -18,8 +18,8 @@ _active = model_fetch.active
 
 
 def _runtime_note():
-    space = '请预留几 GB 空间。' if sys.platform == 'darwin' else '使用 NVIDIA 显卡时建议预留 30 GB 空间。'
-    return '使用 ViCLIP 和 WeMM 需要先安装 AI 组件（PyTorch）。' + space + '安装期间请勿退出编辑器。'
+    space = '预留数 GB。' if sys.platform == 'darwin' else 'NVIDIA 显卡请预留 30 GB。'
+    return '需安装 AI 组件。' + space + '安装时请勿退出。'
 
 
 def _runtime_text(text):
@@ -112,7 +112,7 @@ def panel(local_editor):
 
     def auto_status(event):
         # The job owns its progress and log. The picker is not its model key.
-        return '正在取消下载…' if event.is_set() else '当前任务正在准备模型，进度见时间轴。'
+        return '正在取消下载…' if event.is_set() else '当前任务正在准备模型…'
 
     def refresh(request: gr.Request, box=None, preferred=None):
         if not allowed(request):
@@ -200,11 +200,11 @@ def panel(local_editor):
         with _guard:
             failed = box.get('retry') == key
             statuses = box.get('statuses')
-        info = '下载时只补缺少的文件，不上传视频。找不到文件夹时请按上方路径新建，不要覆盖同名文件。'
+        info = ''
         if not portable:
-            info += ('离线模式下不会自动下载。' if bootstrap.offline_requested() else '剪辑时会自动下载所需模型。')
-            if key != 'mobile':
-                info += 'AI 组件（PyTorch）已装好。' if runtime_setup.snapshot()[0] == 'ready' else runtime_note_text
+            info = '离线模式，不自动下载。' if bootstrap.offline_requested() else '缺少模型时自动下载，不上传素材。'
+            if key != 'mobile' and runtime_setup.snapshot()[0] != 'ready':
+                info += runtime_note_text
         return model_guide.location(key, keys, failed=failed, statuses=statuses, info=info)
 
     def begin_fetch(key, box, request: gr.Request):
@@ -249,11 +249,11 @@ def panel(local_editor):
             if _active:
                 box.update(pending=False, meter='')
                 if None in _active.values():
-                    return gr.skip(), _message('正在安装 AI 组件（运行库），请稍候。')
-                return gr.skip(), _message('正在处理另一个模型，请稍候。')
+                    return gr.skip(), _message('正在安装 AI 运行库…')
+                return gr.skip(), _message('正在处理其他模型…')
             _active[request.session_hash] = event
             box.update(pending=True, meter=_meter(name, '检查本地文件', 0), retry=None, selected=key)
-            _notice(box, f'{name}：开始检查，只下载缺少的文件。')
+            _notice(box, f'{name}：开始检查')
         try:
             downloading = verified = False
             network_stage, last_percent = None, 0
@@ -288,20 +288,20 @@ def panel(local_editor):
                         _notice(box, f'{name}：{stage}')
                     network_stage = network
                     if not downloading and stage.startswith('下载'):
-                        _notice(box, f'{name}：正在下载缺少的文件。')
+                        _notice(box, f'{name}：开始下载')
                         downloading = True
 
             try:
                 result = model_fetch.install(key, report, event)
             except TimeoutError:
                 verified = False
-                result = '网络连接超时，下载失败。请检查网络后重试。'
+                result = '下载超时，请检查网络后重试。'
             except (ConnectionError, InterruptedError):
                 verified = False
-                result = '网络连接中断，下载失败。请检查网络后重试。'
+                result = '下载中断，请检查网络后重试。'
             except Exception:
                 verified = False
-                result = '下载失败，请检查剩余空间和文件夹权限后重试。'
+                result = '下载失败，请检查磁盘空间和目录权限。'
             statuses = {k: _brief(k) for k in keys}
             with _guard:
                 note_text = ''
@@ -315,14 +315,14 @@ def panel(local_editor):
                         note_text = _message(result)
                     else:
                         if '已取消下载' in result:
-                            result = '下载中断，未完成安装。请检查网络后重试。'
+                            result = '下载中断，请检查网络后重试。'
                         box['retry'] = key
                         link = model_guide.official_link(key, '官网手动下载')
                         note_text = (f'<div class="weight-error" role="alert">{escape(_problem(result))}。'
-                                     f'{link}后按下方说明保存，点「{model_guide.RETRY}」。</div>')
+                                     f'{link}，放好文件后点「{model_guide.RETRY}」。</div>')
                 failed = box.get('retry') == key
                 message = result if result.startswith(name) else f'{name}：{result}'
-                _notice(box, message + (' 也可以在「设置 → 通用 → 本地模型」手动下载。' if failed else ''))
+                _notice(box, message + (' 手动下载：设置 → 通用 → 本地模型。' if failed else ''))
                 box.update(statuses=statuses, result_key=key, result_note=note_text)
                 selected = box['selected']
             return escape(statuses[selected]), note_text if selected == key else ''
@@ -365,7 +365,7 @@ def panel(local_editor):
         if not available:
             return gr.update(visible=False), escape(text or '请重启编辑器后再检查。'), clock
         if bootstrap.offline_requested():
-            return gr.update(visible=True, value='离线安装 AI 组件'), '离线模式，只用本地安装包。', clock
+            return gr.update(visible=True, value='离线安装 AI 组件'), '离线模式 · 仅用本地安装包', clock
         return gr.update(visible=True), 'ViCLIP 和 WeMM 需要 AI 组件。', clock
 
     def install_runtime(request: gr.Request, progress=gr.Progress()):
@@ -388,7 +388,7 @@ def panel(local_editor):
             progress(None, desc='正在安装 AI 组件，请勿退出编辑器…')
             mode = bootstrap.install_ai()  # Also enforces the local-cache-only flags.
             return gr.update(visible=False), (
-                f'AI 组件已安装（{escape(mode.upper())}）。请重启编辑器后使用。'), gr.skip()
+                f'AI 组件已安装（{escape(mode.upper())}），请重启编辑器。'), gr.skip()
         except Exception as exc:
             # Never reflect pip arguments, server paths or remote errors into the page.
             return runtime_view('failed', bootstrap.safe_error(exc))
@@ -410,7 +410,7 @@ def panel(local_editor):
         return runtime_view(phase, text)
 
     gr.HTML('<b>本地模型</b>', elem_id='weight_title')
-    picker = gr.Dropdown([(_LABELS[k], k) for k in keys], value=keys[0], show_label=False,
+    picker = gr.Dropdown([(_LABELS[k], k) for k in keys], value=keys[0], label='本地模型', show_label=False,
                          interactive=True, elem_id='weight_model', min_width=0)
     with gr.Row(elem_id='weight_actions'):
         download = gr.Button(model_guide.ACTION, elem_id='weight_install', variant='primary', min_width=90)

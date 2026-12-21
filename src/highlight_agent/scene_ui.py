@@ -15,7 +15,7 @@ from .agent.shot_tags import SCENE_TYPE
 PHYSICAL = {'blur': '模糊程度', 'motion': '画面运动', 'shake': '镜头抖动'}
 STRENGTH = ('低', '中', '高', '未知')
 SCENES = SCENE_TYPE[2].split()
-PREP_REQUIRED = '请选择有切片的剪辑轨。可手动切片或运行预处理，无需重新预处理已有切片。'
+PREP_REQUIRED = '请选择有切片的剪辑轨。'
 
 
 def annotated(clip):

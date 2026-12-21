@@ -77,6 +77,26 @@ class ModelPanel(unittest.TestCase):
         self.bootstrap.assert_not_called()
         self.start.assert_not_called()
 
+    def test_download_notice_follows_mode_without_a_help_section(self):
+        fn = self.panel()
+        self.phase.return_value = ('ready', 'AI 组件已就绪')
+        for offline, text in [(False, '缺少模型时自动下载，不上传素材。'), (True, '离线模式，不自动下载。')]:
+            with patch.object(self.ui.bootstrap, 'offline_requested', return_value=offline):
+                for key in ('mobile', 'viclip', 'wemm'):
+                    markup = fn['show_location'](key, {}, self.local)
+                    self.assertIn(f'<div id="weight_info">{text}</div>', markup)
+                    self.assertIn('请勿覆盖同名文件', markup)
+                    self.assertNotRegex(markup, '使用说明|AI 组件已就绪|预留|请勿退出')
+        self.phase.return_value = ('idle', '')
+        for key in ('viclip', 'wemm'):
+            markup = fn['show_location'](key, {}, self.local)
+            self.assertIn('需安装 AI 组件', markup)
+            self.assertIn('GB', markup)
+            self.assertIn('请勿退出', markup)
+        self.assertNotIn('AI 组件', fn['show_location']('mobile', {}, self.local))
+        self.install.assert_not_called()
+        self.bootstrap.assert_not_called()
+
     def test_only_current_model_status_visible_and_failure_follows_selection(self):
         self.mobile.return_value = 'MobileNet 缺少权重，需下载约 10.3 MB'
         self.status.side_effect = lambda k: ('ViCLIP 文件已就位，加载时完整校验' if k == 'viclip' else

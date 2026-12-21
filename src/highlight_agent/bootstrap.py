@@ -9,6 +9,7 @@ import importlib.util
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import shutil
 import ssl
@@ -19,6 +20,7 @@ import tempfile
 import time
 from urllib.parse import quote
 
+from . import editor_wheels
 from .media_tools import StartupError
 from .paths import data_root, _wemm_at
 
@@ -34,7 +36,14 @@ _STAGES = {
     'verify': '正在独立进程中验证 PyTorch 和推理依赖…',
 }
 _REPAIR = '请关闭编辑器，在安装编辑器的 Python 环境中运行 python -m highlight_agent.bootstrap --repair，再重启编辑器'
+_USE_PIP = '请激活新虚拟环境，在源码目录运行 python -m pip install --only-binary=:all: .，然后运行 highlight-agent'
+_AI_PYTHON = ('独立 AI 运行库锁定 CPython 3.12。请在单独的 3.12 环境中从同一份源码运行 '
+              'python -m pip install --only-binary=:all: .，再运行 python -m highlight_agent.bootstrap --auto')
 _ERRORS = {
+    'python': '请使用 64 位 CPython 3.12 或更高版本',
+    'editor-abi': '当前 Python ABI 暂无编辑器安装锁。' + _USE_PIP,
+    'glibc': 'CPython 3.15 锁定的 orjson 需要 glibc 2.39 或更高版本。' + _USE_PIP,
+    'worker-abi': _AI_PYTHON,
     'space': '磁盘空间不足', 'access': '目录权限不足或文件被占用',
     'exists': '安装目录或文件已存在，未覆盖', 'network': '无法下载依赖包，请检查网络',
     'busy': '另一进程正在安装 PyTorch，请等待完成后再试',
@@ -70,7 +79,14 @@ def offline_requested():
 class InstallError(RuntimeError):
     def __init__(self, reason):
         self.reason = reason
-        super().__init__(_ERRORS[reason])
+        super().__init__(error_message(reason))
+
+
+def error_message(reason):
+    message = _ERRORS[reason]
+    if reason in ('existing', 'legacy', 'incomplete') and needs_worker_python():
+        return message.replace(_REPAIR, _AI_PYTHON.replace('--auto', '--repair'))
+    return message
 
 
 def _reason(exc):
@@ -96,7 +112,10 @@ def _reason(exc):
 
 
 def safe_error(exc):
-    return 'PyTorch 运行库安装失败：' + _ERRORS[_reason(exc)] + '。请在「设置 → 通用 → 本地模型」重试。'
+    reason = _reason(exc)
+    if reason == 'worker-abi':
+        return error_message(reason) + '。'
+    return 'PyTorch 运行库安装失败：' + error_message(reason) + '。请在「设置 → 通用 → 本地模型」重试。'
 
 
 # Release lock: SHA-256 and files.pythonhosted.org/packages/ paths from PyPI.
@@ -191,9 +210,20 @@ ee690f9165fe20e7ddea36c0c7f7697494c8f62d36419f7eaf3a6243b07d9485 02/92/c30de4e25
 """
 
 
-def _platform():
-    if sys.implementation.name != 'cpython' or sys.version_info[:2] != (3, 12):
-        raise RuntimeError('请使用 CPython 3.12。')
+def needs_worker_python():
+    # Only new Windows/Linux venvs inherit the editor ABI. Intel Mac gets
+    # its own interpreter in the verified conda prefix on every host version.
+    return sys.platform in ('linux', 'win32') and sys.version_info[:2] != (3, 12)
+
+
+def _require_worker_python():
+    if needs_worker_python():
+        raise InstallError('worker-abi')
+
+
+def _platform(*, editor=False):
+    if sys.implementation.name != 'cpython' or sys.version_info[:2] < (3, 12):
+        raise InstallError('python')
     if (sys.platform not in ('linux', 'darwin') or platform.machine().lower() != 'x86_64'
             or sys.maxsize < 2**32):
         raise RuntimeError('需要 Linux/WSL x86-64 或 Intel macOS 13 及以上。')
@@ -203,7 +233,35 @@ def _platform():
             media_platform()
         except StartupError as exc:
             raise RuntimeError(str(exc)) from exc
+    if not editor:  # ai_bundle._plan also enters here directly.
+        _require_worker_python()
     return sys.platform
+
+
+def _editor_minor():
+    import sysconfig
+    if sys.version_info[0] != 3 or sysconfig.get_config_var('Py_GIL_DISABLED'):
+        raise InstallError('editor-abi')
+    return sys.version_info[1]
+
+
+def _editor_records(system):
+    if system not in ('darwin', 'linux'):
+        raise InstallError('verify')
+    minor = _editor_minor()
+    try:
+        lock = editor_wheels.select(_MAC if system == 'darwin' else _LINUX, minor)
+    except ValueError as exc:
+        raise InstallError('editor-abi') from exc
+    if system == sys.platform == 'linux' and minor == 15 and hasattr(os, 'confstr'):
+        try:
+            libc = os.confstr('CS_GNU_LIBC_VERSION')
+        except (ValueError, OSError):
+            libc = None
+        version = re.fullmatch(r'glibc (\d+)\.(\d+)(?:\.\d+)?', libc or '')
+        if not version or tuple(map(int, version.groups())) < (2, 39):
+            raise InstallError('glibc')
+    return [line for line in (_COMMON + lock).splitlines() if line]
 
 
 def _safe(path):
@@ -315,14 +373,13 @@ def _wheel(directory, record, offline):
 
 
 def _wheels(cache, system, offline, *, editor):
+    records = _editor_records(system) if editor else []
     directory = _safe(cache / 'editor')
     if not offline:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     pip = _wheel(directory, _PIP.strip(), offline)
     if not editor:
         return pip, []
-    lock = _COMMON + (_MAC if system == 'darwin' else _LINUX)
-    records = [line for line in lock.splitlines() if line]
     print('正在校验编辑器及构建工具依赖…' if offline else '正在准备并校验编辑器及构建工具依赖…', flush=True)
     with ThreadPoolExecutor(max_workers=5) as pool:
         wheels = list(pool.map(lambda line: _wheel(directory, line, offline), records))
@@ -341,8 +398,9 @@ def _minimal_venv(path):
         f'home = {base.parent}\ninclude-system-site-packages = false\n'
         f'version = {platform.python_version()}\nexecutable = {base}\n', encoding='utf-8')
     (path / 'bin').mkdir()
-    (path / 'lib/python3.12/site-packages').mkdir(parents=True)
-    for name in ('python', 'python3', 'python3.12'):
+    interpreter = f'python{sys.version_info[0]}.{sys.version_info[1]}'
+    (path / 'lib' / interpreter / 'site-packages').mkdir(parents=True)
+    for name in ('python', 'python3', interpreter):
         (path / 'bin' / name).symlink_to(base)
 
 
@@ -363,7 +421,8 @@ def _venv(path, env, *, installing=False):
         python = path / 'bin/python'
         _run(python, env, '-c',
              'import sys, os, sysconfig; from pathlib import Path; '
-             'sys.exit(sys.prefix == sys.base_prefix or not os.path.samefile(sys.prefix, sys.argv[1]) '
+             f'sys.exit(sys.version_info[:2] != {sys.version_info[:2]!r} or sys.prefix == sys.base_prefix '
+             'or not os.path.samefile(sys.prefix, sys.argv[1]) '
              'or not Path(sysconfig.get_path("purelib")).resolve().is_relative_to(Path(sys.argv[1])))', path)
         yield python
     except BaseException:
@@ -386,7 +445,9 @@ def _install_editor(source, python, env, pip, wheels):
     # Recheck against the release lock at install time, even if another
     # process changed the cache while we were preparing AI dependencies.
     pins = {line.rsplit('/', 1)[1]: line.split()[0]
-            for line in (_PIP + _COMMON + _LINUX + _MAC).splitlines() if line}
+            for line in [_PIP.strip(), *_editor_records(sys.platform)]}
+    if [p.name for p in (pip, *wheels)] != list(pins):
+        raise InstallError('verify')
     _verify(pip, pins[pip.name])
     files = [p.as_uri() + '#sha256=' + pins[p.name] for p in (pip, *wheels)]
     _install_wheels(python, env, pip, ['--require-hashes', *files])
@@ -411,9 +472,10 @@ def _install_editor(source, python, env, pip, wheels):
          'sys.exit(not Path(highlight_agent.__file__).is_relative_to(sys.prefix))')
 
 
-def _defaults(python, home, runtime_root):
+def _defaults(python, home, runtime_root, *, worker=False):
     # ASCII only: .pth files on CPython 3.12 are read in the locale encoding.
-    site = python.parents[1] / 'lib/python3.12/site-packages'
+    interpreter = 'python3.12' if worker else f'python{sys.version_info[0]}.{sys.version_info[1]}'
+    site = python.parents[1] / 'lib' / interpreter / 'site-packages'
     with (site / 'highlight_roots.pth').open('x', encoding='ascii') as out:
         for key, path in [('HIGHLIGHT_HOME', home), ('HIGHLIGHT_RUNTIME_ROOT', runtime_root)]:
             if (key == 'HIGHLIGHT_RUNTIME_ROOT' and 'HIGHLIGHT_WEMM_PYTHON' in os.environ
@@ -479,11 +541,12 @@ def transnet_python():
     if sys.platform != 'linux' or os.getenv('HIGHLIGHT_PORTABLE') == '1':
         return None
     home = _active_home(data_root())
-    if not _managed_linux():
-        # A pip-installed bootstrap can precede entrypoint initialization. Only
-        # infer the default root for a verified pair, never a legacy lone venv.
-        if 'HIGHLIGHT_RUNTIME_ROOT' in os.environ or 'HIGHLIGHT_WEMM_PYTHON' in os.environ:
-            return None
+    managed = _managed_linux()
+    if not managed and ('HIGHLIGHT_RUNTIME_ROOT' in os.environ or 'HIGHLIGHT_WEMM_PYTHON' in os.environ):
+        return None
+    if not managed or needs_worker_python():
+        # Inferring the default root or crossing ABIs needs a verified pair,
+        # not e.g. a lone TransNet venv linked to the wrong base Python.
         try:
             _verified_mode(home)
         except (OSError, RuntimeError, ValueError, StartupError):
@@ -657,11 +720,39 @@ def _installed_mode(home):
         other = _transnet_at(home)
         if other is None or _torch_mode(other.parents[1]) != mode:
             raise InstallError('verify')
-        for python in (_wemm_at(home), other):
-            # Linux venv normally links to the creating base Python.
-            if python.is_symlink() and not python.samefile(sys._base_executable):
+        linked = [p for p in (_wemm_at(home), other) if p.is_symlink()]
+        if needs_worker_python():
+            # A 3.13+ editor is not the creator of either 3.12 venv. Check
+            # both original interpreter records, never execute them to probe.
+            if linked and (len(linked) != 2 or not linked[0].samefile(linked[1])
+                           or not all(_linked_worker(p) for p in linked)):
                 raise InstallError('verify')
+        elif any(not p.samefile(sys._base_executable) for p in linked):
+            raise InstallError('verify')
     return mode
+
+
+def _linked_worker(python):
+    cfg = _safe(python.parents[1] / 'pyvenv.cfg')
+    try:
+        with cfg.open('rb') as f:
+            raw = f.read(65537)
+        if len(raw) > 65536:
+            return False
+        values = {}
+        for line in raw.decode('utf-8').splitlines():
+            key, _, value = line.partition(' = ')
+            if key in ('version', 'executable', 'home'):
+                if key in values:
+                    return False
+                values[key] = value
+        exe = Path(values['executable'])
+        home = Path(values['home'])
+        return (bool(re.fullmatch(r'3\.12\.\d+', values['version']))
+                and exe.is_absolute() and home.is_absolute() and exe.name == 'python3.12'
+                and python.samefile(_safe(exe)) and python.samefile(home / 'python3.12'))
+    except (OSError, ValueError, KeyError):
+        return False
 
 
 def _verified_mode(home):
@@ -770,17 +861,22 @@ def _reuse_or_upgrade(home, *, offline, bundle, requested='auto', progress=None)
         if current is None:
             if requested != 'repair' and not (requested == 'auto' and state == 'legacy'):
                 raise InstallError(state if state in ('existing', 'legacy') else 'incomplete') from None
-            current = None
+            _require_worker_python()
             requested = 'auto'
             (progress or _print_stage)('正在另建独立 PyTorch 环境，保留原目录。')
         if requested == 'repair':
             return current  # Already verified: repair is idempotent.
         if requested != 'auto':
             if current != requested:
+                _require_worker_python()
                 raise InstallError('conflict')
             return current
         if current == 'cuda':
             return 'cuda'  # The locked CUDA wheel also supports CPU inference.
+        if needs_worker_python():
+            (progress or _print_stage)('复用已校验的 CPU 运行库。升级到 CUDA 请在 CPython 3.12 环境中运行 '
+                                       'python -m highlight_agent.bootstrap --auto。')
+            return current
         mode = 'cpu'
         if sys.platform != 'darwin':
             with tempfile.TemporaryDirectory(dir=home, prefix='.bootstrap-') as tmp:
@@ -803,7 +899,7 @@ def _ensure_ai(mode, *, offline, bundle, progress=None):
     if os.getenv('HIGHLIGHT_PORTABLE') == '1' or 'HIGHLIGHT_WEMM_PYTHON' in os.environ:
         raise InstallError('external')
     if sys.platform == 'linux':
-        _platform()
+        _platform(editor=True)  # Reuse doesn't require the creating interpreter.
         home = native._safe(data_root())
     else:
         home, _ = native._roots()
@@ -811,17 +907,31 @@ def _ensure_ai(mode, *, offline, bundle, progress=None):
         raise InstallError('busy')
     if (not os.path.lexists(home / '.venv-wemm') and not os.path.lexists(home / '.ai-repair-ready')
             and not (sys.platform == 'linux' and os.path.lexists(home / '.venv-transnet'))):
+        _require_worker_python()
         return install_ai('auto' if mode == 'repair' else mode, offline=offline, bundle=bundle, progress=progress)
     return _reuse_or_upgrade(home, offline=offline or offline_requested(), bundle=bundle,
                              requested=mode, progress=progress)
 
 
+def _editor_without_ai(mode):
+    """Only an automatic editor install may finish without a new cp312 worker."""
+    if not needs_worker_python() or ai_state() != 'missing':
+        return False
+    if mode != 'auto':
+        raise InstallError('worker-abi')
+    print('仅安装了编辑器，未安装 PyTorch。' + _AI_PYTHON + '。', flush=True)
+    return True
+
+
 def prepare_initial_ai(mode='auto', *, offline=False, bundle=None, prepare_only=False, required=False):
-    """Full source installs require a usable worker; optional callers may skip conflicts."""
-    if required:
+    """Prepare or reuse a worker after the editor has committed independently."""
+    external = os.getenv('HIGHLIGHT_PORTABLE') == '1' or 'HIGHLIGHT_WEMM_PYTHON' in os.environ
+    explicit = mode in ('cpu', 'cuda', 'repair')
+    if external and explicit:
+        raise InstallError('external')
+    if required or explicit:
         offline = offline or offline_requested()
-    if (mode == 'editor-only' or os.getenv('HIGHLIGHT_PORTABLE') == '1'
-            or 'HIGHLIGHT_WEMM_PYTHON' in os.environ
+    if (mode == 'editor-only' or external
             or (mode == 'auto' and os.getenv('HIGHLIGHT_AUTO_RUNTIME') == '0')
             or (offline_requested() and not offline)):
         print('已跳过自动准备 PyTorch，未修改独立环境。')
@@ -829,11 +939,13 @@ def prepare_initial_ai(mode='auto', *, offline=False, bundle=None, prepare_only=
     if prepare_only:
         return _install(mode, offline=offline, bundle=bundle, prepare_only=True)
     os.environ.setdefault('HIGHLIGHT_RUNTIME_ROOT', str(data_root()))
-    if not can_install_ai():
+    if _editor_without_ai(mode):
+        return 'editor-only'
+    if mode == 'repair' or not can_install_ai():
         state = ai_state()
-        if required or (mode == 'auto' and state in ('ready', 'legacy')):
+        if required or mode != 'auto' or state in ('ready', 'legacy'):
             return _ensure_ai(mode, offline=offline, bundle=bundle, progress=_print_stage)
-        print(_ERRORS.get(state, '未修改独立 PyTorch 环境') + '。')
+        print((error_message(state) if state in _ERRORS else '未修改独立 PyTorch 环境') + '。')
         return 'editor-only'
     return install_ai(mode, offline=offline, bundle=bundle, progress=_print_stage)
 
@@ -848,7 +960,7 @@ def _install(mode, *, offline, bundle, source=None, prepare_only=False):
         return native_bundle.install(mode, offline=offline, bundle=bundle, prepare_only=prepare_only)
     if sys.platform == 'win32':
         raise RuntimeError('Windows 请用 pip 安装编辑器，再用 python -m highlight_agent.bootstrap 安装 AI。')
-    system = _platform()
+    system = _platform(editor=bool(source) or mode == 'editor-only')
     if system == 'darwin' and (mode == 'cuda' or (not source and not prepare_only)):
         raise RuntimeError('Intel Mac 仅支持原生 CPU 运行库。')
     home = _safe(data_root())
@@ -859,6 +971,9 @@ def _install(mode, *, offline, bundle, source=None, prepare_only=False):
         # A source editor and its optional AI environment are separate
         # transactions. A runtime failure must not remove a working editor.
         _install('editor-only', offline=offline, bundle=cache, source=source, prepare_only=prepare_only)
+        if prepare_only and mode == 'auto' and needs_worker_python():
+            print('仅准备了编辑器离线包。准备 AI 离线包请用 CPython 3.12。')
+            return 'editor-only'
         if (prepare_only and system == 'darwin' and offline and mode == 'auto'
                 and not (cache / 'wemm-osx-64').is_dir()):
             print('离线包仅含编辑器，已跳过 PyTorch。')
@@ -905,12 +1020,12 @@ def _install(mode, *, offline, bundle, source=None, prepare_only=False):
         editor = stack.enter_context(_venv(editor_dir, env, installing=ai))
         if source:
             _install_editor(source, editor, env, pip, wheels)
-        _defaults(editor, home, runtime)
+        _defaults(editor, home, runtime, worker=ai)  # TransNet when building the AI pair
         if ai:
             _stage('install')
             worker = stack.enter_context(_venv(worker_dir, env, installing=True))
             created = [(p, p.lstat()) for p in (editor_dir, worker_dir)]
-            _defaults(worker, home, runtime)
+            _defaults(worker, home, runtime, worker=True)
             backend.install(mode=mode, cache=cache, pip=pip, env=env, editor=editor,
                             worker=worker, runtime_root=runtime)
             _stage('verify')
@@ -990,6 +1105,7 @@ def install_ai(mode='auto', *, offline=False, bundle=None, progress=None):
         raise RuntimeError('便携版或外置解释器模式下不安装独立运行库。')
     offline = offline or offline_requested()
     if progress is not None:
+        _require_worker_python()  # Don't even start the installer subprocess.
         return _isolated(mode, offline, bundle, progress)
     return _install(mode, offline=offline, bundle=bundle)
 
@@ -1026,7 +1142,13 @@ def main(argv=None, *, source=None):
         print('已取消。', file=sys.stderr)
         return 130
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, ImportError, StartupError) as exc:
-        print('安装停止：' + _ERRORS[_reason(exc)] + '。', file=sys.stderr)
+        reason = _reason(exc)
+        message = error_message(reason)
+        if reason == 'worker-abi' and mode == 'repair':
+            message = message.replace('--auto', '--repair')
+        if source and reason == 'worker-abi' and not prepare_only:
+            print('已保留编辑器，未安装 PyTorch。', file=sys.stderr)
+        print('安装停止：' + message + '。', file=sys.stderr)
         return 1
     if prepare_only:
         print(f'已校验本机依赖包（{mode}）。请连同同版源码保存，重装时指定 --offline 和相同模式。')

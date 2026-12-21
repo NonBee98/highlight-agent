@@ -44,9 +44,14 @@ class BundleTests(unittest.TestCase):
                     ai.prepare(mode='cuda', **args)
                 self.assertEqual(collect.call_count, 1)
                 self.assertEqual(collect.call_args.args[0], 'cuda')
-        with self.assertRaises(ValueError):
+        # Validate the bad mode independently of the editor interpreter.
+        with patch.object(ai.boot, 'needs_worker_python', lambda: False), self.assertRaises(ValueError):
             ai.prepare(mode='auto-cuda', **args)
+        with patch.object(ai.boot, 'needs_worker_python', lambda: True), self.assertRaisesRegex(
+                ai.boot.InstallError, 'CPython 3.12'):
+            ai.prepare(mode='cpu', **args)
 
+    @patch.object(sys, 'version_info', (3, 12, 0))
     def test_locked_profiles(self):
         for mode, tag in [('cpu', 'cpu'), ('cuda', 'cu129')]:
             transnet, worker, vendor = ai._plan(mode)
@@ -67,6 +72,7 @@ class BundleTests(unittest.TestCase):
                 self.assertRegex(digest, r'^[0-9a-f]{64}$')
                 self.assertRegex(suffix, r'^(?:cpu|cu129|[0-9a-f]{2}/[0-9a-f]{2}/[0-9a-f]{60})/[\w.+-]+\.whl$')
 
+    @patch.object(sys, 'version_info', (3, 12, 0))
     def test_no_offline_fetch_or_corruption_replacement(self):
         for fetch, record in [(ai._torch_wheel, ai._plan('cuda')[0][0]),
                               (ai.boot._wheel, ai._SECCOMP.strip())]:
@@ -84,6 +90,7 @@ class BundleTests(unittest.TestCase):
                 fetch(self.root, record, False)
         self.network.assert_not_called()
 
+    @patch.object(sys, 'version_info', (3, 12, 0))
     def test_pip_and_vendor_preflight(self):
         bad = self.root / 'pip.whl'
         bad.write_bytes(b'not pip')
@@ -187,6 +194,7 @@ class BundleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '只能安装到独立'):
             ai.install(**args, editor=self.root / 'other/bin/python')
 
+    @patch.object(sys, 'version_info', (3, 12, 0))
     def test_pip_invocation_only_trusted_local_wheels(self):
         records = ai._plan('cpu')[2]
         pip = self.root / 'pip.whl'
@@ -203,6 +211,10 @@ class BundleTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get('HIGHLIGHT_TEST_AI_BUNDLE'), 'requires local CPU wheels')
     def test_real_offline_install(self):
+        if ai.boot.needs_worker_python():
+            with self.assertRaisesRegex(ai.boot.InstallError, 'CPython 3.12'):
+                ai.boot.install_ai('cpu', offline=True, bundle=os.environ['HIGHLIGHT_TEST_AI_BUNDLE'])
+            return
         cache = Path(os.environ['HIGHLIGHT_TEST_AI_BUNDLE']).resolve()
         pip, _ = ai.boot._wheels(cache, 'linux', True, editor=False)
         args = dict(mode='cpu', cache=cache, pip=pip, env=self.env)

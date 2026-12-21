@@ -66,8 +66,10 @@ class SettingsLayout(unittest.TestCase):
             self.assertEqual(nav.value.count('aria-pressed="true"'), 1)
         self.assertNotIn('assess_pop_wrap', ui.NLE_JS + ui.NLE_CSS)
         heading, = [c for c in controls if getattr(c, 'elem_id', '') == 'assess_heading']
-        self.assertIn('右键切片评估', heading.value)
-        self.assertIn('AI 评估', heading.value)
+        self.assertEqual(heading.value, '**右键切片评估**')
+        self.assertEqual(ui.assess_mode.label, '右键切片评估')
+        self.assertFalse(ui.assess_mode.show_label)
+        self.assertIn("data-m='assess'>AI 评估</div>", ui.NLE_JS)
         for c in [heading, ui.assess_mode, *ui.assess_fields, ui.assess_api_key]:
             self.assertEqual(panel(c), 'general_pop_wrap')
         self.assertEqual(panel(ui.api_key_in), 'route_pop_wrap')
@@ -87,6 +89,34 @@ class SettingsLayout(unittest.TestCase):
             self.assertEqual(event.outputs, [box])
             self.assertEqual(event.api_visibility, 'private')
             self.assertFalse(event.queue)
+
+    def test_notices_follow_context_on_input_and_page_restore(self):
+        ui = self.ui
+        previous = ui._restore_route()[ui.route_mode]
+        for label in ('LLM Agent', '本地小模型', '运动增强 Agent', '本地小模型'):
+            cloud = label != '本地小模型'
+            changed = self.events['_select_route'].fn(label, False, previous)
+            previous = changed[ui.route_mode]
+            for updates in (changed, self.events['_restore_route'].fn()):
+                self.assertIs(updates[ui.route_details]['visible'], not cloud)
+                self.assertIs(updates[ui.wemm_batch]['visible'], not cloud)
+                self.assertIs(updates[ui.route_summary]['visible'], cloud)
+                self.assertEqual(updates[ui.route_summary]['value'], '向云端发送部分画面和文字，可能收费。' if cloud else '')
+        for mode in ('cloud', 'local'):
+            for updates in (self.events['_select_assess_mode'].fn(mode), self.events['_restore_route'].fn()):
+                for field in (ui.assess_provider, ui.assess_api_key, ui.assess_model):
+                    self.assertIs(updates[field]['visible'], mode == 'cloud')
+                self.assertEqual(updates[ui.assess_model].get('info', ui.assess_model.info),
+                                 '向云端发送部分画面，可能收费。')
+        with patch.object(ui, '_SMART_CUT_HINT', '缺少依赖。'):
+            for key in ('smart_cut', 'scene_cut', 'keyframe_cut', 'motion_cut'):
+                changed = self.events['_select_prep_strategy'].fn(key)
+                for updates in (changed, self.events['_restore_route'].fn()):
+                    prefix = '缺少依赖。\n\n' if key == 'smart_cut' else ''
+                    self.assertEqual(updates[ui.prep_desc]['value'], prefix + '重跑会替换当前剪辑轨的全部切片。')
+        self.assertEqual(ui._route_state('unknown')['summary'], '请重新选择处理方式。')
+        self.switch.assert_not_called()
+        self.save_env.assert_not_called()
 
     def test_mounted_config_load_and_password_submit(self):
         import httpx
@@ -125,6 +155,10 @@ class SettingsLayout(unittest.TestCase):
                         self.assertEqual(c['props']['type'], 'password')
                         self.assertFalse(c['props']['value'])
                 view = await post('_restore_route', [])
+                for button, title in [(ui.prep_cfg_btn, '预处理设置'), (ui.route_cfg_btn, '高级处理设置'),
+                                      (ui.assess_cfg_btn, '设置')]:
+                    self.assertEqual(view[button]['value'], title)
+                    self.assertTrue(view[button]['interactive'])
                 self.assertTrue(view[ui.assess_api_key]['visible'])
                 self.assertFalse(view[ui.api_key_in]['visible'])
                 args = [marker, 'openrouter', 'cloud', 'openrouter']
@@ -134,8 +168,8 @@ class SettingsLayout(unittest.TestCase):
                 self.assertFalse(os.environ.get('OPENROUTER_API_KEY'))
                 ack = await post('_submit_assess_key', args)
                 self.assertEqual(ack[ui.assess_api_key]['value'], '')
-                self.assertIn('已设置', ack[ui.assess_api_key]['placeholder'])
-                self.assertIn('仅本页有效', ack[ui.assess_api_key]['placeholder'])
+                self.assertEqual(ack[ui.assess_api_key]['placeholder'], '已设置 · 30 分钟 · 未验证')
+                self.assertIn('回车确认，仅本页有效', ui.assess_api_key.label)
                 self.assertEqual(os.environ['OPENROUTER_API_KEY'], '')
                 self.assertEqual(ui._page_api_key('openrouter', active), marker)
                 self.assertFalse(ui._page_api_key('openrouter', other))
@@ -153,8 +187,8 @@ class SettingsLayout(unittest.TestCase):
                 self.assertFalse(ui._page_api_key('kimi', active))
                 ack = await post('update_api_key', advanced)
                 self.assertEqual(ack[ui.api_key_in]['value'], '')
-                self.assertIn('已设置', ack[ui.api_key_in]['placeholder'])
-                self.assertIn('仅本页有效', ack[ui.api_key_in]['placeholder'])
+                self.assertEqual(ack[ui.api_key_in]['placeholder'], '已设置 · 30 分钟 · 未验证')
+                self.assertIn('回车确认，仅本页有效', ui.api_key_in.label)
                 self.assertEqual(os.environ['KIMI_API_KEY'], '')
                 await post('_restore_route', [])
                 self.assertEqual(ui._page_api_key('kimi', active), advanced[0])
@@ -247,9 +281,11 @@ class SettingsLayout(unittest.TestCase):
             options, minimum = change.fn(encoder)
             self.assertEqual((options['visible'], minimum['interactive']), (encoder != 'none',) * 2)
             self.assertNotIn('value', minimum)
+            self.assertNotIn('info', minimum)
             view = ui._restore_route()
             self.assertEqual(view[ui.merge_options]['visible'], encoder != 'none')
             self.assertEqual(view[ui.min_clip_d]['interactive'], encoder != 'none')
+            self.assertNotIn('info', view[ui.min_clip_d])
             self.assertEqual(ui._load_settings(), dict(saved, merge_encoder=encoder))
         enter = self.enterContext
         enter(patch.object(ui, 'RUNS_DIR', str(self.root)))
@@ -273,10 +309,16 @@ class SettingsLayout(unittest.TestCase):
                       ui.merge_encoder: 'none', ui.prep_target_clips: count}
             progress = Mock()
             updates = list(click.fn(*(values.get(c, c.value) for c in click.inputs), progress))
+            for button in (ui.start_btn, ui.render_btn, ui.export_btn):
+                self.assertFalse(updates[0][button]['interactive'])
+                self.assertEqual(updates[0][button]['value'], button.value)
+                self.assertEqual(updates[-1][button]['value'], button.value)
             self.assertEqual(backend.call_args.kwargs['merge_encoder'], 'none')
             self.assertEqual(backend.call_args.kwargs['target_clips'], 0)
             logs = str([u.get(ui.log_all) for u in updates]) + str(progress.call_args_list)
             self.assertIn('不合并', logs)
+            self.assertIn('画面去重：关闭', logs)
+            self.assertNotIn('切片可在时间轴上编辑', logs)
             self.assertNotRegex(logs, '目标|未调用|降级|视觉合并')
 
     @unittest.skipUnless(shutil.which('node'), 'requires Node.js')

@@ -662,8 +662,8 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
     }
     var original = fields(form, clip);
     showEditorDialog({title:'重新评估切片 #' + (idx + 1) + '？', accept:'重新评估',
-      message:scene ? '评估成功后将替换分类与描述，保留物理标签和五档评分。'
-                    : '评估成功后将替换此切片已有的分类、评分和描述。'}, function (ok) {
+      message:scene ? '将替换分类和描述，保留物理标签和评分。'
+                    : '将替换分类、评分和描述。'}, function (ok) {
       if (!ok) return;
       var live = wrap(), current = live && edlOf(live)?.[idx];
       if (!target || target !== dialogTarget(live) || projectOp || restorePending
@@ -715,7 +715,7 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
     try { push('frame_request', payload); }
     catch (err) {
       framePending = null; stepQueue = []; editScrollLeft = 0;
-      showEditorDialog({title:'帧操作失败', message:'无法提交帧操作，请重试。'});
+      showEditorDialog({title:'帧操作失败', message:'提交失败，请重试。'});
       return;
     }
     return framePending;
@@ -800,8 +800,8 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
     var selected = chosenPins, pair = selected.slice().sort((a,b)=>a-b), clips = edlOf(w);
     var target = dialogTarget(w), bounds = clips.map(c => [c.start, c.end]);
     var overlap = clips.filter(c=>c.start<pair[1] && c.end>pair[0]).length;
-    var effect = overlap ? '与 ' + overlap + ' 个切片重叠。只覆盖区间内的部分，区间外的内容会保留。' :
-      w.dataset.track === 'src' ? '将在新剪辑轨上创建，源轨不变。' : '不会覆盖已有切片。';
+    var effect = overlap ? '与 ' + overlap + ' 个切片重叠，仅覆盖区间内的部分。' :
+      w.dataset.track === 'src' ? '将新建剪辑轨。' : '不会覆盖已有切片。';
     function valid(live) {
       if (!target || target !== dialogTarget(live) || pinScope !== window.NLE.curTrack || editingLocked()
           || projectOp || restorePending || framePending || drag || !q('#frame_request textarea, #frame_request input')) return false;
@@ -826,8 +826,8 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
       if (selected !== chosenPins) return;
       if (!valid(wrap())) return finish(false);
       showEditorDialog({title:'从图钉创建切片', origin:origin, accept:'创建切片',
-        detail:'起点 ' + pair[0].toFixed(6) + ' 秒　→　终点 ' + pair[1].toFixed(6) + ' 秒',
-        message:effect + '此操作可撤销。'}, finish);
+        detail:pair[0].toFixed(6) + ' 秒　→　' + pair[1].toFixed(6) + ' 秒',
+        message:effect + '可撤销。'}, finish);
     }));
   }
   // 两个三角共享同一精确时间。拖动只预览 left，不改 data-at、不选片、不 seek。
@@ -1256,7 +1256,7 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
     if (a && a.href && !window.showSaveFilePicker && !window.NLE._dlHinted) {
       // 非安全上下文：原生下载放行，日志一次性提示换 localhost
       window.NLE._dlHinted = true;
-      noteFile('💡 当前地址不支持「选择保存位置」弹窗；用 http://localhost:7860 打开即可选择保存位置');
+      noteFile('无法选择保存位置，请用 localhost 打开。');
     }
     if (a && a.href && window.showSaveFilePicker) {
       var nm = nleSaveName(decodeURIComponent(
@@ -1479,8 +1479,8 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
     if (x) {
       window.NLE.taskX = x.dataset.x;
       var msg = document.getElementById('task_del_msg');
-      if (msg) msg.textContent = '删除' + (x.dataset.name || '该项目')
-        + '？轨道和切片将一并删除';
+      if (msg) msg.textContent = '「' + (x.dataset.name || '该项目')
+        + '」的轨道和切片将一并删除，未保存的修改会丢失。';
       popSet('task_del_pop_wrap', true);
       return;   // 不落到 [data-task] 切换
     }
@@ -2184,10 +2184,8 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
         var next = cur < 1.5 ? 2 : (cur < 2.5 ? 3 : 1);
         window.NLE.rate = next;
         if (v2) v2.playbackRate = next;
-        b.textContent = next + '×';
+        setSpeedLabel(b, next);
         b.classList.remove('on');
-        b.title = '播放速度 ' + next + '×，点击切换';
-        b.setAttribute('aria-label', b.title);
       }
     } else if (act === 'del' || act === 'del-row') {
       var dw2 = wrap(); if (dw2) delSet(dw2);
@@ -2303,6 +2301,14 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
   // ---------- 走带按钮注入 gradio 视频组件原生控制条（.controls .inner） ----------
   // 插入位置：原生 play-pause 按钮之后、原生 .time 时间栏之前
   //（最终顺序：原生播放 │ 上一帧 下一帧 │ 原生时间栏 │ 进度条 │ 音量 │ 全屏）
+  function setSpeedLabel(button, rate) {
+    var label = rate + '×', title = '播放速度 ' + label;
+    if (button.textContent !== label) button.textContent = label;
+    if (button.title !== title) {
+      button.title = title;
+      button.setAttribute('aria-label', title);
+    }
+  }
   function injectTc() {
     var mon = document.getElementById('nle_monitor'); if (!mon) return;
     var inner = mon.querySelector('.controls .inner')
@@ -2507,7 +2513,7 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
       if (v && Math.abs((v.playbackRate || 1) - window.NLE.rate) > 0.01)
         v.playbackRate = window.NLE.rate;
       var sb = q(".tl-btn[data-act='speed']");
-      if (sb) sb.textContent = window.NLE.rate + '×';
+      if (sb) setSpeedLabel(sb, window.NLE.rate);
     }
     var delBtn = q(".tl-btn[data-act='del']");
     if (delBtn) delBtn.disabled = busyNow || !!frameWritePending() || (!window.NLE.selSet.size && window.NLE.kfSel < 0);
@@ -2530,6 +2536,7 @@ window.NLE = window.NLE || {loop: false, sel: -1, kfSel: -1,
       x.className = 'tl-track-x';
       x.textContent = '×';
       x.title = '删除轨道（可撤销）';
+      x.setAttribute('aria-label', '删除轨道 ' + nm);
       x.addEventListener('click', function (ev) {
         ev.preventDefault(); ev.stopPropagation();
         if (editingLocked()) return;
@@ -3067,7 +3074,7 @@ body { overflow-x: auto !important; }
 #route_pop_wrap .modal-card:not(:has(.modal-card)) {
   transform: none !important; inset: 0 !important; margin: auto !important;
   position: fixed !important;
-  height: min(564px, 100dvh - 36px) !important; max-height: calc(100dvh - 36px) !important;
+  height: fit-content !important; max-height: min(564px, 100dvh - 36px) !important;
   width: min(var(--panel-width), 100vw - 32px) !important; min-width: 0 !important;
   display: flex !important; flex-flow: column nowrap !important; gap: 0 !important;
   align-items: stretch !important; justify-content: flex-start !important;
@@ -3092,8 +3099,10 @@ body { overflow-x: auto !important; }
               font-weight: 400 !important; color: #999 !important; }
 .modal-body > * { margin-top: 4px !important; margin-bottom: 4px !important; }
 .pop-close { flex: 0 0 30px !important; min-width: 30px !important;
+             font-size: 0 !important; padding: 0 !important; gap: 0 !important;
              background: transparent !important;
              border-color: transparent !important; color: #8a8a90 !important; }
+.pop-close img { width: 13px !important; height: 13px !important; }
 .pop-close:hover { background: #202226 !important; color: #e8e8ea !important; }
 .nle-center { flex: 0 0 calc(min(1920px, 100vw - 128px) - 700px) !important;
               min-width: 480px !important;
@@ -3499,7 +3508,7 @@ body { overflow-x: auto !important; }
   pointer-events: none; }
 #nle_monitor:has(video:not([src]))::after,
 #nle_monitor:not(:has(video))::after {
-  content: '上传视频后可预览'; position: absolute; left: 0; right: 0;
+  content: '暂无视频'; position: absolute; left: 0; right: 0;
   top: 50%; z-index: 4; transform: translateY(9px); text-align: center;
   color: #939ba7; font-size: 13px; pointer-events: none; }
 /* 按钮层级：开始运行=唯一实心琥珀主按钮 / 预处理·渲染=描边琥珀幽灵 / 确认=中性描边次按钮 */
@@ -3670,7 +3679,7 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
     max-height: var(--upload-height) !important;
   }
   #main_row #vid_acc #video_src > * { max-height: var(--upload-height) !important; }
-  /* 保留原生上传按钮和读屏文案；单行提示让开顶部标题，不接管点击和拖放。 */
+  /* 保留原生上传按钮和读屏文案，只显示一行居中的导入入口。 */
   #main_row #video_src button.upload-container:has([data-testid="upload-text"]) {
     position: relative; box-sizing: border-box; height: var(--upload-height) !important;
     min-height: 0 !important;
@@ -3680,7 +3689,7 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
     min-height: 0 !important; overflow: hidden !important; clip-path: inset(50%);
   }
   #main_row #video_src button.upload-container:has([data-testid="upload-text"])::after {
-    content: '点击或拖入视频' / ''; position: absolute; inset: 26px 0 0;
+    content: '点击或拖入视频' / ''; position: absolute; inset: 0;
     display: grid; place-items: center; pointer-events: none;
     white-space: nowrap; font-size: 12px; color: #c8c8cc;
   }
@@ -3994,7 +4003,7 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
   --block-label-background-fill: transparent !important;
   --block-title-background-fill: transparent !important;
   box-sizing: border-box; width: 100% !important; min-width: 0 !important; min-height: 0 !important;
-  display: flex !important; flex: 1 1 0 !important; flex-flow: column nowrap !important;
+  display: flex !important; flex: 1 1 auto !important; flex-flow: column nowrap !important;
   align-items: stretch !important; justify-content: flex-start !important; gap: var(--panel-gap) !important;
   margin: 0 !important; padding: 10px var(--panel-padding) 14px !important;
   overflow: hidden auto !important; overflow-anchor: none; scroll-padding-block: 16px; scroll-behavior: auto;
@@ -4305,7 +4314,7 @@ button.btn-amber-ghost.disabled, .btn-amber-ghost button.disabled { opacity: .45
 #main_row .nle-side > #assess_cfg_btn { grid-row: 7; }
 #main_row .nle-side > #assess_cfg_btn { margin: 0 !important; bottom: 0; }
 /* 空态不过度留白；有选区时优先给信息卡，日志始终有自己的滚动视口。 */
-#main_row #clip_info { flex: 0 1 clamp(112px, 20%, 190px) !important; overscroll-behavior: contain; }
+#main_row #clip_info { flex: 0 1 78px !important; overscroll-behavior: contain; }
 #main_row #clip_info:has(.ci-tbl) { flex-basis: min(66%, 490px) !important; }
 #main_row #clip_info .ci-title { display: flex; justify-content: space-between; align-items: baseline;
   gap: 8px; white-space: nowrap; margin: 0; }

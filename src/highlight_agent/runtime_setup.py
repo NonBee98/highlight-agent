@@ -9,7 +9,15 @@ from . import bootstrap
 
 _guard = threading.Condition()
 _console = None  # Only the GUI opts in. Never write into the CLI's JSON streams.
-_INCOMPLETE = bootstrap._ERRORS['incomplete'] + '。'
+
+
+def _runtime_note(reason):
+    if not bootstrap.needs_worker_python():
+        return bootstrap.error_message(reason) + '。'
+    if reason == 'worker-abi':
+        return '本地 AI 需用 Python 3.12 单独安装。'
+    problem = bootstrap._ERRORS[reason].partition('。')[0]
+    return f'{problem}。用 Python 3.12 运行 python -m highlight_agent.bootstrap --repair'
 
 
 def use_console(stream):
@@ -71,11 +79,12 @@ class _Attempt:
             label = ' ' + mode.upper() if mode else ''
             self.publish('ready', f'独立 PyTorch{label} 运行库已就绪。')
         elif state == 'incomplete' or mode is not None:
-            self.publish('failed', _INCOMPLETE)
+            self.publish('failed', _runtime_note('incomplete'))
         elif state in ('existing', 'legacy'):
-            self.publish('skipped', bootstrap._ERRORS[state] + '。')
+            self.publish('skipped', _runtime_note(state))
         elif state == 'missing':
-            text = ('离线模式，仅可使用本地安装包。' if bootstrap.offline_requested() else
+            text = (_runtime_note('worker-abi') if bootstrap.needs_worker_python() else
+                    '离线模式，仅可使用本地安装包。' if bootstrap.offline_requested() else
                     '尚未安装 PyTorch，可在「设置 → 通用 → 本地模型」安装。')
             self.publish('skipped', text)
         else:
@@ -145,8 +154,10 @@ def wait(cancel, report):
         # Auto-start may be disabled while another process writes the worker.
         try:
             state = bootstrap.ai_state()
+            if state == 'missing' and bootstrap.needs_worker_python():
+                return _runtime_note('worker-abi')
             if state in ('busy', 'incomplete', 'existing', 'legacy'):
-                return bootstrap._ERRORS[state] + '。'
+                return bootstrap.error_message(state) + '。'
         except Exception as exc:
             return bootstrap.safe_error(exc)
     return None

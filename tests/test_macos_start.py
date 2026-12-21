@@ -26,9 +26,11 @@ class MacStartup(unittest.TestCase):
     def test_dependencies(self):
         requirements = Path(__file__).resolve().parents[1] / 'requirements.txt'
         pins = [Requirement(s) for s in requirements.read_text('utf-8').splitlines() if s and not s.startswith('#')]
-        for system, cv, np in [('darwin', '>=4.12.0.88,<4.13', '>=2.2.6,<2.3'),
-                               ('linux', '>=5.0.0.93,<5.2', '>=2.4.6,<3')]:
-            env = {'sys_platform': system, 'platform_machine': 'x86_64'}
+        for system, py, cv, np in [('darwin', '3.12', '>=4.12.0.88,<4.13', '>=2.2.6,<2.3'),
+                                   ('darwin', '3.13', '>=4.12.0.88,<4.13', '>=2.2.6,<2.3'),
+                                   ('darwin', '3.14', '>=4.11.0.86,<4.14', '>=2.4.6,<3'),
+                                   ('linux', '3.14', '>=5.0.0.93,<5.2', '>=2.4.6,<3')]:
+            env = {'sys_platform': system, 'platform_machine': 'x86_64', 'python_version': py}
             selected = [r for r in pins if not r.marker or r.marker.evaluate(env)]
             for name, spec in [('opencv-python-headless', cv), ('numpy', np), ('portable-ffmpeg-full', '==0.5.0')]:
                 self.assertEqual([r.specifier for r in selected if r.name == name],

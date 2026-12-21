@@ -154,7 +154,7 @@ SPLIT_JS = r"""
       p.sign = p.name === 'left' ? 1 : -1;
       el.dataset.haSplit = p.name;
       el.tabIndex = 0;
-      el.title = p.label + ' · 拖动或用方向键调整，Shift 微调，双击或按 Enter 复位';
+      el.title = p.label + '（双击复位）';
       el.setAttribute('role', 'separator');
       el.setAttribute('aria-label', p.label);
       if (p.fold) makeButton(p);
