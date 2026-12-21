@@ -8,7 +8,8 @@ version = "1.5.3"
 description = "Video editing for Windows, Linux, WSL2, Intel Macs and Apple Silicon, with optional AI highlight selection"
 readme = "README.md"
 requires-python = ">=3.11"
-license-files = ["THIRD_PARTY_NOTICES.txt"]
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.txt"]
 classifiers = [
     "Operating System :: POSIX :: Linux",
     "Operating System :: MacOS :: MacOS X",

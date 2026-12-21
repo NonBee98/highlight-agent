@@ -43,7 +43,7 @@ _ICONS = '''check clapperboard download minus pause play plus redo repeat reset 
 skip-back skip-forward square-plus trash undo x zoom-in zoom-out'''
 _PKG = 'src/highlight_agent'
 _FILES = {
-    '.': ('pyproject.toml', 'requirements.txt', 'requirements-windows.lock', 'README.md', 'THIRD_PARTY_NOTICES.txt'),
+    '.': ('pyproject.toml', 'requirements.txt', 'requirements-windows.lock', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.txt'),
     _PKG: ('requirements-wemm.txt', *(m + '.py' for m in _PACKAGE.split())),
     _PKG + '/agent': tuple(m + '.py' for m in _AGENT.split()),
     _PKG + '/assets': ('mobile_graph.bin',),
@@ -123,7 +123,8 @@ def _stage(source, build):
     backend, project, tools = spec['build-system'], spec['project'], spec['tool']['setuptools']
     if (backend.get('build-backend') != 'setuptools.build_meta' or 'backend-path' in backend
             or project['name'] != 'highlight-agent' or project['dynamic'] != ['dependencies']
-            or project['readme'] != 'README.md' or project['license-files'] != ['THIRD_PARTY_NOTICES.txt']
+            or project['readme'] != 'README.md' or project.get('license') != 'LicenseRef-MITNC-1.0'
+            or project['license-files'] != ['LICENSE', 'THIRD_PARTY_NOTICES.txt']
             or tools['dynamic'] != {'dependencies': {'file': ['requirements.txt']}}
             or tools.keys() - {'dynamic', 'package-dir', 'packages', 'include-package-data', 'package-data'}
             or tools['package-dir'] != {'': 'src'} or tools['packages'] != ['highlight_agent', 'highlight_agent.agent']

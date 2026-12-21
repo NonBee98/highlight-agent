@@ -108,7 +108,7 @@ def install_editor(source, python, env, pip, wheels):
     # Keep build/ and *.egg-info out of the original source tree.
     build = Path(env['TMPDIR']) / 'source'
     build.mkdir()
-    for pattern in ('pyproject.toml', 'requirements.txt', 'README.md', 'THIRD_PARTY_NOTICES.txt',
+    for pattern in ('pyproject.toml', 'requirements.txt', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.txt',
                     'src/highlight_agent/*.py', 'src/highlight_agent/agent/*.py',
                     'src/highlight_agent/assets/icons/*.svg', 'src/highlight_agent/assets/mobile_graph.bin',
                     'src/highlight_agent/requirements*.txt', 'requirements-wemm.txt'):

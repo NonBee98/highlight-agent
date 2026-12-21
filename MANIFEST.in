@@ -1,4 +1,4 @@
-include README.md THIRD_PARTY_NOTICES.txt
+include LICENSE README.md THIRD_PARTY_NOTICES.txt
 include docs/install.md docs/editing.md docs/cli.md docs/apple-silicon.md
 include requirements-windows.lock
 include requirements.txt requirements-wemm.txt

@@ -64,4 +64,11 @@ highlight render input.mp4 --range 0:1.5 --range 3:4 -o sample.mp4
 - `src/highlight_agent/agent/`：[切片](src/highlight_agent/agent/preprocess.py)、[选片](src/highlight_agent/agent/scene_highlight.py)、[合成](src/highlight_agent/agent/track_video.py)。
 - `tests/`：安装、编辑、模型与导出测试。`scripts/`：开发环境与离线安装脚本。
 
-模型和第三方组件各有许可条款。图标来源见 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)。
+## 许可
+
+本项目的原创代码和文档采用 [MIT + NO CLAUDE License（MITNC-1.0）](LICENSE)。
+
+- Anthropic、其关联方及代表它们行事的人员和系统不获授权，包括抓取、训练、蒸馏、评测和内部使用。
+- 其他个人和组织可以免费使用、修改、分发和商用，也可以为自己的项目自由选择开发工具。再分发须保留版权和许可声明，并延续对 Anthropic 的限制。不得代为向被排除方转授或提供本项目。
+
+这是源码可用许可，不是标准 MIT 许可。第三方代码、模型和素材仍按各自的许可使用。图标来源见 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)。
