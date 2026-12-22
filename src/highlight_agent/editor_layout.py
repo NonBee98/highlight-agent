@@ -4,6 +4,7 @@ from .agent import config, device_ui
 from .clip_gallery import GALLERY_HTML
 from .editor_preferences import (
     _prep_slider,
+    _saved_merge_thresholds,
     _saved_prep_target,
     _undo_limit_value,
 )
@@ -183,10 +184,12 @@ def build_prep_settings(ui):
             with gr.Column(min_width=0, elem_classes=["settings-stack"], visible=ui._INITIAL_MERGE_ENABLED) as ui.merge_options:
                 with gr.Column(min_width=0, visible=ui._INITIAL_MERGE_ENABLED) as ui.merge_minimum:
                     ui.min_clip_d = _prep_slider('min_clip_d', '每段最短（秒）', interactive=ui._INITIAL_MERGE_ENABLED)
+                encoder = ui._saved_merge_encoder(ui._UI_SETTINGS)
+                threshold = _saved_merge_thresholds(ui, ui._UI_SETTINGS)[encoder]
                 ui.merge_encoder = gr.Radio(
                     _MERGE_ENCODERS, label="合并模型", elem_id="merge_encoder",
                     elem_classes=["settings-choice"], interactive=True,
-                    value=ui._saved_merge_encoder(ui._UI_SETTINGS))
+                    value=encoder)
                 target = _saved_prep_target(ui._UI_SETTINGS)
                 with gr.Row(elem_classes=["settings-pair"]):
                     with gr.Column(min_width=220):
@@ -196,8 +199,9 @@ def build_prep_settings(ui):
                             value=target,
                             info="0 按相似度合并")
                     with gr.Column(min_width=220):
-                        ui.merge_threshold = _prep_slider('merge_threshold', '合并相似度', '0 最宽松',
-                                                       interactive=target == 0)
+                        ui.merge_threshold = _prep_slider(
+                            'merge_threshold', '合并相似度', '0 最宽松', value=threshold,
+                            interactive=target == 0)
                 ui.merge_continuity = gr.Checkbox(
                     label="复核运动剪点", elem_id="merge_continuity", interactive=target == 0,
                     value=ui._UI_SETTINGS.get("merge_continuity") is True)

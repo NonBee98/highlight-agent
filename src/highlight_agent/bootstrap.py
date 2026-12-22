@@ -41,6 +41,10 @@ _ERRORS = {
     'editor-abi': '当前 Python ABI 暂无编辑器安装锁。' + _USE_PIP,
     'glibc': 'CPython 3.15 锁定的 orjson 需要 glibc 2.39 或更高版本。' + _USE_PIP,
     'worker-abi': _AI_PYTHON,
+    'disabled': 'HIGHLIGHT_AUTO_RUNTIME=0 禁用了自动安装。请取消该设置后重试，或仅安装编辑器',
+    'editor': '编辑器依赖或安装路径检查失败。请在同一虚拟环境重新安装编辑器并运行 python -m pip check',
+    'media': 'FFmpeg/ffprobe 校验或 MP4 读写失败。请检查媒体工具安装和用户数据目录权限',
+    'smart-cut': '智能镜头切运行库未通过校验，请检查离线包或重新安装独立运行库',
     'space': '磁盘空间不足', 'access': '目录权限不足或文件被占用',
     'exists': '安装目录或文件已存在，未覆盖', 'network': '无法下载依赖包，请检查网络',
     'busy': '另一进程正在安装 PyTorch，请等待完成后再试',
@@ -685,11 +689,11 @@ def _ensure_ai(mode, *, offline, bundle, progress=None):
     return ensure_ai(mode, offline=offline, bundle=bundle, progress=progress)
 
 
-def _editor_without_ai(mode):
-    """Only an automatic editor install may finish without a new cp312 worker."""
+def _editor_without_ai(mode, *, required=False):
+    """The optional setup API may skip an unsupported worker, not a full install."""
     if not needs_worker_python() or ai_state() != 'missing':
         return False
-    if mode != 'auto':
+    if required or mode != 'auto':
         raise InstallError('worker-abi')
     print('仅安装了编辑器，未安装 PyTorch。' + _AI_PYTHON + '。', flush=True)
     return True

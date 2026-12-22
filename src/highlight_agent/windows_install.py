@@ -46,7 +46,7 @@ _PKG = 'src/highlight_agent'
 _FILES = {
     '.': ('pyproject.toml', 'requirements.txt', 'requirements-windows.lock', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.txt'),
     _PKG: ('requirements-wemm.txt', *(m + '.py' for m in _PACKAGE.split())),
-    _PKG + '/agent': tuple(m + '.py' for m in _AGENT.split()),
+    _PKG + '/agent': ('cpubone_nano.onnx', *(m + '.py' for m in _AGENT.split())),
     _PKG + '/assets': ('mobile_graph.bin',),
     _PKG + '/assets/icons': tuple(m + '.svg' for m in _ICONS.split()),
 }
@@ -129,7 +129,7 @@ def _stage(source, build):
             or tools['dynamic'] != {'dependencies': {'file': ['requirements.txt']}}
             or tools.keys() - {'dynamic', 'package-dir', 'packages', 'include-package-data', 'package-data'}
             or tools['package-dir'] != {'': 'src'} or tools['packages'] != ['highlight_agent', 'highlight_agent.agent']
-            or tools['package-data'] != {'highlight_agent': ['assets/icons/*.svg', 'assets/mobile_graph.bin',
+            or tools['package-data'] != {'highlight_agent': ['assets/icons/*.svg', 'assets/mobile_graph.bin', 'agent/cpubone_nano.onnx',
                                                             'requirements-wemm.txt']}
             or len(backend['requires']) != 1 or not re.fullmatch(r'setuptools>=[0-9.]+', backend['requires'][0])):
         raise ValueError
@@ -271,8 +271,7 @@ def _install(source, args):
     external = os.getenv('HIGHLIGHT_PORTABLE') == '1' or 'HIGHLIGHT_WEMM_PYTHON' in os.environ
     if external and args.mode in ('cpu', 'cuda'):
         raise bootstrap.InstallError('external')
-    skip = (args.mode == 'editor-only' or external
-            or (args.mode == 'auto' and os.getenv('HIGHLIGHT_AUTO_RUNTIME') == '0'))
+    mode = 'full' if args.mode == 'auto' else args.mode
     with ExitStack() as stack:
         win_media.pin_directory(stack, source)
         tmp, _ = stack.enter_context(_owned(source, temporary=True))
@@ -289,13 +288,16 @@ def _install(source, args):
             # but end rollback here: a worker failure leaves a usable editor.
             stack.enter_context(pins.pop_all())
         print(r'启动编辑器：.\.venv\Scripts\highlight-agent.exe', flush=True)
-        if skip:
+        if mode == 'editor-only':
             print('仅安装编辑器，未修改独立 PyTorch 运行库。')
             return 0
-        if bootstrap._editor_without_ai(args.mode):
-            return 0
+        if external:
+            raise bootstrap.InstallError('external')
+        if mode == 'full' and os.getenv('HIGHLIGHT_AUTO_RUNTIME') == '0':
+            raise bootstrap.InstallError('disabled')
+        bootstrap._editor_without_ai(args.mode, required=True)
         env.update(HIGHLIGHT_HOME=str(home), HIGHLIGHT_RUNTIME_ROOT=str(runtime))
-        cmd = ['-m', 'highlight_agent.bootstrap', '--' + args.mode]
+        cmd = ['-m', 'highlight_agent.bootstrap', '--' + mode]
         if args.bundle is not None:
             cmd.extend(['--bundle', str(cache)])
         if offline:
@@ -308,7 +310,7 @@ def _install(source, args):
                 print('独立运行库未完成，已保留编辑器。请在 CPython 3.12 环境中检查或修复运行库。', file=sys.stderr)
                 return 130 if isinstance(exc, KeyboardInterrupt) else 1
             print('独立运行库未完成，已保留可用编辑器。请在源码目录重试：',
-                  r'.\.venv\Scripts\python.exe -I -m highlight_agent.bootstrap --' + args.mode,
+                  r'.\.venv\Scripts\python.exe -I -m highlight_agent.bootstrap --' + mode,
                   '--bundle "DIR"' if args.bundle is not None else '', '--offline' if offline else '',
                   '（DIR 替换为原依赖包目录）' if args.bundle is not None else '', file=sys.stderr)
             return 130 if isinstance(exc, KeyboardInterrupt) else 1

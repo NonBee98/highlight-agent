@@ -103,7 +103,7 @@ def _bind_models(cancel, session, current):
         except Exception as exc:
             if device_ui.device_error(exc):
                 raise accel.DeviceError from None
-            name = {'wemm': 'WeMM', 'mobile': 'MobileNet', 'viclip': 'ViCLIP'}[key]
+            name = {'wemm': 'WeMM', 'mobile': 'CPUBone-Nano', 'viclip': 'ViCLIP'}[key]
             error = f'{name} 准备失败，请在「设置 → 通用 → 本地模型」检查。'
         finally:
             pending.clear()

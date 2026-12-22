@@ -38,7 +38,7 @@ class OnnxPathTest(unittest.TestCase):
         self.parse.assert_not_called()
 
     def test_oversized_file_is_not_parsed_even_with_matching_digest(self):
-        data = bytes(8 * 1024 * 1024 + 1)
+        data = bytes(shot_features._MAX_MODEL_BYTES + 1)
         self.model.write_bytes(data)
         with patch.object(shot_features, '_SHA', hashlib.sha256(data).hexdigest()), \
              self.assertRaises(ValueError):

@@ -3,9 +3,8 @@
 No UI or inference framework imports. Only model keys cross the caller boundary;
 paths, file names, sources, sizes and digests come from the installed application.
 """
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager
 import os
-import shutil
 import sys
 import threading
 import time
@@ -17,7 +16,7 @@ from . import weight_manager as wm
 # dependency install: it is never a cancellable weight download.
 guard = threading.Lock()
 active = {}
-_NAMES = {'mobile': 'MobileNet', **wm._NAMES}
+_NAMES = {'mobile': 'CPUBone-Nano', **wm._NAMES}
 _UNSUPPORTED = '不支持的本地模型'
 _BUSY = '已有模型下载、校验或运行库安装任务，请稍后再试。'
 _NETWORK = ('等待网络', '正在重试', '已恢复下载')
@@ -25,62 +24,46 @@ _FAILURE = '安装失败，请检查网络、磁盘空间、目录权限或文�
 _RUNTIME = '独立 AI 运行库或 PyTorch 组件未就绪，请在「设置 → 通用 → 本地模型」检查运行库。'
 
 
-def _mobile_target():
-    from .agent import shot_features
-    target = shot_features._MODEL
-    if target.name != 'shot_features.onnx':
-        raise wm.WeightError('MobileNet 路径异常，未写入')
-    return target.parent, wm._File(target.name, '', shot_features._SHA, 3_706_203)
-
-
-def _mobile_ready(fd, model, cancel=None):
-    have, missing = wm._inspect(fd, (model,))
-    if not missing:
-        if wm._digest(fd, model.name, have[model], cancel).hex() != model.sha:
-            raise wm.WeightError('MobileNet 校验失败，请移走异常文件再下载，未覆盖')
-        return True
-    # Check the bundled template before opening a connection. restore() checks
-    # the exact bytes it consumes again before reconstructing the ONNX graph.
-    from . import mobile_restore
-    graph = mobile_restore._GRAPH
-    with wm._directory(graph.parent) as folder:
-        info = wm._stat(folder, graph.name)
-        if (info.st_size != 21_624 or
-                wm._digest(folder, graph.name, info, cancel).hex() != mobile_restore._GRAPH_SHA):
-            raise wm.WeightError('MobileNet 网络结构校验失败，请恢复应用原文件')
-    return False
-
-
-def _mobile_state():
+def _check_bundled(cancel=None):
+    """Both routes use the same bundled CPU model. Never fetch the old backbone."""
+    import hashlib
+    from pathlib import Path
+    from .agent import shot_features as sf
+    path = Path(__file__).parent / 'agent' / 'cpubone_nano.onnx'
+    if cancel is not None:
+        wm._check(cancel)
+    if path != sf._MODEL or path.is_symlink() or not path.is_file():
+        raise wm.WeightError('内置特征模型缺失，请恢复应用文件。')
     if sys.platform == 'win32':
-        from . import weight_win
-        return weight_win.mobile_state()
-    folder, model = _mobile_target()
-    with wm._locked_directory(folder) as fd:
-        if _mobile_ready(fd, model):
-            return 'ready'
-        return 'local' if wm._mobile_input(fd) is not None else 'missing'
+        from .weight_win import reader
+        stream = reader(path)
+    else:
+        stream = path.open('rb')
+    with stream as src:
+        data = src.read(sf._MAX_MODEL_BYTES + 1)
+    if len(data) > sf._MAX_MODEL_BYTES or hashlib.sha256(data).hexdigest() != sf._SHA:
+        raise wm.WeightError('内置特征模型校验失败，请恢复应用文件。')
+    if cancel is not None:
+        wm._check(cancel)
+    return len(data)
 
 
 def _inventory(key):
     if key == 'mobile':
-        state = _mobile_state()
-        return ([] if state == 'ready' else [wm._MOBILE]), state == 'local'
+        _check_bundled()
+        return [], False
     missing = wm._missing(key)
     return missing, key == 'wemm' and list(missing) == [wm._MANIFEST]
 
 
 def mobile_status() -> str:
     try:
-        if sys.platform == 'win32':
-            return wm.status('mobile')
-        return wm._mobile_status(_mobile_state())
+        _check_bundled()
+        return 'CPUBone-Nano 已就位，校验通过'
     except wm.WeightError as exc:
         return str(exc)
-    except FileNotFoundError:
-        return 'MobileNet 模型目录或网络结构缺失，请检查安装'
     except (OSError, ImportError, ValueError, RuntimeError):
-        return 'MobileNet 无法检查，请检查应用组件和目录权限'
+        return 'CPUBone-Nano 无法检查，请恢复应用文件。'
 
 
 def status(key) -> str:
@@ -91,31 +74,9 @@ def status(key) -> str:
 
 
 def _mobile(progress, cancel):
-    if sys.platform == 'win32':
-        return wm.install('mobile', progress, cancel)
-    from .mobile_restore import restore
-    folder, model = _mobile_target()
-    with ExitStack() as deferred, wm._locked_directory(folder, write=True) as fd, ExitStack() as temps:
-        wm._emit(progress, 0., '检查本地文件', model.name, 0, model.size)
-        wm._check(cancel)
-        if _mobile_ready(fd, model, cancel):
-            wm._emit(progress, 1., '本地校验通过', model.name, model.size, model.size)
-            return 'MobileNet 已就位，校验通过'
-        if shutil.disk_usage(fd).free < model.size + (32 << 20):
-            raise wm.WeightError('磁盘空间不足，请预留至少 38 MB')
-        with wm._stage_posix(fd, temps, deferred) as (tmp, dst):
-            raw, action = wm._mobile_source(fd, progress, cancel)
-            data = restore(raw)
-            wm._check(cancel)
-            if len(data) != model.size:
-                raise wm.WeightError('MobileNet 模型大小不符，未安装')
-            wm._emit(progress, .98, '校验安装文件', model.name, len(data), model.size)
-            wm._check(cancel)
-            dst.write(data)
-            info = wm._verify_write(model, dst, cancel)
-        wm._publish_posix(folder, fd, {}, {model: (tmp, info)}, cancel, deferred)
-    wm._emit(progress, 1., action + '并校验完成', model.name, model.size, model.size)
-    return f'MobileNet {action}完成，校验通过'
+    _check_bundled(cancel)
+    progress(1., '内置模型校验通过')
+    return 'CPUBone-Nano 已就位，校验通过'
 
 
 @contextmanager

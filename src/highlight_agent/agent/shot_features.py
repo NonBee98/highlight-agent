@@ -5,13 +5,11 @@ from pathlib import Path
 
 import numpy as np
 
-from .config import ROOT_DIR
-
-
-# MobileNetV3-Small ImageNet，去掉分类头。输出全局平均池化的 576 维特征。
-_MODEL = Path(ROOT_DIR) / 'assets' / 'shot_features.onnx'
-_MAX_MODEL_BYTES = 8 * 1024 * 1024
-_SHA = '3308ff3e78f0219ebd5432f4bbf7ebf182d4750478f695c9f5df32842b20ccc9'
+# CPUBone-Nano 的末层空间均值，不经过分类头。L2 归一化在推理后完成。
+_MODEL = Path(__file__).with_name('cpubone_nano.onnx')
+_MAX_MODEL_BYTES = 9 * 1024 * 1024
+_SHA = '83924c46bffb1a9a3b4061c42cf60392eda7a8c6d8f60d35fbc25e4f0c7025ac'
+_DIM = 192
 _SHAPE = (96, 160, 3)
 _BYTES = math.prod(_SHAPE)
 _MEAN = np.float32([.485, .456, .406])
@@ -26,7 +24,9 @@ def _encoder():
         raise ValueError('切片特征模型校验失败')
     # 直接解析已校验的字节，避免 OpenCV 在 Windows 上重新打开中文路径。
     # 每个任务独立的 CPU net，避免多个会话交错 setInput/forward。
-    return cv2.dnn.readNetFromONNX(np.frombuffer(data, dtype=np.uint8))
+    net = cv2.dnn.readNetFromONNX(np.frombuffer(data, dtype=np.uint8))
+    net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)  # 默认目标为 CPU。
+    return net
 
 
 def _indices(start, end, count):
@@ -40,10 +40,21 @@ def _indices(start, end, count):
     return sorted({left + int((right - left - 1) * f + .5) for f in (.12, .5, .88)})
 
 
+def _inputs(pixels):
+    from PIL import Image, ImageOps
+    x = np.empty((len(pixels), 3, 224, 224), dtype=np.float32)
+    for i, rgb in enumerate(pixels):
+        image = ImageOps.pad(Image.fromarray(rgb), (224, 224), color=(124, 116, 104))
+        x[i] = np.asarray(image).transpose(2, 0, 1)
+    x /= 255.
+    x -= _MEAN[:, None, None]
+    x /= _STD[:, None, None]
+    return x
+
+
 def _embed(net, pixels):
-    x = (pixels.astype(np.float32) / 255. - _MEAN) / _STD
-    net.setInput(np.ascontiguousarray(x.transpose(0, 3, 1, 2)))
-    y = net.forward().reshape(len(x), 576)
+    net.setInput(_inputs(pixels))
+    y = net.forward().reshape(len(pixels), _DIM)
     length = np.linalg.norm(y, axis=1, keepdims=True)
     if not np.isfinite(length).all() or (length < 1e-7).any() or (np.abs(y) > 1000).any():
         raise ValueError('切片特征值异常')
@@ -61,7 +72,7 @@ def extract(raw_path, clips):
     if not indices:
         return [None] * len(groups)
     net = _encoder()
-    vectors = np.empty((len(indices), 576), dtype=np.float32)
+    vectors = np.empty((len(indices), _DIM), dtype=np.float32)
     # 只读取需要推理的帧，避免把长片的全部 RGB 常驻内存。
     with path.open('rb') as stream:
         for base in range(0, len(indices), 16):

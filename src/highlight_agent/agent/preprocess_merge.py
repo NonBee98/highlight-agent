@@ -3,7 +3,7 @@ import os
 import time
 
 from . import acceleration as accel
-from .preprocess_media import DEFAULTS, _RAW_FRAME_BYTES, _check_cancel
+from .preprocess_media import MERGE_THRESHOLDS, _RAW_FRAME_BYTES, _check_cancel
 
 
 class ModelPreparationError(RuntimeError):
@@ -27,13 +27,15 @@ def _continuity_options(enabled, encoder, target, threshold):
 
 
 def _partition(clips, features, minimum, maximum, seams, *,
-               merge_threshold=DEFAULTS["merge_threshold"], centers=None, candidate_centers=None,
+               merge_threshold=None, centers=None, candidate_centers=None,
                merge_continuity=False):
     from .shot_merge import partition
 
     options = {} if centers is None else {"centers": centers}
     if candidate_centers is not None:
         options["candidate_centers"] = candidate_centers
+    if merge_threshold is None:
+        merge_threshold = MERGE_THRESHOLDS["viclip" if options else "mobilenet"]
     if merge_continuity is True:
         options["merge_continuity"] = True
     result = partition([dict(c) for c in clips], features, minimum, maximum,
@@ -101,10 +103,10 @@ class VisualMerge:
         self.seams = seams
         self.minimum = minimum
         self.maximum = maximum
-        self.threshold = merge_threshold
+        self.threshold = MERGE_THRESHOLDS[merge_encoder] if merge_threshold is None else merge_threshold
         self.requested = merge_encoder
         self.target = target_clips
-        self.continuity = _continuity_options(merge_continuity, merge_encoder, target_clips, merge_threshold)
+        self.continuity = _continuity_options(merge_continuity, merge_encoder, target_clips, self.threshold)
         self.report = report
         self.cancel_event = cancel_event
         self.reporting = False
@@ -126,7 +128,7 @@ class VisualMerge:
             self.stage = 'mobile'
             from .shot_features import extract
             _prepare_model(self.cancel_event, 'mobile')
-            self._notify(.90, "正在用 MobileNet 分析相邻切片的画面")
+            self._notify(.90, "正在用 CPUBone-Nano 分析相邻切片的画面")
             features = extract(raw_path, [dict(c) for c in clips])
             if len(features) != len(clips) or sum(f is not None for f in features) < 2:
                 raise ValueError("可供比较的片段特征不足")
@@ -141,11 +143,11 @@ class VisualMerge:
             if self.stage == 'sidecar':
                 self.fallback = "旁路抽帧失败，未取得足够的画面来比较切片。"
             elif isinstance(exc, ModelPreparationError):
-                self.fallback = str(exc) if str(exc).startswith('MobileNet') else f"MobileNet 准备失败：{exc}"
+                self.fallback = str(exc) if str(exc).startswith('CPUBone-Nano') else f"CPUBone-Nano 准备失败：{exc}"
             elif isinstance(exc, FileNotFoundError):
-                self.fallback = "未找到 MobileNet 模型文件。可到「设置 → 通用 → 本地模型」重试，或按提示打开官方网页手动下载。"
+                self.fallback = "未找到 CPUBone-Nano 模型文件，请在「设置 → 通用 → 本地模型」检查。"
             else:
-                self.fallback = "MobileNet 无法比较这些画面。请检查模型文件和切片长度。"
+                self.fallback = "CPUBone-Nano 无法比较这些画面。请检查模型文件和切片长度。"
             return None
 
     def _centers(self, clips, indices):
@@ -168,7 +170,7 @@ class VisualMerge:
     def _visual_partition(self, clips, features):
         self.stage = 'merge'
         if self.requested == "mobilenet":
-            self._notify(.92, "正在用 MobileNet 合并相似的切片")
+            self._notify(.92, "正在用 CPUBone-Nano 合并相似的切片")
             self.encoder = "mobilenet"
         use_centers = self.requested == "viclip"
         if self.target:
@@ -214,7 +216,7 @@ class VisualMerge:
         if self.fallback:
             return {
                 'sidecar': "旁路抽帧失败，仅校正片长",
-                'mobile': "MobileNet 未能比较画面，仅校正片长",
+                'mobile': "CPUBone-Nano 未能比较画面，仅校正片长",
                 'viclip': "ViCLIP 未能比较画面，仅校正片长",
             }.get(self.stage, "未按画面合并，仅校正片长")
         if len(clips) < self.target:
@@ -236,6 +238,7 @@ class VisualMerge:
             "target_note": "",
             "visual": self.encoder is not None,
             "encoder": self.encoder,
+            "prefilter": "cpubone_nano" if not disabled and features is not None else None,
             "transcode_ms": round(transcode_s * 1000, 2),
             "elapsed_ms": 0.0 if disabled else round((time.perf_counter() - started) * 1000, 2),
         }

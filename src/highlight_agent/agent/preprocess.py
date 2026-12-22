@@ -133,7 +133,7 @@ def _transnet_frames(video, threshold, *, lease_fd=None, mps=None):
         return [float(s['start_frame']) for s in (shots or [])[1:] if s.get('start_frame', 0) > 0]
     with _transnet_device(torch, lease_fd=lease_fd) as device:
         from transnetv2_pytorch import TransNetV2
-        model = TransNetV2()
+        model = TransNetV2(device="cpu") if sys.platform in ("win32", "darwin") else TransNetV2()
         try:
             try:
                 model = model.to(device)
@@ -195,6 +195,13 @@ if __name__ == "__main__":
             mps['watch_parent'](parent)
             # A separate flag, never a CUDA mask/descriptor. Keep until exit.
             _mps_fd = mps['acquire_mps'](Path(_ROOT), parent)
+        elif len(sys.argv) == 6 and sys.platform in ('win32', 'darwin'):
+            # Only the CPU worker receives the verified sibling directory.
+            site = Path(sys.argv[3])
+            if (fd != -1 or site.parent != Path(sys.prefix).parent
+                    or not site.name.startswith('.smart-cut-') or not site.is_dir()):
+                raise RuntimeError('智能镜头切依赖路径无效')
+            sys.path.insert(0, str(site))  # Never process .pth files.
         elif len(sys.argv) not in (3, 5):
             raise RuntimeError('智能镜头切设备参数无效')
     except (RuntimeError, OSError, ValueError):
@@ -214,7 +221,7 @@ from .config import RUNS_DIR
 from .model_devices import check_visible as _check_visible, model_devices, native_ai_issue
 from ..bootstrap import transnet_python
 from .preprocess_media import (
-    DEFAULTS, _DEVICE_EVENT, _RAW_FRAME_BYTES, _check_cancel,
+    DEFAULTS, MERGE_THRESHOLDS, _DEVICE_EVENT, _RAW_FRAME_BYTES, _check_cancel,
     _complement, _merge_fragments, _merge_intervals, _quality_pass, _render_cleaned,
     cleaned_time, extract_iframes, extract_scene_frames, save_outputs,
     load_mapping, map_edl, map_time,
@@ -280,11 +287,31 @@ def _transnet_attempt(video, threshold, mask, cancel_event, *, mps=False):
                 raise accel.DeviceError("智能镜头切无法取得显卡锁") from None
         _check_cancel(cancel_event)
         # Keep the venv launcher path, not the target of its Python symlink.
-        cmd = [str(transnet_python() or sys.executable), "-I", "-B", os.path.abspath(__file__),
-               str(os.getpid()), str(fd), *(["mps"] if mps else []), video, str(threshold)]
+        python = transnet_python()
+        options = ["mps"] if mps else []
+        cwd = None
+        if python and (sys.platform == 'win32' or (sys.platform == 'darwin' and not accel.apple_silicon())):
+            from ..native_bundle import smart_site
+            options = [str(smart_site(Path(python).parents[2]))]
+            env.update(TORCH_COMPILE_DISABLE='1', TORCH_DEVICE_BACKEND_AUTOLOAD='0')
+            if sys.platform == 'win32':
+                from ..paths import data_root
+                from ..win_media import _CACHE_ID
+                # ffmpeg-python launches bare names. Use the directory pinned
+                # by windows_media, never the caller's working directory.
+                cwd = data_root() / 'media-tools' / f'windows-amd64-{_CACHE_ID}'
+                if not all((cwd / name).is_file() for name in ('ffmpeg.exe', 'ffprobe.exe')):
+                    raise RuntimeError('智能镜头切缺少 FFmpeg 或 ffprobe')
+                video = os.path.abspath(video)
+                tmp = stack.enter_context(tempfile.TemporaryDirectory(dir=data_root(), prefix='.smart-tmp-'))
+                env.update(USERNAME='highlight', USER='highlight', HOME=tmp, USERPROFILE=tmp,
+                           TEMP=tmp, TMP=tmp, TMPDIR=tmp, LOCALAPPDATA=tmp, APPDATA=tmp,
+                           PATH=os.pathsep.join((str(cwd), str(Path(env['SYSTEMROOT']) / 'System32'))))
+        cmd = [str(python or sys.executable), "-I", "-B", os.path.abspath(__file__),
+               str(os.getpid()), str(fd), *options, video, str(threshold)]
         proc = stack.enter_context(subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, errors="replace", env=env, start_new_session=True,
+            text=True, errors="replace", env=env, cwd=cwd, start_new_session=True,
             pass_fds=(fd,) if fd >= 0 else ()))
         stdout = _wait_transnet(proc, cancel_event)
     _check_cancel(cancel_event)
@@ -459,7 +486,7 @@ def _keyframe_clips(cleaned_path, seams, end, minimum, maximum, report, cancel_e
 
 
 def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimum, maximum,
-                      *, report, merge_threshold=DEFAULTS["merge_threshold"],
+                      *, report, merge_threshold=None,
                       merge_encoder=DEFAULTS["merge_encoder"], target_clips=0, cancel_event=None,
                       merge_continuity=False):
     """clips 为 None 时等净片编码完成后按关键帧初切。只有旁路编码失败才重试主路。"""
@@ -475,6 +502,8 @@ def _render_and_merge(video, cleaned_path, good, has_audio, clips, seams, minimu
         end = clips[-1]["end"]
         sample = not disabled and _needs_visual_merge(clips, seams, maximum, target_clips, minimum=minimum)
     features = None
+    if merge_threshold is None:
+        merge_threshold = MERGE_THRESHOLDS[merge_encoder]
     review = _continuity_options(merge_continuity, merge_encoder, target_clips, merge_threshold)
     merge = VisualMerge(cleaned_path, seams, minimum, maximum, merge_threshold=merge_threshold,
                         merge_encoder=merge_encoder, target_clips=target_clips, report=report,
@@ -515,7 +544,7 @@ def _validate_options(strategy, merge_encoder, target_clips, repeat_strength, me
                       min_clip_d, max_clip_d):
     if strategy not in STRATEGIES:
         raise ValueError(f"未知策略 {strategy}，可选：{STRATEGIES}")
-    if not isinstance(merge_encoder, str) or merge_encoder not in ("mobilenet", "viclip", "none"):
+    if not isinstance(merge_encoder, str) or merge_encoder not in MERGE_THRESHOLDS:
         raise ValueError("切片合并编码器 merge_encoder 只能为 mobilenet、viclip 或 none")
     if merge_encoder == "none":
         # 在片长冲突检查和原片初切前就停用碎段合并；统计记录实际生效的值。
@@ -524,6 +553,8 @@ def _validate_options(strategy, merge_encoder, target_clips, repeat_strength, me
         raise ValueError("目标切片数 target_clips 必须是 0 到 9999 之间的整数")
     if not 0 <= repeat_strength <= 1:
         raise ValueError("重复画面剔除强度必须在 0 到 1 之间")
+    if merge_threshold is None:
+        merge_threshold = MERGE_THRESHOLDS[merge_encoder]
     if (isinstance(merge_threshold, bool) or not isinstance(merge_threshold, Real)
             or not 0 <= merge_threshold <= 1):
         raise ValueError("切片合并余弦阈值 merge_threshold 必须是 0 到 1 之间的有限数")
@@ -662,7 +693,7 @@ def preprocess_video(video, run_dir=None, strategy="scene_cut",
                      min_clip_d=DEFAULTS["min_clip_d"],
                      max_clip_d=DEFAULTS["max_clip_d"],
                      progress=None, *, repeat_strength=DEFAULTS["repeat_strength"],
-                     merge_threshold=DEFAULTS["merge_threshold"],
+                     merge_threshold=None,
                      merge_encoder=DEFAULTS["merge_encoder"], target_clips=DEFAULTS["target_clips"],
                      cancel_event=None, merge_continuity=False):
     """质量过滤 + 预切片。产物：cleaned.mp4 / clips.json / mapping.json /

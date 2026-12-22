@@ -85,8 +85,8 @@ class PlainLabels(unittest.TestCase):
 
     def test_setting_effects_and_contextual_cloud_disclosure(self):
         ui = self.ui
-        self.assertEqual(ui.merge_encoder.choices, [('极速 · MobileNet', 'mobilenet'),
-                                                    ('精细 · ViCLIP', 'viclip')])
+        self.assertEqual(ui.merge_encoder.choices, [('极速 · CPUBone-Nano', 'mobilenet'),
+                                                    ('精细 · CPUBone-Nano + ViCLIP', 'viclip')])
         self.assertIsInstance(ui.merge_enabled, type(ui.use_black))
         self.assertEqual((ui.merge_enabled.elem_id, ui.merge_enabled.label), ('merge_enabled', '合并相邻切片'))
         self.assertEqual(ui.merge_encoder.label, '合并模型')

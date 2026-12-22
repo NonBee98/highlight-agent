@@ -14,7 +14,7 @@ SETTING = 'accel_device'
 NOT_READY = '设备不可用或不支持此操作。请在「设置 → 通用 → 加速设备」重新检测或选 CPU。'
 CLI_NOT_READY = '加速设备无效、未就绪或不支持此操作。请用 highlight devices 查看设备，或指定 --device cpu。'
 _STAGES = {'encode': '视频编码', 'decode': '视频解码', 'wemm': 'WeMM', 'viclip': 'ViCLIP',
-           'transnet': 'TransNet', 'mobile': 'MobileNet'}
+           'transnet': 'TransNet', 'mobile': 'CPUBone-Nano'}
 
 CSS = """
 #nle-tab #general_pop_wrap .modal-body { --panel-gap: 10px; }

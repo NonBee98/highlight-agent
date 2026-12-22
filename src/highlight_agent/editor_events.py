@@ -106,7 +106,7 @@ def connect_preferences(ui):
         ui.route_triggers = [ui.route.input, ui.auto.input]
     ui.prep_inputs = (ui.scene_th, ui.smart_th, ui.min_clip_d, ui.max_clip_d, ui.use_black, ui.black_th, ui.use_freeze,
                    ui.freeze_d, ui.use_blur, ui.blur_th, ui.use_motion, ui.motion_sensitivity, ui.repeat_strength,
-                   ui.merge_threshold, ui.merge_continuity)
+                   ui.merge_continuity)
     ui.prep_groups = [ui.prep_desc, ui.prep_scene_group, ui.prep_smart_group, ui.prep_len_group]
     ui.assess_fields = [ui.assess_local, ui.assess_provider, ui.assess_model]
     ui.app.load(ui._restore_route, None, [ui.route, ui.route_cfg_btn, *([ui.advanced_mode] if ui.SCENE_LAB else []),
@@ -114,7 +114,7 @@ def connect_preferences(ui):
                                    *(comp for comp, _ in ui.manual_inputs), ui.auto_clips, ui.auto_duration,
                                    *ui.overwrite_controls, ui.undo_limit, ui.undo_limit_value, ui.undo_preference,
                                    ui.shortcut_value, ui.p_strategy, ui.prep_cfg_btn, *ui.prep_groups, *ui.prep_inputs,
-                                   ui.merge_enabled, ui.merge_encoder, ui.merge_options, ui.merge_minimum, ui.prep_target_clips,
+                                   ui.merge_enabled, ui.merge_encoder, ui.merge_options, ui.merge_minimum, ui.prep_target_clips, ui.merge_threshold,
                                    ui.assess_cfg_btn, ui.assess_mode, *ui.assess_fields, ui.assess_model_owner, ui.assess_api_key],
              queue=False, show_progress="hidden", api_visibility="private")
     ui.assess_save = dict(trigger_mode="always_last", show_progress="hidden", api_visibility="private",
@@ -164,12 +164,16 @@ def connect_route_selection(ui):
     ui.preference_event = dict(queue=True, trigger_mode='always_last', concurrency_limit=1,
                             show_progress='hidden', api_visibility='private')
     ui.local_model.input(ui._select_local_model, [ui.local_model], [ui.local_model], **ui.preference_event)
-    _persist(ui.merge_encoder, 'merge_encoder', ui._save_prep)
+    ui.merge_encoder.input(ui._select_merge_encoder, [ui.merge_encoder], [ui.merge_threshold],
+                           concurrency_id='preference:merge_encoder', **ui.preference_event)
+    gr.on([ui.merge_threshold.input, ui.merge_threshold.release], ui._save_merge_threshold,
+          [ui.merge_encoder, ui.merge_threshold], None, preprocess=False,
+          concurrency_id='preference:merge_encoder', **ui.preference_event)
     ui.merge_enabled.input(ui._select_merge_enabled, [ui.merge_enabled, ui.merge_encoder],
                         [ui.merge_options, ui.merge_minimum, ui.min_clip_d],
                         concurrency_id='preference:merge_encoder', **ui.preference_event)
     target = ui.prep_target_clips.input(ui._select_prep_target, [ui.prep_target_clips], [ui.merge_threshold],
-                                        preprocess=False, **ui.preference_event)
+                                        preprocess=False, concurrency_id='preference:merge_encoder', **ui.preference_event)
     target.then(lambda count: gr.update(interactive=ui._prep_target_value(count) == 0),
                 [ui.prep_target_clips], [ui.merge_continuity], preprocess=False, **ui.preference_event)
     ui.p_strategy.input(ui._select_prep_strategy, [ui.p_strategy], ui.prep_groups, **ui.preference_event)

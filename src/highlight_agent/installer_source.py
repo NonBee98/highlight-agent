@@ -109,7 +109,7 @@ def install_editor(source, python, env, pip, wheels):
     build = Path(env['TMPDIR']) / 'source'
     build.mkdir()
     for pattern in ('pyproject.toml', 'requirements.txt', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.txt',
-                    'src/highlight_agent/*.py', 'src/highlight_agent/agent/*.py',
+                    'src/highlight_agent/*.py', 'src/highlight_agent/agent/*.py', 'src/highlight_agent/agent/cpubone_nano.onnx',
                     'src/highlight_agent/assets/icons/*.svg', 'src/highlight_agent/assets/mobile_graph.bin',
                     'src/highlight_agent/requirements*.txt', 'requirements-wemm.txt'):
         for src in source.glob(pattern):
@@ -120,9 +120,8 @@ def install_editor(source, python, env, pip, wheels):
               '--no-build-isolation', '--no-deps', '--quiet', '--wheel-dir', 'dist', '.', cwd=build)
     wheel, = (build / 'dist').glob('highlight_agent-*.whl')
     boot._install_wheels(python, env, pip, [wheel])
-    boot._run(python, env, '-m', 'pip', 'check')
-    boot._run(python, env, '-c', 'import highlight_agent,sys; from pathlib import Path; '
-              'sys.exit(not Path(highlight_agent.__file__).is_relative_to(sys.prefix))')
+    from .installer_cli import check_editor
+    check_editor(python)
 
 
 def defaults(python, home, runtime_root, *, worker=False):
@@ -141,8 +140,10 @@ def prepare_initial_ai(mode='auto', *, offline=False, bundle=None, prepare_only=
     """Prepare or reuse a worker after the editor has committed independently."""
     external = os.getenv('HIGHLIGHT_PORTABLE') == '1' or 'HIGHLIGHT_WEMM_PYTHON' in os.environ
     explicit = mode in ('cpu', 'cuda', 'repair')
-    if external and explicit:
+    if external and (required or explicit):
         raise boot.InstallError('external')
+    if required and mode == 'auto' and os.getenv('HIGHLIGHT_AUTO_RUNTIME') == '0':
+        raise boot.InstallError('disabled')
     if required or explicit:
         offline = offline or boot.offline_requested()
     if (mode == 'editor-only' or external
@@ -153,11 +154,13 @@ def prepare_initial_ai(mode='auto', *, offline=False, bundle=None, prepare_only=
     if prepare_only:
         return boot._install(mode, offline=offline, bundle=bundle, prepare_only=True)
     os.environ.setdefault('HIGHLIGHT_RUNTIME_ROOT', str(boot.data_root()))
+    if required:
+        return boot._ensure_ai(mode, offline=offline, bundle=bundle, progress=boot._print_stage)
     if boot._editor_without_ai(mode):
         return 'editor-only'
     if mode == 'repair' or not boot.can_install_ai():
         state = boot.ai_state()
-        if required or mode != 'auto' or state in ('ready', 'legacy'):
+        if mode != 'auto' or state in ('ready', 'legacy'):
             return boot._ensure_ai(mode, offline=offline, bundle=bundle, progress=boot._print_stage)
         print((boot.error_message(state) if state in boot._ERRORS else '未修改独立 PyTorch 环境') + '。')
         return 'editor-only'

@@ -9,7 +9,7 @@ from .agent.local_models import WEMM
 from .editor_sessions import _local_editor
 from .nle_shortcuts import restore_shortcuts
 from .prep_defaults import (
-    _MERGE_DEFAULT,
+    MERGE_THRESHOLDS,
     _MERGE_LABELS,
     _PREP_CHECKS,
     _PREP_SLIDERS,
@@ -33,12 +33,46 @@ def _saved_merge_encoder(ui, settings):
 
 def _validate_merge_encoder(value):
     if not isinstance(value, str) or (value != "none" and value not in _MERGE_LABELS):
-        raise ValueError("合并模型无效，请在「预处理」中选择 MobileNet、ViCLIP 或关闭合并")
+        raise ValueError("合并模型无效，请在「预处理」中选择极速、精细或关闭合并")
     return value
 
 
-def _merge_value(value):
-    return float(value) if type(value) in (int, float) and 0 <= value <= 1 else _MERGE_DEFAULT
+def _merge_value(value, encoder="viclip"):
+    if type(value) in (int, float) and 0 <= value <= 1:
+        return float(value)
+    return MERGE_THRESHOLDS[encoder]
+
+
+def _saved_merge_thresholds(ui, settings):
+    saved = settings.get("merge_thresholds")
+    if not isinstance(saved, dict):
+        # 旧版只有一个共用值。0.93 是旧出厂值，其他手调值只归给当时的模型。
+        legacy = settings.get("merge_threshold")
+        saved = {} if legacy == 0.93 else {_saved_merge_encoder(ui, settings): legacy}
+    return {key: _merge_value(saved.get(key), key) for key in _MERGE_LABELS}
+
+
+def _merge_changes(ui, settings, changes):
+    # 在同一次加锁读改写中保留另一模型的值，并同步旧版单值键。
+    thresholds = _saved_merge_thresholds(ui, settings)
+    encoder = _saved_merge_encoder(ui, {**settings, **changes})
+    thresholds.update(changes.get("merge_thresholds", {}))
+    if "merge_threshold" in changes:
+        thresholds[encoder] = changes["merge_threshold"]
+    return dict(changes, merge_thresholds=thresholds, merge_threshold=thresholds[encoder])
+
+
+def _select_merge_encoder(ui, encoder):
+    if not _valid_prep("merge_encoder", encoder):
+        return gr.skip()
+    ui._save_setting("merge_encoder", encoder)
+    return gr.update(value=_saved_merge_thresholds(ui, ui._load_settings())[encoder])
+
+
+def _save_merge_threshold(ui, encoder, value):
+    if _valid_prep("merge_encoder", encoder) and _valid_prep("merge_threshold", value):
+        # 按事件快照归属，迟到的拖动不能改回已切换的模型。
+        ui._save_settings({"merge_thresholds": {encoder: value}})
 
 
 def _prep_target_value(value):
@@ -121,6 +155,8 @@ def _save_settings(ui, changes):
         created = False
         try:
             data = ui._read_settings()
+            if changes.keys() & {"merge_encoder", "merge_threshold", "merge_thresholds"}:
+                changes = _merge_changes(ui, data, changes)
             if all(k in data and type(data[k]) is type(v) and data[k] == v for k, v in changes.items()):
                 return True
             data.update(changes)
@@ -251,7 +287,7 @@ def _apply_undo_limit(ui, value, preference=None):
 
 def _prep_slider(key, label, info=None, **options):
     low, high, step, default = _PREP_SLIDERS[key]
-    return gr.Slider(low, high, step=step, value=default, elem_id=key, elem_classes=['settings-slider'],
+    return gr.Slider(low, high, step=step, value=options.pop("value", default), elem_id=key, elem_classes=['settings-slider'],
                      label=label, info=info, **options)
 
 
@@ -439,13 +475,14 @@ def _restore_route(ui):
         updates[comp] = gr.update(value=value)
     enabled = _saved_merge_enabled(settings)
     updates[ui.merge_enabled] = gr.update(value=enabled)
-    updates[ui.merge_encoder] = gr.update(value=ui._saved_merge_encoder(settings))
+    encoder = ui._saved_merge_encoder(settings)
+    updates[ui.merge_encoder] = gr.update(value=encoder)
     updates[ui.merge_options] = gr.update(visible=enabled)
     updates[ui.merge_minimum] = gr.update(visible=enabled)
     updates[ui.min_clip_d]['interactive'] = enabled
     count = _saved_prep_target(settings)
     updates[ui.prep_target_clips] = gr.update(value=count)
-    updates[ui.merge_threshold]['interactive'] = count == 0
+    updates[ui.merge_threshold] = gr.update(value=_saved_merge_thresholds(ui, settings)[encoder], interactive=count == 0)
     updates[ui.merge_continuity]['interactive'] = count == 0
     updates[ui.shortcut_value] = restore_shortcuts(settings)
     updates.update(ui._restore_undo_limit(settings))

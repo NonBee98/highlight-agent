@@ -78,7 +78,7 @@ class NoMerge(unittest.TestCase):
                                           progress=lambda _, text: updates.append(text), **params)
         for output in (log.getvalue(), '\n'.join(updates)):
             self.assertIn('不合并', output)
-            self.assertNotRegex(output, '目标|片长校验|最短|视觉合并|MobileNet|ViCLIP|旁路')
+            self.assertNotRegex(output, '目标|片长校验|最短|视觉合并|MobileNet|CPUBone|ViCLIP|旁路')
         clips = [dict(idx=i, start=a, end=b) for i, (a, b) in enumerate(pairwise(edges), 1)]
         self.assertEqual(read(stats['stats_path']), stats)
         self.assertEqual(read(stats['clips_path']), clips)

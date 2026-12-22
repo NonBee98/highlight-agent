@@ -10,7 +10,7 @@ import gradio as gr
 from . import bootstrap, model_fetch, model_guide, runtime_setup
 from .weight_panel_transfer import TransferProgress, _message, _meter, _notice, _problem
 
-_LABELS = {'mobile': 'MobileNet · 快速合并', 'viclip': 'ViCLIP · 精细合并',
+_LABELS = {'mobile': 'CPUBone-Nano · 合并预筛', 'viclip': 'ViCLIP · 精细合并',
            'wemm': 'WeMM · 选片与评估'}
 _guard = model_fetch.guard
 _active = model_fetch.active

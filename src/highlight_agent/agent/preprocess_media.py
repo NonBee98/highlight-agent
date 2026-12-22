@@ -19,6 +19,10 @@ _DEVICE_EVENT = ContextVar('preprocess_device', default=None)
 _RAW_FRAME_BYTES = 160 * 96 * 3
 
 
+# mobilenet 是旧工程和 CLI 的兼容 ID，实际共用 CPUBone-Nano 特征。
+MERGE_THRESHOLDS = {"mobilenet": 0.991, "viclip": 0.930, "none": 0.930}
+
+
 DEFAULTS = {
     "scene_threshold": 0.3,
     "use_black": True,
@@ -33,7 +37,7 @@ DEFAULTS = {
     "use_motion": False,
     "motion_sensitivity": 0.5,
     "repeat_strength": 0.0,
-    "merge_threshold": 0.93,
+    "merge_threshold": MERGE_THRESHOLDS["mobilenet"],
     "merge_encoder": "mobilenet",
     "target_clips": 0,  # 正数按目标数聚类；零按阈值合并。
     "min_clip_d": 1.0,

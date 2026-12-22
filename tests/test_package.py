@@ -45,6 +45,7 @@ class InstalledPackage(unittest.TestCase):
         assets = package / 'assets'
         self.assertTrue((assets / 'icons' / 'play.svg').is_file())
         self.assertTrue((assets / 'mobile_graph.bin').is_file())
+        self.assertTrue((assets.parent / 'agent' / 'cpubone_nano.onnx').is_file())
         self.assertFalse((assets / 'shot_features.onnx').is_file())
 
     def test_commands_outside_checkout(self):

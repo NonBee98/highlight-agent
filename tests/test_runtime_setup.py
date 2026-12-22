@@ -4,6 +4,7 @@ import errno
 import io
 import os
 from pathlib import Path
+import platform
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,11 @@ from unittest.mock import Mock, patch
 
 from highlight_agent import bootstrap as boot, entrypoints, media_tools, native_bundle as native
 from highlight_agent import runtime_setup as setup
+
+if __package__:
+    from .test_bootstrap import publish_inert_worker
+else:
+    from test_bootstrap import publish_inert_worker
 
 
 class RuntimeSetup(unittest.TestCase):
@@ -31,7 +37,8 @@ class RuntimeSetup(unittest.TestCase):
         self.gpu = enter(patch.object(boot, '_cuda', side_effect=AssertionError('GPU')))
         self.launch = enter(patch.object(boot, '_run', side_effect=AssertionError('installation')))
         self.install = enter(patch.object(boot, 'install_ai', side_effect=AssertionError('installation')))
-        enter(patch.object(boot, 'transnet_python', return_value=self.home / 'transnet'))
+        if not boot._apple_silicon():
+            enter(patch.object(boot, 'transnet_python', return_value=self.home / 'transnet'))
 
     def tearDown(self):
         self.assertIs(sys.modules.get('torch'), self.torch)
@@ -74,7 +81,7 @@ class RuntimeSetup(unittest.TestCase):
     def verified(self, *, progress):
         progress(boot._STAGES['verify'])
         self.worker_files()
-        (self.root / '.highlight-verified').touch()
+        publish_inert_worker(self.root)
         return 'cpu'
 
     def settled(self, expected):
@@ -326,14 +333,16 @@ boot._install = fake
         source = self.home / 'source'
         self.install.side_effect = None
         self.install.return_value = 'cpu'
-        for system in ('darwin', 'linux'):
+        for system, arch in [('darwin', 'x86_64'), ('darwin', 'arm64'), ('linux', 'x86_64')]:
             editor = source / '.venv/bin/python'
-            with self.subTest(system=system), patch.object(sys, 'platform', system), \
+            with self.subTest(system=system, arch=arch), patch.object(sys, 'platform', system), \
+                    patch.object(platform, 'machine', return_value=arch), \
                     patch.object(boot, '_platform', return_value=system), patch.object(boot, '_safe', lambda p: p), \
                     patch.object(media_tools, 'private_dir'), patch.object(boot, '_wheels', return_value=(None, [])), \
                     patch.object(boot, '_venv', return_value=nullcontext(editor)) as create, \
                     patch.object(boot, '_install_editor') as build, patch.object(boot, '_defaults'), \
-                    patch.object(boot, 'can_install_ai', return_value=True):
+                    patch.object(native, '_roots', return_value=(self.home, self.root)), \
+                    patch.object(boot, 'ai_busy', return_value=False):
                 self.install.reset_mock()
                 self.assertEqual(boot._install('auto', source=source, offline=False, bundle=None), 'cpu')
                 self.assertEqual(create.call_args.args[0], source / '.venv')
@@ -345,8 +354,11 @@ boot._install = fake
 
     @patch.object(sys, 'version_info', (3, 12, 0))
     def test_intel_conda_and_windows_cuda_cpu_selection(self):
-        for system, gpu, mode in [('darwin', True, 'cpu'), ('win32', False, 'cpu'), ('win32', True, 'cuda')]:
-            with self.subTest(system=system, gpu=gpu), patch.object(sys, 'platform', system), \
+        cases = [('darwin', 'x86_64', True, 'cpu'), ('darwin', 'arm64', True, 'cpu'),
+                 ('win32', 'AMD64', False, 'cpu'), ('win32', 'AMD64', True, 'cuda')]
+        for system, arch, gpu, mode in cases:
+            with self.subTest(system=system, arch=arch, gpu=gpu), patch.object(sys, 'platform', system), \
+                    patch.object(platform, 'machine', return_value=arch), \
                     patch.object(native, '_roots', return_value=(self.home, self.root)), \
                     patch.object(native, '_directory'), patch.object(native, '_safe', lambda p: p), \
                     patch.object(native, '_env', return_value={}), patch.object(boot, '_cuda', return_value=gpu) as cuda, \
@@ -354,7 +366,14 @@ boot._install = fake
                 self.assertEqual(native.install('auto', offline=True, bundle=None, prepare_only=True), mode)
                 records = [c.args[1] for c in wheel.call_args_list]
                 self.assertTrue(all(c.args[2] for c in wheel.call_args_list))
-                if system == 'darwin':
+                if arch == 'arm64':
+                    cuda.assert_not_called()
+                    self.assertNotIn(native.lock.MICROMAMBA, records)
+                    self.assertIn('torch-2.10.0-2-cp312-none-macosx_11_0_arm64.whl', str(records))
+                    self.assertIn('transnetv2_pytorch-1.0.5-', str(records))
+                    self.assertTrue(all(c.args[0] == self.home / 'offline/wemm-osx-arm64'
+                                        for c in wheel.call_args_list))
+                elif system == 'darwin':
                     cuda.assert_not_called()
                     self.assertIn(native.lock.MICROMAMBA, records)
                     self.assertIn('osx-64/pytorch-2.10.0-cpu_generic', str(records))

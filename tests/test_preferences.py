@@ -140,8 +140,12 @@ class Preferences(unittest.TestCase):
             self.assertEqual(event.concurrency_limit, 1)
             self.assertEqual(event.trigger_mode, 'always_last')
             self.assertFalse(any((control._id, 'change') in fn.targets for fn in ui.app.fns.values()))
-            event.fn(value)
-        self.assertEqual(ui._load_settings(), self.values)
+            if key == 'merge_threshold':
+                self.assertEqual(event.inputs, [ui.merge_encoder, ui.merge_threshold])
+                event.fn(self.values['merge_encoder'], value)
+            else:
+                event.fn(value)
+        self.assertEqual(ui._load_settings(), dict(self.values, merge_thresholds={'viclip': 0, 'mobilenet': .991}))
         self.assert_restored(ui, self.values)
         # 重建整个 Blocks，不能只在当前已创建的组件上看起来正确。
         reopened = self.editor()
@@ -157,7 +161,7 @@ class Preferences(unittest.TestCase):
         from gradio.state_holder import SessionState
         ui = self.ui
         saved = dict(self.values, merge_encoder='none')
-        self.assertTrue(ui._save_settings(saved))
+        self.path.write_text(json.dumps(saved), encoding='utf-8')  # Actual legacy record, no per-mode keys.
         old = self.editor()
         self.assertFalse(old.merge_enabled.value)
         self.assertFalse(old.merge_options.visible)
@@ -179,7 +183,10 @@ class Preferences(unittest.TestCase):
             self.assertIs(initial[ui.merge_enabled]['value'], False)
             self.assertEqual(initial[ui.merge_encoder]['value'], ui._MERGE_ENCODER_DEFAULT)
             await invoke(switch, True, ui._MERGE_ENCODER_DEFAULT)
+            self.assertEqual((await invoke(encoder, 'mobilenet'))[ui.merge_threshold]['value'], .991)
+            self.assertEqual((await invoke(encoder, 'viclip'))[ui.merge_threshold]['value'], 0)
             await invoke(encoder, 'mobilenet')
+            await invoke(self.listener(ui.merge_threshold), 'mobilenet', 0)
             for enabled in (False, True, False):
                 changed = await invoke(switch, enabled, 'mobilenet')
                 self.assertIs(changed[ui.merge_options]['visible'], enabled)
@@ -201,7 +208,8 @@ class Preferences(unittest.TestCase):
         self.assert_restored(reopened, dict(self.values, merge_enabled=False, merge_encoder='mobilenet'))
         for enabled, choice in [(1, 'viclip'), ('false', 'viclip'), (True, 'none'), (True, [])]:
             switch.fn(enabled, choice)
-        self.assertEqual(ui._load_settings(), dict(self.values, merge_enabled=False, merge_encoder='mobilenet'))
+        self.assertEqual(ui._load_settings(), dict(self.values, merge_enabled=False, merge_encoder='mobilenet',
+                                                    merge_thresholds={'viclip': 0, 'mobilenet': 0}))
 
     def test_slider_reset_and_fast_edits_leave_last_value(self):
         ui = self.ui
@@ -231,8 +239,12 @@ class Preferences(unittest.TestCase):
                              ('use_motion', 'false'), ('use_blur', 1), ('use_freeze', None), ('use_black', []),
                              ('merge_threshold', -1), ('repeat_strength', float('nan')), ('motion_sensitivity', False),
                              ('merge_encoder', 'bad'), ('prep_target_clips', 4.2), ('p_strategy', 'bad')]:
-            self.listener(getattr(ui, key)).fn(invalid)
-        self.assertEqual(ui._load_settings(), self.values)
+            fn = self.listener(getattr(ui, key)).fn
+            if key == 'merge_threshold':
+                fn('viclip', invalid)
+            else:
+                fn(invalid)
+        self.assertEqual(ui._load_settings(), dict(self.values, merge_thresholds={'viclip': 0, 'mobilenet': .991}))
         raw = json.dumps(dict(scene_th='bad', use_motion='yes', max_clip_d=999, undo_limit=True))
         self.path.write_text(raw, encoding='utf-8')
         output = self.load.fn()

@@ -71,6 +71,22 @@ c2abe430c90b1d5e552680037d68da4eb80a5852ebb1c811b2b89d299b10573b 56/3a/6ea0d73f4
 0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec 0a/66/9a06c2227fedfd4919f0eaaa8b94377d9730882a7e4f95823c9a331ab5e1/tzdata-2026.6-py2.py3-none-any.whl
 """
 
+# CPU TransNet extension for the native x64 workers. Preserve the original
+# APPLE record order: that sequence is part of existing ARM receipts.
+SMART_SHARED = tuple(line for line in APPLE.splitlines() if line and
+                     line.rsplit('/', 1)[1].split('-', 1)[0] in
+                     ('ffmpeg_python', 'future', 'python_dateutil', 'transnetv2_pytorch', 'tzdata'))
+SMART_PANDAS = {
+    'win32': '32a1b598e148b8c1ea028f3dc1324dd0d8f4d2850e968151638edf6efd31c276 c4/2f/df6247a8ae7aec2c14fe5adf0e423c0e66f72f9375e93bf96dde7f643699/pandas-3.1.2-cp312-cp312-win_amd64.whl',
+    'darwin': '591afc1752e934df6ed12b87df3f5901dff47933df90be4b605617e031f6eff4 87/36/68075a97bc4513e73914b4189999c85aa6dec9af4872068e2e5d15db6f66/pandas-3.1.2-cp312-cp312-macosx_10_13_x86_64.whl',
+}
+# SHA256 of sorted (relative POSIX path, NUL, binary SHA256) entries,
+# excluding the upstream tests/ and pandas/tests/ trees.
+SMART_TREE = {
+    'win32': '6ac2c1002fb99428817cdfa63c537cf77f35aef797921527eb6f0102f1289d86',
+    'darwin': 'e22694bf530a45fad7b3927e44938a8c29ca98bc39b51273a04767a58cda4746',
+}
+
 WINDOWS = """
 08f65c244f6101d295d0562d7fccec842322c6835559054408d5a07a47b85bd7 6b/d0/e684dc38aa450adc3734d3fd757d331728a90cb3e14812199ab874b7ed5d/av-19.1.0-cp312-abi3-win_amd64.whl
 f53e442b08449d42821fa4a4fba000095af9f62742a500f978a9f557ec44339a d9/79/615cc094e2fb508cade7de88d3b4f6c4ec2bab695c97bce9153dc65aadf5/cffi-2.1.1-cp312-cp312-win_amd64.whl

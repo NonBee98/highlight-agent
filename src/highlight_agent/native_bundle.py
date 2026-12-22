@@ -318,6 +318,143 @@ def _install_wheels(python, env, files, records, pins):
     boot._run(python, dict(env, CUDA_VISIBLE_DEVICES=''), '-c', probe, *pins)
 
 
+def _smart_plan(system):
+    # Keep the extension separate from the base prefix on both first install
+    # and upgrade. Intel conda's tzdata is not the Python tzdata distribution.
+    if system == 'darwin' and boot._apple_silicon():
+        return ()
+    return (*lock.SMART_SHARED, lock.SMART_PANDAS[system])
+
+
+def smart_site(home):
+    return _safe(home / ('.smart-cut-' + lock.SMART_TREE[sys.platform][:16]))
+
+
+def _check_tree(site):
+    # Never trust a local marker or a wheel's editable RECORD. Reject added
+    # modules (including bytecode) as well as changed files and links.
+    files = {}
+    pending = [_safe(site)]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                info = entry.stat(follow_symlinks=False)
+                path = Path(entry.path)
+                if getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise boot.InstallError('verify')
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(path)
+                elif stat.S_ISREG(info.st_mode) and path.lstat().st_nlink == 1:
+                    with path.open('rb') as stream:
+                        files[path.relative_to(site).as_posix()] = hashlib.file_digest(stream, 'sha256').digest()
+                else:
+                    raise boot.InstallError('verify')
+    digest = hashlib.sha256()
+    for name in sorted(files):
+        digest.update(name.encode('utf-8') + b'\0' + files[name])
+    if digest.hexdigest() != lock.SMART_TREE[sys.platform]:
+        raise boot.InstallError('smart-cut')
+
+
+def _check_smart_base(home):
+    boot._verified_mode(home)
+    root = home / '.venv-wemm'
+    if sys.platform == 'win32':
+        site = root / 'Lib/site-packages'
+        with _safe(root / 'pyvenv.cfg').open('rb') as stream:
+            cfg = stream.read(65537)
+        if (len(cfg) > 65536 or b'include-system-site-packages = false' not in cfg.splitlines()
+                or not any(line.startswith(b'version = 3.12.') for line in cfg.splitlines())
+                or not _safe(site / 'torch/_C.cp312-win_amd64.pyd').is_file()):
+            raise boot.InstallError('verify')
+    else:
+        site = root / 'lib/python3.12/site-packages'
+        if not _safe(root / 'conda-meta/history').is_file():
+            raise boot.InstallError('verify')
+    if not _safe(site / 'tqdm/__init__.py').is_file():
+        raise boot.InstallError('verify')
+
+
+def smart_python(home):
+    _check_smart_base(home)
+    _check_tree(smart_site(home))
+    return boot._wemm_at(home)
+
+
+_SMART_PROBE = _PREFIX + """
+from importlib.metadata import distribution
+site = Path(sys.argv[2]).resolve(strict=True)
+sys.path.insert(0, str(site))
+for pin in sys.argv[3:]:
+    name, version = pin.split('==')
+    dist = distribution(name)
+    if dist.version != version or Path(dist.locate_file('')).resolve() != site:
+        sys.exit('智能镜头切依赖版本或路径不符：' + pin)
+import torch, numpy, PIL, tqdm, ffmpeg, pandas, dateutil, tzdata, future
+from transnetv2_pytorch import TransNetV2
+if numpy.__version__ != '2.2.6' or os.environ.get('CUDA_VISIBLE_DEVICES') != '':
+    sys.exit('智能镜头切 CPU 环境校验失败')
+"""
+
+
+def _install_smart(home, tmp, files, records):
+    # These pinned wheels contain only importable trees and dist-info, with
+    # no .data relocation. Do not install console scripts or process .pth.
+    import zipfile
+    target = smart_site(home)
+    if os.path.lexists(target):
+        _check_tree(target)
+        site = target
+    else:
+        site = tmp / 'smart-cut'
+        site.mkdir(mode=0o700)
+        for record in records:
+            private = tmp / files[record].name
+            shutil.copyfile(files[record], private)
+            boot._verify(private, record.split()[0])
+            with zipfile.ZipFile(private) as wheel:
+                wheel.extractall(site, (n for n in wheel.namelist() if not n.startswith(('tests/', 'pandas/tests/'))))
+        _check_tree(site)
+    pins = ['=='.join(r.rsplit('/', 1)[1].split('-', 2)[:2]) for r in records]
+    env = dict(_env(tmp), CUDA_VISIBLE_DEVICES='')
+    boot._run(boot._wemm_at(home), env, '-c', _SMART_PROBE, home / '.venv-wemm', site, *pins)
+    if site != target:
+        boot._require_new(target)
+        site.rename(target)
+
+
+def _bundle_dir(home, bundle):
+    cache = _safe(Path(bundle).expanduser().absolute() if bundle is not None else home / 'offline')
+    boot._outside_workers(home, cache)
+    if not boot._apple_silicon() and cache.is_relative_to(smart_site(home)):
+        raise ValueError('离线包不能位于智能镜头切依赖目录内。')
+    return _safe(cache / (boot._mac_bundle() if sys.platform == 'darwin' else 'wemm-win-amd64'))
+
+
+def ensure_smart_cut(*, offline, bundle):
+    """Complete an already verified x64 worker without modifying its prefix."""
+    if sys.platform not in ('win32', 'darwin') or boot._apple_silicon():
+        return
+    home, _ = _roots()
+    with ExitStack() as stack:
+        _directory(stack, home, create=False)
+        stack.enter_context(_install_lock(home))
+        active = boot._active_home(home)
+        _directory(stack, active, create=False)
+        _check_smart_base(active)
+        target = smart_site(active)
+        if os.path.lexists(target):
+            _check_tree(target)
+            return
+        offline = offline or boot.offline_requested()
+        folder = _bundle_dir(home, bundle)
+        _directory(stack, folder, create=not offline)
+        records = _smart_plan(sys.platform)
+        files = {r: boot._wheel(folder, r, offline) for r in records}
+        with tempfile.TemporaryDirectory(dir=active, prefix='.bootstrap-') as tmp:
+            _install_smart(active, Path(tmp), files, records)
+
+
 def install(mode, *, offline, bundle, prepare_only):
     try:
         return _install(mode, offline=offline, bundle=bundle, prepare_only=prepare_only)
@@ -328,9 +465,7 @@ def install(mode, *, offline, bundle, prepare_only):
 def _install(mode, *, offline, bundle, prepare_only):
     home, root = _roots()
     boot._require_worker_python()
-    cache = _safe(Path(bundle).expanduser().absolute() if bundle is not None else home / 'offline')
-    folder = _safe(cache / (boot._mac_bundle() if sys.platform == 'darwin' else 'wemm-win-amd64'))
-    boot._outside_workers(home, cache)
+    folder = _bundle_dir(home, bundle)
     if mode == 'cuda' and sys.platform == 'darwin':
         raise ValueError('Mac 不支持 CUDA，请使用 --auto。')
     if not prepare_only:
@@ -348,10 +483,13 @@ def _install(mode, *, offline, bundle, prepare_only):
             mode = 'cuda' if sys.platform == 'win32' and boot._cuda(env) else 'cpu'
         records, conda, pins = _plan(sys.platform, mode)
         boot._stage('apple' if boot._apple_silicon() else mode)
-        all_records = records + ([lock.MICROMAMBA, *conda] if conda else [])
+        smart = _smart_plan(sys.platform)
+        all_records = records + ([lock.MICROMAMBA, *conda] if conda else []) + list(smart)
         with ThreadPoolExecutor(max_workers=4) as pool:
             files = dict(zip(all_records, pool.map(lambda r: boot._wheel(folder, r, offline), all_records)))
         if not prepare_only:
             with _worker(root, tmp, env, files, conda) as python:
                 _install_wheels(python, env, files, records, pins)
+                if smart:
+                    _install_smart(home, tmp, files, smart)
     return mode

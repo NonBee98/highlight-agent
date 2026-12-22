@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "highlight-agent"
-version = "1.6.0"
+version = "1.6.1"
 description = "Video editing for Windows, Linux, WSL2, Intel Macs and Apple Silicon, with optional AI highlight selection"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -36,4 +36,4 @@ include-package-data = false
 dependencies = {file = ["requirements.txt"]}
 
 [tool.setuptools.package-data]
-highlight_agent = ["assets/icons/*.svg", "assets/mobile_graph.bin", "requirements-wemm.txt"]
+highlight_agent = ["assets/icons/*.svg", "assets/mobile_graph.bin", "agent/cpubone_nano.onnx", "requirements-wemm.txt"]

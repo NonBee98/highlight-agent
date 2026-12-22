@@ -14,7 +14,7 @@ from highlight_agent import entrypoints
 
 ROOT = Path(__file__).resolve().parents[1]
 URL = 'https://github.com/NonBee98/highlight-agent/archive/refs/heads/main.zip'
-INSTALL = 'python -m pip install --upgrade --only-binary=:all: ' + URL
+INSTALL = 'python -m pip install --upgrade --only-binary=:all: ' + URL + ' && python -I -m highlight_agent.bootstrap --full'
 MAC = (ROOT / 'docs/apple-silicon.md').read_text('utf-8')
 
 
@@ -35,7 +35,7 @@ class MainInstallation(unittest.TestCase):
     def test_distribution_and_module_entry(self):
         config = tomllib.loads((ROOT / 'pyproject.toml').read_text('utf-8'))
         project = config['project']
-        self.assertEqual(project['version'], '1.6.0')
+        self.assertEqual(project['version'], '1.6.1')
         self.assertEqual(project['scripts']['highlight-agent'], 'highlight_agent.entrypoints:gui')
         packaging = config['tool']['setuptools']
         self.assertIn('highlight_agent', packaging['packages'])
@@ -60,19 +60,21 @@ class MainInstallation(unittest.TestCase):
         for name in ('m5', 'mac'):
             python = f'~/.highlight-{name}/bin/python'
             block, = [b for b in blocks if URL in b and python in b]
-            check, install, verify, start = map(shlex.split, block.split(' &&\n'))
+            check, install, complete, verify = map(shlex.split, block.split(' &&\n'))
             self.assertEqual(check, [python, *guard[1:]])
             self.assertEqual(install, [python, '-I', '-m', 'pip', '--isolated', '--require-virtualenv',
                                        'install', '--upgrade', '--only-binary=:all:', URL])
             self.assertEqual(verify[:3], [python, '-I', '-c'])
             self.assertIn('mac_check', verify[3])
-            self.assertEqual(start, [python, '-I', '-m', 'highlight_agent'])
+            self.assertEqual(complete, [python, '-I', '-m', 'highlight_agent.bootstrap', '--full'])
+            self.assertIn(python + ' -I -m highlight_agent' + ('`' if name == 'mac' else '\n'), MAC)
         self.assertIn('~/.highlight-m5/bin/python -I -m highlight_agent', blocks)
         for block in blocks:
             for line in block.splitlines():
                 self.assertNotRegex(line, r'^\s*(?:rm|source|highlight-agent|python)\b')
                 if ' -m highlight_agent.' in line:
-                    self.assertTrue(line.startswith('~/.highlight-m5/bin/python -I -m '))
+                    self.assertTrue(line.startswith(('~/.highlight-m5/bin/python -I -m ',
+                                                     '~/.highlight-mac/bin/python -I -m ')))
 
     def test_translated_editor_skips_ai_and_native_ai_stops_before_install(self):
         # Run only isolated Python preflights, not the shell, installer, or printed startup commands.

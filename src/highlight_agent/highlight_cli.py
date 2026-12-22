@@ -52,6 +52,16 @@ def _target_clips(text):
     return int(text.lstrip('0') or '0')
 
 
+def _merge_threshold(text):
+    try:
+        value = float(text)
+    except ValueError:
+        value = math.nan
+    if not 0 <= value <= 1:
+        raise CLIError('--merge-threshold 必须是 0 到 1 之间的有限数。')
+    return value
+
+
 def _parser():
     default_encoder = 'mobilenet' if os.getenv('HIGHLIGHT_PORTABLE') == '1' else 'viclip'
     p = Parser(prog='highlight', description='本地视频剪辑。时间单位为秒，输出文件必须不存在。')
@@ -75,7 +85,10 @@ def _parser():
                              help='输出到已有目录，相对路径以当前工作目录为准')
         if name in ('preprocess', 'auto'):
             cmd.add_argument('--merge-encoder', choices=('mobilenet', 'viclip', 'none'), default=default_encoder,
-                             help='相邻切片合并：viclip（精细）、mobilenet（极速）或 none（不合并，保留短片段并忽略 --target-clips），默认 %(default)s')
+                             help='相邻切片合并：viclip（精细 · CPUBone-Nano + ViCLIP）、mobilenet（极速 · CPUBone-Nano）'
+                                  '或 none（不合并，保留短片段并忽略 --target-clips），默认 %(default)s')
+            cmd.add_argument('--merge-threshold', metavar='T', type=_merge_threshold,
+                             help='合并相似度 0–1；极速默认 0.991，精细默认 0.930。按目标数合并时不使用。')
             cmd.add_argument('--target-clips', metavar='N', type=_target_clips, default=0,
                              help='预处理目标切片数，1–9999 按视觉相似度合并，不跨剔除接缝；0（默认）按阈值合并。不是高光片数。')
             cmd.add_argument('--merge-continuity', action='store_true',
@@ -333,6 +346,8 @@ def _process(args, video, info, output, sidecar, mode, root, settings, *, sessio
             _bind_cli_models(cancel, session)
         target = 0 if args.merge_encoder == 'none' else getattr(args, 'target_clips', 0)
         options = {'target_clips': target} if target else {}
+        if getattr(args, 'merge_threshold', None) is not None:
+            options['merge_threshold'] = args.merge_threshold
         if args.merge_encoder != 'none' and not target and getattr(args, 'merge_continuity', False) is True:
             options['merge_continuity'] = True
         try:
@@ -352,7 +367,7 @@ def _process(args, video, info, output, sidecar, mode, root, settings, *, sessio
         if merge.get('disabled'):
             result['merge_disabled'] = True
         if merge.get('fallback'):
-            stage = {'sidecar': '旁路抽帧', 'mobile': 'MobileNet 视觉特征提取',
+            stage = {'sidecar': '旁路抽帧', 'mobile': 'CPUBone-Nano 视觉特征提取',
                      'viclip': 'ViCLIP 精细合并', 'merge': '视觉聚类'}.get(merge.get('fallback_stage'), '视觉合并')
             result['merge_note'] = f'{stage}未完成，仅校正片长。' + getattr(cancel, 'model_issue', '')
         if target:

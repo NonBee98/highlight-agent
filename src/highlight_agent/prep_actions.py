@@ -15,7 +15,7 @@ from .editor_preferences import (
     _validate_merge_encoder,
 )
 from .job_cancellation import job_folder, start_worker
-from .prep_defaults import _MERGE_DEFAULT, _MERGE_LABELS
+from .prep_defaults import _MERGE_LABELS
 from .processing_jobs import _SCENE_TIME_WARNING, _cancel_drained, _model_update, _prog_html
 from .source_actions import _proxy_echo
 from .timeline_state import (
@@ -36,7 +36,7 @@ _DEFAULT_ENCODER = object()
 def _run_preprocess_impl(ui, video, strategy, scene_sens, smart_th, min_clip_d,
                          max_clip_d, use_black, black_th, use_freeze, freeze_d,
                          use_blur, blur_th, use_motion, motion_sensitivity, tl_state,
-                         repeat_strength=0.0, merge_threshold=_MERGE_DEFAULT,
+                         repeat_strength=0.0, merge_threshold=None,
                          merge_encoder=_DEFAULT_ENCODER, target_clips=0,
                          progress=gr.Progress(), *, merge_enabled=True, public=False, request=None):
     if merge_encoder is _DEFAULT_ENCODER:
@@ -44,7 +44,7 @@ def _run_preprocess_impl(ui, video, strategy, scene_sens, smart_th, min_clip_d,
     if callable(repeat_strength):
         progress, repeat_strength = repeat_strength, 0.0
     elif callable(merge_threshold):
-        progress, merge_threshold = merge_threshold, _MERGE_DEFAULT
+        progress, merge_threshold = merge_threshold, None
     elif callable(merge_encoder):
         progress, merge_encoder = merge_encoder, ui._MERGE_ENCODER_DEFAULT
     elif callable(target_clips):
@@ -70,14 +70,14 @@ def _run_preprocess_impl(ui, video, strategy, scene_sens, smart_th, min_clip_d,
         tl_state, public, "p_run", ui._preprocess_events,
         video, strategy, scene_sens, smart_th, min_clip_d, max_clip_d,
         use_black, black_th, use_freeze, freeze_d, use_blur, blur_th,
-        use_motion, motion_sensitivity, _repeat_value(repeat_strength), _merge_value(merge_threshold),
+        use_motion, motion_sensitivity, _repeat_value(repeat_strength), _merge_value(merge_threshold, merge_encoder),
         merge_encoder, target_clips, progress=progress, request=request)
 
 
 def _preprocess_events(ui, video, strategy, scene_sens, smart_th, min_clip_d,
                        max_clip_d, use_black, black_th, use_freeze, freeze_d,
                        use_blur, blur_th, use_motion, motion_sensitivity, repeat_strength=0.0,
-                       merge_threshold=_MERGE_DEFAULT, merge_encoder=_DEFAULT_ENCODER, target_clips=0, *,
+                       merge_threshold=None, merge_encoder=_DEFAULT_ENCODER, target_clips=0, *,
                        tl_state, progress, start_task_id, start_track_id, cancel_ev, start_video=None):
     if not video:
         yield {"p_log": "❌ 请先导入视频"}
@@ -86,6 +86,7 @@ def _preprocess_events(ui, video, strategy, scene_sens, smart_th, min_clip_d,
         progress = gr.Progress()
     if merge_encoder is _DEFAULT_ENCODER:
         merge_encoder = ui._MERGE_ENCODER_DEFAULT
+    merge_threshold = _merge_value(merge_threshold, merge_encoder)
     model_label = "不合并" if merge_encoder == "none" else _MERGE_LABELS[merge_encoder]
     if merge_encoder == "none":
         target_clips = 0
@@ -245,6 +246,9 @@ def _prep_summary(ui, state, stages, model_label, merge_encoder, target_clips, r
             stage = "合并阶段"
             if merge["fallback"] not in (note or ""):
                 note = "；".join(filter(None, (note, f"未按画面合并，仅校正片长：{merge['fallback']}")))
+        elif merge.get("prefilter") == "cpubone_nano" and merge_encoder == "viclip":
+            mode = "CPUBone-Nano 预筛后无需调用 ViCLIP"
+            stage = "画面预筛"
         else:
             action = "无需合并" if merge["before"] <= 1 else "仅校正片长"
             mode = f"{action}，未调用 {model_label}"

@@ -13,12 +13,12 @@ HUB_JS = r"""
         ['#undo_limit_row', 'undo', '撤销记录', '每轨撤销步数', '历史 编辑'],
         ['#accel_row', 'chip', '加速设备', '自动、GPU 或 CPU', '显卡 硬件 重新检测'],
         ['.detail-keyboard .label-wrap', 'keyboard', '快捷键', '项目、时间轴与播放', '键盘 按键 快捷键设置 打开项目 导入视频 保存 撤销 重做 全选 删除 空格 倍速 逐秒 逐帧 步进 图钉'],
-        ['#weight_model', 'download', '本地模型', '下载与状态检查', '安装 权重 WeMM ViCLIP MobileNet'],
+        ['#weight_model', 'download', '本地模型', '下载与状态检查', '安装 权重 WeMM ViCLIP CPUBone-Nano'],
         ['#model_system_proxy', 'network', '系统代理', '模型下载代理', '网络']
       ]],
       ['prep', '预处理', [
         ['#scene_th, #smart_th, #max_clip_d', 'cut', '切分与片长', '切分参数、每段最长时长', '场景 画面变化 敏感度 镜头 关键帧 切片'],
-        ['#merge_enabled', 'merge', '合并相邻切片', '合并模型、目标切片数与相似度', '最短 阈值 ViCLIP MobileNet'],
+        ['#merge_enabled', 'merge', '合并相邻切片', '合并模型、目标切片数与相似度', '最短 阈值 ViCLIP CPUBone-Nano'],
         ['.quality-filters .label-wrap', 'filter', '质量筛选', '黑屏、静止、模糊、晃动与去重', '重复 过滤 剔除']
       ]],
       ['route', '高级处理', [

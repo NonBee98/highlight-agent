@@ -50,6 +50,7 @@ class TargetSettingsTest(unittest.TestCase):
         ui = self.ui
         old = {"target_clips": 6, "auto_clips": True, "merge_threshold": 0}
         self.assertTrue(ui._save_settings(old))
+        old['merge_thresholds'] = {'viclip': 0, 'mobilenet': .991}
         self.assertEqual(ui._restore_route()[ui.prep_target_clips]["value"], 0)
         self.assertEqual(ui._load_settings(), old)
         for value in (1, 9999, 17.0, 0):

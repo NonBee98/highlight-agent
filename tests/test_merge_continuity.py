@@ -79,24 +79,30 @@ class MergeContinuityTest(unittest.TestCase):
         for command in ('preprocess', 'auto'):
             for encoder, target, flag in [('mobilenet', 0, False), ('mobilenet', 0, True),
                                           ('mobilenet', 1, True), ('none', 0, True)]:
-                argv = [command, 'input.mp4', '-o', 'out.mp4', '--device', 'cpu',
-                        '--merge-encoder', encoder, '--target-clips', str(target)]
-                if flag:
-                    argv.append('--merge-continuity')
-                with self.subTest(argv=argv):
-                    args = parser.parse_args(argv)
-                    self.assertIs(args.merge_continuity, flag)
-                    with self.assertRaises(InterruptedError):
-                        cli._process(args, args.video, {}, args.output, None, None, root, None)
-                    active = flag and encoder != 'none' and not target
-                    output = save.call_args.kwargs
-                    for params in (run.call_args.kwargs, output['params']):
-                        if active:
-                            self.assertIs(params['merge_continuity'], True)
-                        else:
-                            self.assertNotIn('merge_continuity', params)
-                    self.assertEqual(output['clips'], self.same if active or target else self.source)
-                    self.assertNotIn('fallback', output['merge'])
+                for threshold in (None, .93):
+                    argv = [command, 'input.mp4', '-o', 'out.mp4', '--device', 'cpu',
+                            '--merge-encoder', encoder, '--target-clips', str(target)]
+                    if threshold is not None:
+                        argv.extend(['--merge-threshold', str(threshold)])
+                    if flag:
+                        argv.append('--merge-continuity')
+                    with self.subTest(argv=argv):
+                        args = parser.parse_args(argv)
+                        self.assertIs(args.merge_continuity, flag)
+                        with self.assertRaises(InterruptedError):
+                            cli._process(args, args.video, {}, args.output, None, None, root, None)
+                        active = flag and encoder != 'none' and not target
+                        output = save.call_args.kwargs
+                        for params in (run.call_args.kwargs, output['params']):
+                            if active:
+                                self.assertIs(params['merge_continuity'], True)
+                            else:
+                                self.assertNotIn('merge_continuity', params)
+                        expected = threshold if threshold is not None else (.93 if encoder == 'none' else .991)
+                        self.assertEqual(output['params']['merge_threshold'], expected)
+                        recover = active and expected == .93
+                        self.assertEqual(output['clips'], self.same if recover or target else self.source)
+                        self.assertNotIn('fallback', output['merge'])
         for argv in (['probe', 'input.mp4'], ['render', 'input.mp4', '-o', 'out.mp4', '--range', '0:1']):
             with self.assertRaises(cli.CLIError):
                 parser.parse_args(argv + ['--merge-continuity'])

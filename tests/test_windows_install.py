@@ -124,11 +124,11 @@ class WindowsInstall(unittest.TestCase):
         self.run_child.assert_not_called()
 
     @patch.object(sys, 'version_info', (3, 12, 0))
-    def test_online_default_checks_editor_then_waits_for_auto(self):
+    def test_online_default_checks_editor_then_waits_for_full(self):
         self.stage()
         self.assertEqual(self.invoke(), 0, self.err.getvalue())
         commands = self.commands()
-        self.assertEqual(commands[-1], ['-m', 'highlight_agent.bootstrap', '--auto'])
+        self.assertEqual(commands[-1], ['-m', 'highlight_agent.bootstrap', '--full'])
         self.assertIn('import highlight_agent', commands[-2][1])
         self.assertEqual(commands[-3][-1], 'check')
         installs = [c for c in commands if 'install' in c]
@@ -152,16 +152,17 @@ class WindowsInstall(unittest.TestCase):
         for minor in (13, 14, 15):
             with self.subTest(minor=minor), patch.object(sys, 'version_info', (3, minor, 0)):
                 self.run_child.reset_mock()
-                self.assertEqual(self.invoke(), 0, self.err.getvalue())
+                self.assertEqual(self.invoke(), 1)
                 commands = self.commands()
                 self.assertNotIn('highlight_agent.bootstrap', [part for c in commands for part in c])
                 self.assertIn(['-c', install.native._prefix((3, minor)), str(self.target)], commands)
                 self.assertEqual(commands[-1][1], install.native._prefix((3, minor)) + install._IMPORT)
                 self.assertIn('(3, 12)', install.native._PREFIX)
                 self.assertTrue(any('--require-hashes' in c for c in commands))
-                self.assertIn('仅安装了编辑器', self.out.getvalue())
-                self.assertIn('3.12', self.out.getvalue())
-                self.assertIn('python -m highlight_agent.bootstrap --auto', self.out.getvalue())
+                self.assertIn('已保留编辑器', self.err.getvalue())
+                self.assertIn('3.12', self.err.getvalue())
+                self.assertIn('python -m highlight_agent.bootstrap --auto', self.err.getvalue())
+                self.assertTrue(self.target.is_dir())
                 self.assertNotIn('安装完成', self.out.getvalue())
                 self.assertFalse(self.home.exists())
                 shutil.rmtree(self.target)
@@ -208,12 +209,12 @@ class WindowsInstall(unittest.TestCase):
         self.stage()
         self.env.update(LOCALAPPDATA=str(self.tmp), HIGHLIGHT_WEMM_PYTHON='private')
         del self.env['HIGHLIGHT_RUNTIME_ROOT']
-        self.assertEqual(self.invoke(), 0)
+        self.assertEqual(self.invoke('--editor-only'), 0)
         self.assertEqual(self.defaults.read_text('ascii'),
                          f"import os; os.environ.setdefault('HIGHLIGHT_HOME', {ascii(str(self.home))})\n")
         shutil.rmtree(self.target)
         del self.env['HIGHLIGHT_HOME']
-        self.assertEqual(self.invoke(), 0)
+        self.assertEqual(self.invoke('--editor-only'), 0)
         self.assertFalse(self.defaults.exists())
 
     def test_defaults_reject_existing_file_and_junction(self):
@@ -294,7 +295,7 @@ if name == 'install':
                             ({'HIGHLIGHT_WEMM_PYTHON': ''}, []), ({'HIGHLIGHT_AUTO_RUNTIME': '0'}, [])]:
             with self.subTest(opts=opts), patch.dict(self.env, opts):
                 self.run_child.reset_mock()
-                self.assertEqual(self.invoke(*flags), 0)
+                self.assertEqual(self.invoke(*flags), 0 if flags else 1)
                 self.assertFalse(any('highlight_agent.bootstrap' in c for c in self.commands()))
                 self.assertTrue(self.target.is_dir())
                 shutil.rmtree(self.target)
@@ -310,6 +311,15 @@ if name == 'install':
         self.assertIn(r'.\.venv\Scripts\python.exe -I -m highlight_agent.bootstrap --cuda', self.err.getvalue())
         self.assertNotIn('private', self.err.getvalue())
         self.assertFalse(list(self.source.glob('.install-*')))
+
+    @patch.object(sys, 'version_info', (3, 12, 0))
+    def test_default_keeps_editor_on_failed_full_check(self):
+        self.stage()
+        self.fail_step = '--full'
+        self.assertEqual(self.invoke(), 1)
+        self.assertTrue(self.target.is_dir())
+        self.assertNotIn('安装完成', self.out.getvalue())
+        self.assertIn(r'.\.venv\Scripts\python.exe -I -m highlight_agent.bootstrap --full', self.err.getvalue())
 
     def test_rollback_only_own_directory(self):
         self.stage()

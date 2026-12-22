@@ -3,14 +3,21 @@ from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_st
 import io
 import os
 from pathlib import Path
+import platform
 import runpy
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
-from highlight_agent import bootstrap as boot, media_tools, native_bundle as native, paths, runtime_setup as setup
+from highlight_agent import bootstrap as boot, installer_cli, media_tools, native_bundle as native, paths, runtime_setup as setup
+
+if __package__:
+    from .test_bootstrap import publish_inert_worker
+else:
+    from test_bootstrap import publish_inert_worker
 
 
 class DeviceInstall(unittest.TestCase):
@@ -60,7 +67,7 @@ class DeviceInstall(unittest.TestCase):
                 (site / 'torchvision-0.25.0.dist-info').mkdir()
             else:
                 (site / f'torch-2.10.0+{tag}.dist-info').mkdir()
-        (home / '.venv-wemm/.highlight-verified').touch()
+        publish_inert_worker(home / '.venv-wemm')
         return paths._wemm_at(home)
 
     def test_default_local_check_and_settings_button(self):
@@ -110,9 +117,11 @@ class DeviceInstall(unittest.TestCase):
     def test_auto_rejects_unmanaged_broken_or_ambiguous_worker(self):
         exe = self.worker(self.home)
         marker = exe.parents[1] / '.highlight-verified'
+        receipt = marker.read_bytes()
         marker.unlink()
         self.assertNotEqual(boot.main(['--auto']), 0)
-        marker.touch()
+        marker.write_bytes(receipt)
+        self.assertEqual(boot.ai_state(), 'ready')
         flag = marker.with_name('.installing')
         flag.touch()
         self.assertNotEqual(boot.main(['--auto']), 0)
@@ -165,6 +174,7 @@ class DeviceInstall(unittest.TestCase):
                     patch.object(boot, '_cuda', return_value=gpu) as probe, \
                     patch.object(boot, '_wheel', side_effect=lambda d, r, off: d / r.split('/')[-1]) as get, \
                     patch.object(native, '_worker', return_value=nullcontext(paths._wemm_at(home))), \
+                    patch.object(native, '_install_smart') as smart, \
                     patch.object(native, '_install_wheels', side_effect=lambda *args: self.worker(home, tag)) as install:
                 self.assertEqual(boot.main(['--auto', '--offline', '--bundle', str(cache)]), 0)
                 self.assertEqual(probe.call_args.args[0]['CUDA_VISIBLE_DEVICES'], '1')
@@ -173,6 +183,7 @@ class DeviceInstall(unittest.TestCase):
                 get.reset_mock()
                 self.assertEqual(boot.main(['--auto']), 0)
                 install.assert_called_once()
+                smart.assert_called_once()
                 get.assert_not_called()
                 with self.assertRaises(FileExistsError):
                     boot.install_ai('auto')
@@ -294,10 +305,141 @@ class DeviceInstall(unittest.TestCase):
                 patch.object(boot, '_venv', return_value=nullcontext(source / '.venv/bin/python')), \
                 patch.object(boot, '_install_editor'), patch.object(boot, '_defaults'):
             os.environ.pop('HIGHLIGHT_RUNTIME_ROOT')
-            yield home, source
+            if system == 'darwin' and not boot._apple_silicon():
+                with patch.object(boot, 'transnet_python', return_value=paths._wemm_at(home)):
+                    yield home, source
+            else:
+                yield home, source
+
+    @contextmanager
+    def full(self):
+        # Installed identity is checked before running even the editor probe.
+        site = Path(installer_cli.__file__).resolve().parents[1]
+        with patch.object(sysconfig, 'get_path', return_value=str(site)), \
+                patch.object(installer_cli, 'check_editor') as check:
+            yield check
+
+    def test_editor_check_is_isolated_and_requires_a_receipt(self):
+        with patch.dict(os.environ, PYTHONPATH='private', OPENAI_API_KEY='private'), \
+                patch.object(subprocess, 'run') as run:
+            proc = run.return_value
+            proc.stdout = b'editor-ok\r\n'
+            proc.returncode = 0
+            installer_cli.check_editor(sys.executable)
+            pip, probe = run.call_args_list
+            self.assertEqual(pip.args[0], [sys.executable, '-IB', '-m', 'pip', '--isolated', 'check'])
+            self.assertTrue(pip.kwargs['check'])
+            self.assertEqual(probe.args[0][:2], [sys.executable, '-IB'])
+            self.assertIn('_probe_editor()', probe.args[0][-1])
+            env = probe.kwargs['env']
+            self.assertNotIn('private', env.values())
+            self.assertEqual(env['HF_HUB_OFFLINE'], '1')
+            self.assertEqual(env['HIGHLIGHT_HOME'], str(self.home))
+            self.assertFalse(Path(probe.kwargs['cwd']).exists())
+            for code, output, reason in ((0, b'', 'editor'), (2, b'editor-ok', 'media')):
+                proc.returncode, proc.stdout = code, output
+                with self.assertRaises(boot.InstallError) as ctx:
+                    installer_cli.check_editor(sys.executable)
+                self.assertEqual(ctx.exception.reason, reason)
+
+    def test_editor_checks_bundled_tools_not_path_fallback(self):
+        from highlight_agent import entrypoints
+        folder = self.home / 'media-tools' / 'verified'
+        with patch.object(entrypoints, '_prepare_data', return_value=self.home), \
+                patch.object(media_tools, 'media_path', return_value=nullcontext()), \
+                patch.object(media_tools, 'editor_payload', return_value='bundled'), \
+                patch.object(os, 'get_exec_path', return_value=[str(folder), 'untrusted']), \
+                patch.object(media_tools, '_probe_tools', side_effect=media_tools.StartupError('bad')) as probe:
+            with self.assertRaises(SystemExit) as stopped:
+                installer_cli._exercise_editor()
+            self.assertEqual(stopped.exception.code, 2)
+            tools = probe.call_args.args[0]
+            for name in ('ffmpeg', 'ffprobe'):
+                self.assertEqual(tools[name][0], folder / (name + ('.exe' if os.name == 'nt' else '')))
+
+    def test_full_rejects_source_shadowing_and_conflicting_modes(self):
+        with patch.object(sysconfig, 'get_path', return_value=str(self.home)), \
+                patch.object(installer_cli, 'check_editor') as check, patch.object(boot, '_ensure_ai') as ai, \
+                redirect_stderr(io.StringIO()):
+            self.assertEqual(boot.main(['--full']), 1)
+            for flag in ('--prepare-only', '--auto', '--cpu', '--cuda', '--repair', '--editor-only'):
+                with self.subTest(flag=flag), self.assertRaises(SystemExit) as stopped:
+                    boot.main(['--full', flag])
+                self.assertEqual(stopped.exception.code, 2)
+            check.assert_not_called()
+            ai.assert_not_called()
+
+    def test_full_preflight_blocks_install_on_editor_or_media_failure(self):
+        with self.full() as check, patch.object(boot, '_ensure_ai') as ai, redirect_stderr(io.StringIO()) as err:
+            for name in ('editor', 'media'):
+                check.side_effect = boot.InstallError(name)
+                self.assertEqual(boot.main(['--full']), 1)
+                self.assertIn(boot.error_message(name), err.getvalue())
+                self.assertIn('python -I -m highlight_agent.bootstrap --full', err.getvalue())
+            check.reset_mock()
+            for opts in ({'HIGHLIGHT_PORTABLE': '1'}, {'HIGHLIGHT_WEMM_PYTHON': ''}, {'HIGHLIGHT_AUTO_RUNTIME': '0'}):
+                with patch.dict(os.environ, opts):
+                    self.assertEqual(boot.main(['--full']), 1)
+            check.assert_not_called()
+            ai.assert_not_called()
+
+    @patch.object(sys, 'version_info', (3, 12, 0))
+    def test_full_checks_new_and_reused_linux_pair_and_keeps_offline_options(self):
+        with self.source('linux') as (home, source), self.full() as check, \
+                patch.object(boot, '_isolated', return_value='cpu') as child, \
+                patch.object(native, 'ensure_smart_cut') as supplement:
+            args = ['--full', '--offline', '--bundle', str(home / 'offline')]
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(boot.main(args), 1)  # child said done, no worker on disk
+                self.assertNotIn('已就绪', out.getvalue())
+                self.assertEqual(boot.main([], source=source), 1)
+            check.assert_called_once_with(sys.executable)
+            self.assertEqual(child.call_args_list[0].args[:3], ('auto', True, home / 'offline'))
+            child.reset_mock()
+            child.side_effect = lambda *a: self.worker(home) and 'cpu'
+            self.assertEqual(boot.main(args), 0)
+            self.cuda.side_effect = None
+            self.cuda.return_value = False
+            self.assertEqual(boot.main(args), 0)
+            child.assert_called_once()
+            with patch.object(boot, 'transnet_python', return_value=None):
+                self.assertEqual(boot.main(args), 1)
+            with patch.object(boot, '_ensure_ai', return_value='cuda'):
+                self.assertEqual(boot.main(args), 1)
+            supplement.assert_not_called()
+
+    def test_full_supplements_only_verified_native_workers_and_rechecks(self):
+        bundle = self.home / 'offline'
+        args = ['--full', '--bundle', str(bundle), '--offline']
+        for system, apple in (('win32', False), ('darwin', False), ('darwin', True)):
+            with self.subTest(system=system, apple=apple), self.full(), patch.object(sys, 'platform', system), \
+                    patch.object(boot, '_apple_silicon', return_value=apple), \
+                    patch.object(boot, '_ensure_ai', return_value='cpu'), \
+                    patch.object(boot, 'ai_state', return_value='incomplete') as state, \
+                    patch.object(boot, '_active_home', return_value=self.home), \
+                    patch.object(boot, '_verified_mode', return_value='cpu'), \
+                    patch.object(boot, 'transnet_python', return_value=None) as transnet, \
+                    patch.object(native, 'ensure_smart_cut') as supplement:
+                self.assertEqual(boot.main(args), 1)
+                supplement.assert_not_called()
+                state.return_value = 'ready'
+                self.assertEqual(boot.main(args), 1)
+                if apple:
+                    supplement.assert_not_called()
+                else:
+                    supplement.assert_called_once_with(offline=True, bundle=bundle)
+                    supplement.reset_mock()
+                    transnet.side_effect = [None, self.home / 'python']
+                    self.assertEqual(boot.main(args), 0)
+                    supplement.assert_called_once_with(offline=True, bundle=bundle)
+                supplement.reset_mock()
+                transnet.side_effect = None
+                transnet.return_value = self.home / 'python'
+                self.assertEqual(boot.main(args), 0)
+                supplement.assert_not_called()
 
     def test_intel_conda_requires_unique_locked_torch_and_vision_metadata(self):
-        with self.source('darwin') as (home, source):
+        with patch.object(platform, 'machine', return_value='x86_64'), self.source('darwin') as (home, source):
             exe = self.worker(home)
             site = exe.parents[1] / 'lib/python3.12/site-packages'
             self.assertEqual(boot.main(['--cpu']), 0)
@@ -348,18 +490,21 @@ class DeviceInstall(unittest.TestCase):
         boot._isolated.assert_not_called()
 
     @patch.object(sys, 'version_info', (3, 13, 0))
-    def test_new_source_linux_editor_only_but_intel_conda_still_installs(self):
-        with self.source('linux') as (home, source), redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(boot.main([], source=source), 0)
-            self.assertIn('仅安装了编辑器', out.getvalue())
-            self.assertIn('3.12', out.getvalue())
+    def test_new_source_linux_requires_worker_but_intel_conda_still_installs(self):
+        with self.source('linux') as (home, source), redirect_stderr(io.StringIO()) as err, \
+                redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(boot.main([], source=source), 1)
+            self.assertIn('已保留编辑器', err.getvalue())
+            self.assertIn('3.12', err.getvalue())
             self.assertNotIn('已就绪', out.getvalue())
+            self.assertEqual(boot.main(['--editor-only'], source=source), 0)
             self.assertIn('highlight-agent', out.getvalue())
             for flag in ('--cpu', '--cuda'):
                 self.assertEqual(boot.main([flag], source=source), 1)
             self.assertFalse((home / '.venv-wemm').exists())
             boot._isolated.assert_not_called()
-        with self.source('darwin') as (home, source), patch.object(boot, '_isolated', return_value='cpu') as child:
+        with patch.object(platform, 'machine', return_value='x86_64'), self.source('darwin') as (home, source), \
+                patch.object(boot, '_isolated', side_effect=lambda *a: self.worker(home) and 'cpu') as child:
             self.assertEqual(boot.main([], source=source), 0)
             child.assert_called_once()
             self.assertEqual(child.call_args.args[0], 'auto')
@@ -401,14 +546,22 @@ class DeviceInstall(unittest.TestCase):
             with self.subTest(system=system), self.source(system) as (home, source):
                 exe = self.worker(home)
                 marker = exe.parents[1] / '.highlight-verified'
+                receipt = marker.read_bytes()
                 marker.unlink()
                 self.assertEqual(boot.prepare_initial_ai(), 'editor-only')  # optional API
                 for args in ([], ['--auto'], ['--cpu'], ['--offline']):
                     with redirect_stderr(io.StringIO()) as error:
                         self.assertEqual(boot.main(args, source=source), 1)
                     self.assertIn('安装停止', error.getvalue())
-                marker.touch()
+                if boot._apple_silicon():
+                    self.assertTrue(receipt.startswith(b'osx-arm64-cp312:'))
+                    marker.touch()  # An empty Intel marker must not validate an Apple venv.
+                    self.assertEqual(boot.main(['--cpu', '--offline'], source=source), 1)
+                    self.assertIsNone(boot.transnet_python())
+                marker.write_bytes(receipt)
                 self.assertEqual(boot.main(['--cpu', '--offline'], source=source), 0)
+                if boot._apple_silicon():
+                    self.assertEqual(boot.transnet_python(), exe)
                 with patch.object(boot, 'ai_busy', return_value=True):
                     self.assertEqual(boot.main([], source=source), 1)
                 if system == 'linux':
@@ -421,7 +574,8 @@ class DeviceInstall(unittest.TestCase):
                 for key, value in (('HIGHLIGHT_WEMM_PYTHON', str(exe)), ('HIGHLIGHT_PORTABLE', '1'),
                                    ('HIGHLIGHT_AUTO_RUNTIME', '0')):
                     with patch.dict(os.environ, {key: value}):
-                        self.assertEqual(boot.main([], source=source), 0)
+                        self.assertEqual(boot.main([], source=source), 1)
+                        self.assertEqual(boot.main(['--editor-only'], source=source), 0)
         boot._isolated.assert_not_called()
         self.cuda.assert_not_called()
 

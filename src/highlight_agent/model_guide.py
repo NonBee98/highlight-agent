@@ -2,10 +2,11 @@
 from html import escape
 from urllib.parse import urlsplit
 
-from . import paths, weight_manager as wm
+from pathlib import Path
+from . import weight_manager as wm
 
 
-NAMES = {'mobile': 'MobileNet', **wm._NAMES}
+NAMES = {'mobile': 'CPUBone-Nano', **wm._NAMES}
 ACTION = '下载或检查'
 RETRY = '重试下载'
 _PAGES = {key: source.replace('/resolve/', '/tree/').rstrip('/')
@@ -29,13 +30,13 @@ def _link(url, label):
 
 def official_link(key, label=None):
     if key == 'mobile':
-        return _link(wm._MOBILE.url, label or 'PyTorch 官网下载')
+        return '内置模型'
     return _link(_PAGES[key], label or '官方下载页')
 
 
 def _folder(key):
     try:
-        folder = paths.data_root() / 'assets' if key == 'mobile' else wm._path(key)
+        folder = Path(__file__).parent / 'agent' if key == 'mobile' else wm._path(key)
         text = str(folder)
         if (folder.is_absolute() and '..' not in folder.parts and not text.replace('\\', '/').startswith('//')
                 and not any(char in text for char in '\0\r\n')):
@@ -50,8 +51,7 @@ def _instructions(key, failed):
     # alert above the disclosure. Don't repeat them or expand a list of files.
     page = '' if failed else official_link(key) + ' · '
     if key == 'mobile':
-        steps = (f'{page}原名保存 <code>{escape(wm._MOBILE.name)}</code>。'
-                 '自动生成 <code>shot_features.onnx</code>。')
+        return '<div class="weight-steps">内置模型，无需下载。校验失败时请恢复应用文件。</div>'
     elif key == 'viclip':
         files = wm._files(key)
         model = next(f for f in files if f.name == 'viclip.safetensors')

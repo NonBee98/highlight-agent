@@ -10,6 +10,7 @@
 *.edl
 *.jsonl
 *.mp4
+!docs/examples/coast.mp4
 *.mp3
 *.m4a
 *.mov
@@ -28,6 +29,7 @@
 *.pt
 *.pth
 *.onnx
+!src/highlight_agent/agent/cpubone_nano.onnx
 *.ckpt
 *.bin
 !src/highlight_agent/assets/mobile_graph.bin

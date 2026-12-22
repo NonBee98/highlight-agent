@@ -25,6 +25,15 @@ def transnet_python():
             return boot._wemm_at(home)
         except (OSError, RuntimeError, ValueError, StartupError):
             return None
+    if sys.platform in ('win32', 'darwin'):
+        if 'HIGHLIGHT_WEMM_PYTHON' in os.environ:
+            return None
+        from . import native_bundle as native
+        try:
+            home, _ = native._roots()
+            return native.smart_python(boot._active_home(home))
+        except (OSError, RuntimeError, ValueError, StartupError):
+            return None
     if sys.platform != 'linux':
         return None
     home = boot._active_home(boot.data_root())

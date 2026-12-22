@@ -187,6 +187,8 @@ _commit_assessment = _bind(clip_review._commit_assessment)
 on_clip_assess = _bind(clip_review.on_clip_assess)
 
 _select_merge_enabled = _bind(editor_preferences._select_merge_enabled)
+_select_merge_encoder = _bind(editor_preferences._select_merge_encoder)
+_save_merge_threshold = _bind(editor_preferences._save_merge_threshold)
 _select_prep_target = _bind(editor_preferences._select_prep_target)
 _read_settings = _bind(editor_preferences._read_settings)
 _load_settings = _bind(editor_preferences._load_settings)
@@ -385,7 +387,7 @@ _UI_SETTINGS = _load_settings()
 def run_preprocess(video, strategy, scene_sens, smart_th, min_clip_d, max_clip_d,
                    use_black, black_th, use_freeze, freeze_d,
                    use_blur, blur_th, use_motion, motion_sensitivity, tl_state=None,
-                   repeat_strength=0.0, merge_threshold=_MERGE_DEFAULT,
+                   repeat_strength=0.0, merge_threshold=None,
                    merge_encoder=_MERGE_ENCODER_DEFAULT, target_clips=0, merge_enabled=True,
                    progress=gr.Progress(), request: gr.Request = None):
     if callable(merge_enabled) or merge_enabled is None:

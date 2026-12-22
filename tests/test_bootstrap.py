@@ -13,8 +13,32 @@ from unittest.mock import patch
 from highlight_agent import bootstrap as boot
 
 
+def publish_inert_worker(root):
+    """Finish a non-executable test tree with the platform's real receipt format."""
+    marker = root / '.highlight-verified'
+    if not boot._apple_silicon():
+        marker.touch(exist_ok=False)
+        return
+
+    from highlight_agent import native_bundle as native
+    site = root / 'lib/python3.12/site-packages'
+    (root / 'pyvenv.cfg').write_text('version = 3.12.9\ninclude-system-site-packages = false\n', 'ascii')
+    for name in ('transnetv2_pytorch', 'ffmpeg', 'pandas', 'tqdm'):
+        (site / name).mkdir()
+        (site / name / '__init__.py').write_text('raise AssertionError("imported worker")', 'ascii')
+    for name in ('torch/_C.cpython-312-darwin.so', 'torchvision/_C.so',
+                 'transnetv2_pytorch/transnetv2-pytorch-weights.pth'):
+        (site / name).write_bytes(b'inert')
+    for package, abi in [('torch-2.10.0', 'none'), ('torchvision-0.25.0', 'cp312')]:
+        wheel = site / (package + '.dist-info') / 'WHEEL'
+        wheel.write_text(f'Tag: cp312-{abi}-macosx_11_0_arm64\n', 'ascii')
+    records, _, _ = native._plan('darwin', 'cpu')
+    with marker.open('xb') as stream:
+        stream.write(native._apple_receipt(root, records))
+
+
 @unittest.skipUnless(sys.platform in ('linux', 'darwin') and sys.version_info[:2] >= (3, 12),
-                     'CPython 3.12+ on Linux or Intel Mac')
+                     'CPython 3.12+ on Linux or macOS')
 class Bootstrap(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -195,10 +219,23 @@ class Bootstrap(unittest.TestCase):
             self.assertEqual(boot._install('auto', source=self.root, bundle=self.cache,
                                            offline=True, prepare_only=True), 'editor-only')
             wheels.assert_called_once_with(self.cache, 'darwin', True, editor=True)
+            # The POSIX source installer must not build a Linux worker pair on Mac.
+            from highlight_agent import installer_source
             with self.assertRaises(RuntimeError):
-                boot.install_ai('cpu')
-            with self.assertRaises(RuntimeError):
+                installer_source.install('cpu', source=None, bundle=self.cache, offline=True, prepare_only=False)
+            with self.assertRaisesRegex(RuntimeError, 'CUDA'):
                 boot._install('cuda', source=self.root, bundle=self.cache, offline=True)
+
+            # The installed entry dispatches to native_bundle on a real Mac. An
+            # editor-only cache is not a successful CPU/MPS installation.
+            if sys.platform == 'darwin' and not boot.needs_worker_python():
+                with self.assertRaisesRegex(FileNotFoundError, boot._mac_bundle()):
+                    boot.install_ai('cpu', offline=True, bundle=self.cache)
+            else:
+                with self.assertRaises(RuntimeError):
+                    boot.install_ai('cpu', offline=True, bundle=self.cache)
+            boot._download.assert_not_called()
+            self.assertFalse((self.home / '.venv-wemm').exists())
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux-only AI dependency manager')
     def test_installed_ai_uses_new_environments_and_rolls_back_both(self):
