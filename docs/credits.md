@@ -8,11 +8,11 @@
 
 [Cork 720 ski (perfect)](https://commons.wikimedia.org/wiki/File:Cork_720_ski_%28perfect%29.webm)，Steven Hager 滑行并剪辑，Ludovic Duvert 拍摄。[原始发布](https://www.youtube.com/watch?v=kYytUespFBs) · [Wikimedia Commons 原始版本](https://upload.wikimedia.org/wikipedia/commons/archive/d/d1/20150216091405%21Cork_720_ski_%28perfect%29.webm) · [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)。
 
-`ski.gif` 和 `editor.webp` 使用原始版本。视频去除音轨，缩放画面并调整帧率。演示动图用边缘模糊转场串联五张预览图，再原速回放手选片段。示例页头和动图另有裁切、排版和时间轴标记。编辑器图来自实际预处理后的界面。
+`ski.webp` 和 `editor.webp` 使用原始版本。视频去除音轨，缩放画面并调整帧率。演示动图用边缘模糊转场串联五张预览图，再原速回放手选片段。示例页头和动图另有裁切、排版和时间轴标记。编辑器图来自实际预处理后的界面。
 
 ## 火箭升空
 
-`rocket.webp` 使用 NASA Marshall Space Flight Center 的 [Artemis I Launch (Press Site)](https://images.nasa.gov/details/Artemis%20I%20Launch%202022%20CU%20tracking%20from%20Press%20Site_compressed) 第 36–108 秒。[视频来源](https://images-assets.nasa.gov/video/Artemis%20I%20Launch%202022%20CU%20tracking%20from%20Press%20Site_compressed/Artemis%20I%20Launch%202022%20CU%20tracking%20from%20Press%20Site_compressed~small.mp4) · [NASA 媒体使用指南](https://www.nasa.gov/nasa-brand-center/images-and-media/)。去除音轨，调整尺寸与帧率，节选三段，添加五张预览、标题和时间轴。NASA 未参与本产品的制作或推荐。
+`rocket.webp` 使用 NASA Marshall Space Flight Center 的 [Artemis I Launch (Press Site)](https://images.nasa.gov/details/Artemis%20I%20Launch%202022%20CU%20tracking%20from%20Press%20Site_compressed) 第 36–108 秒。[视频来源](https://images-assets.nasa.gov/video/Artemis%20I%20Launch%202022%20CU%20tracking%20from%20Press%20Site_compressed/Artemis%20I%20Launch%202022%20CU%20tracking%20from%20Press%20Site_compressed~orig.mp4) · [NASA 媒体使用指南](https://www.nasa.gov/nasa-brand-center/images-and-media/)。去除音轨，调整尺寸与帧率，节选三段，添加五张预览、标题和时间轴。NASA 未参与本产品的制作或推荐。
 
 ## 冲浪、观鲸与热气球节
 

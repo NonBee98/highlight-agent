@@ -1,6 +1,6 @@
 # Highlight Agent
 
-![滑雪场景：绿框跟随五张预览图，金框标出原片中间 2.36 秒的腾空转体。](docs/examples/ski.gif)
+![滑雪场景：绿框跟随五张预览图，金框标出原片中间 2.36 秒的腾空转体。](docs/examples/ski.webp)
 
 **一条原片，不止一个高光。** 自动挑出精彩片段，按原片顺序剪成一条集锦。
 
@@ -8,7 +8,7 @@
 
 [![多段高光，全部拿下。火箭升空：72 秒里挑出点火、离塔和高空尾焰，剪成 8 秒集锦。](docs/examples/rocket.webp)](docs/examples.md#一条原片剪出三段高光)
 
-[河流冲浪 · 3 段](docs/examples.md#河流冲浪) · [海上观鲸 · 3 段](docs/examples.md#海上观鲸) · [热气球节 · 4 段](docs/examples.md#热气球节)
+[河流冲浪案例](docs/examples.md#河流冲浪) · [海上观鲸案例](docs/examples.md#海上观鲸) · [热气球节案例](docs/examples.md#热气球节)
 
 ## 安装
 
