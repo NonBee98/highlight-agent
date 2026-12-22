@@ -303,6 +303,7 @@ class SettingsLayout(unittest.TestCase):
         ui = self.ui
         self.assertNotIn(('不合并', 'none'), ui.merge_encoder.choices)
         saved = dict(min_clip_d=3., merge_threshold=.82, prep_target_clips=11)
+        thresholds = {'mobilenet': .991, 'viclip': .82}
         ui._save_settings(dict(saved, merge_encoder='none'))
         change = self.events['_select_merge_enabled']
         self.assertEqual(change.targets, [(ui.merge_enabled._id, 'input')])
@@ -321,7 +322,9 @@ class SettingsLayout(unittest.TestCase):
             self.assertIs(view[ui.merge_minimum]['visible'], enabled)
             self.assertIs(view[ui.min_clip_d]['interactive'], enabled)
             self.assertNotIn('info', view[ui.min_clip_d])
-            self.assertEqual(ui._load_settings(), dict(saved, merge_enabled=enabled, merge_encoder=encoder))
+            self.assertEqual(view[ui.merge_threshold]['value'], thresholds[encoder])
+            self.assertEqual(ui._load_settings(), dict(saved, merge_enabled=enabled, merge_encoder=encoder,
+                                                      merge_thresholds=thresholds, merge_threshold=thresholds[encoder]))
         enter = self.enterContext
         enter(patch.object(ui, 'RUNS_DIR', str(self.root)))
         enter(patch.object(ui.accel, 'bind'))
