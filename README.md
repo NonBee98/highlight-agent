@@ -6,7 +6,7 @@
 
 [安装](#安装) · [剪第一条集锦](#剪第一条集锦) · [更多示例](docs/examples.md) · [命令行](docs/cli.md)
 
-[![多段高光，全部拿下。火箭升空：72 秒里挑出点火、离塔和高空尾焰，剪成 8 秒集锦。](docs/examples/rocket.webp)](docs/examples.md#一条原片剪出三段高光)
+[![多段高光，全部拿下。火箭升空：72 秒里挑出点火、离塔和高空尾焰，剪成 8 秒集锦。](docs/examples/rocket-hd.webp)](docs/examples.md#一条原片剪出三段高光)
 
 [河流冲浪案例](docs/examples.md#河流冲浪) · [海上观鲸案例](docs/examples.md#海上观鲸) · [热气球节案例](docs/examples.md#热气球节)
 

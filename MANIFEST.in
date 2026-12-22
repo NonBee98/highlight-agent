@@ -1,7 +1,7 @@
 include LICENSE README.md THIRD_PARTY_NOTICES.txt
 include docs/install.md docs/editing.md docs/cli.md docs/apple-silicon.md
 include docs/examples.md docs/framework.md docs/credits.md
-include docs/examples/coast.webp docs/examples/coast.mp4 docs/examples/rocket.webp
+include docs/examples/coast.webp docs/examples/coast.mp4 docs/examples/rocket-hd.webp
 include docs/examples/surf.webp docs/examples/whale.webp docs/examples/balloon.webp
 include docs/examples/ski.webp docs/examples/editor.webp docs/examples/moments.webp
 include docs/examples/ranges.webp docs/examples/guide-*.webp

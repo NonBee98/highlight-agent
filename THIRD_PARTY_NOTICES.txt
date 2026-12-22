@@ -295,4 +295,4 @@ https://commons.wikimedia.org/wiki/File:Nebosvod_Belogorya_2021_fest_-_Balloons_
 Source and adaptation: CC BY 3.0 https://creativecommons.org/licenses/by/3.0/
 
 Changes: muted, excerpted, resized, reframed, frame-rate conversion, preview transitions, text and timeline annotations. Contrast adjusted for whale.webp. The project license imposes no additional restrictions on these media.
-rocket.webp: NASA / Marshall Space Flight Center, Artemis I Launch (Press Site). See docs/credits.md for source links, edits, other media credits and usage terms. No endorsement implied.
+rocket-hd.webp: NASA / Marshall Space Flight Center, Artemis I Launch (Press Site). See docs/credits.md for source links, edits, other media credits and usage terms. No endorsement implied.

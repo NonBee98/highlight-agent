@@ -12,7 +12,7 @@
 
 ## 火箭升空
 
-`rocket.webp` 使用 NASA Marshall Space Flight Center 的 [Artemis I Launch (Press Site)](https://images.nasa.gov/details/Artemis%20I%20Launch%202022%20CU%20tracking%20from%20Press%20Site_compressed) 第 36–108 秒。[视频来源](https://images-assets.nasa.gov/video/Artemis%20I%20Launch%202022%20CU%20tracking%20from%20Press%20Site_compressed/Artemis%20I%20Launch%202022%20CU%20tracking%20from%20Press%20Site_compressed~orig.mp4) · [NASA 媒体使用指南](https://www.nasa.gov/nasa-brand-center/images-and-media/)。去除音轨，调整尺寸与帧率，节选三段，添加五张预览、标题和时间轴。NASA 未参与本产品的制作或推荐。
+`rocket-hd.webp` 使用 NASA Marshall Space Flight Center 的 [Artemis I Launch (Press Site)](https://images.nasa.gov/details/Artemis%20I%20Launch%202022%20CU%20tracking%20from%20Press%20Site_compressed) 第 36–108 秒。[视频来源](https://images-assets.nasa.gov/video/Artemis%20I%20Launch%202022%20CU%20tracking%20from%20Press%20Site_compressed/Artemis%20I%20Launch%202022%20CU%20tracking%20from%20Press%20Site_compressed~orig.mp4) · [NASA 媒体使用指南](https://www.nasa.gov/nasa-brand-center/images-and-media/)。去除音轨，调整尺寸与帧率，节选三段，添加五张预览、标题和时间轴。NASA 未参与本产品的制作或推荐。
 
 ## 冲浪、观鲸与热气球节
 
