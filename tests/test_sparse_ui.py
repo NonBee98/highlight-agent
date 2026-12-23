@@ -167,10 +167,15 @@ class SparseUITest(unittest.TestCase):
         self.assertIn('已保留原轨道', events[-1]['log'])
         task, = events[-1]['tl_state']['tasks']
         self.assertEqual(task['active_track'], 't2')
-        self.assertEqual(task['tracks'][1]['clips'], self.ui.scene_ui.prep_edl(self.prepared))
+        import json
+        from highlight_agent.clip_notes import _with_observation
+        original = self.ui.scene_ui.prep_edl(self.prepared)
+        self.assertEqual(task['tracks'][1]['clips'], [_with_observation(c, '画面') for c in original])
         self.assertEqual(task['global_description'], self.result['summary'])
         self.assertIn('全局描述', events[-1]['clip_info']['value'])
-        self.assertNotIn('undo_push', events[-1])
+        undo = json.loads(events[-1]['undo_push'])
+        self.assertEqual(undo['snap']['edl'], original)
+        self.assertNotIn('prior', undo)
 
     def test_no_ranking_tutorial_in_route_settings(self):
         with patch.object(self.ui, 'SCENE_LAB', True):

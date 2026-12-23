@@ -6,7 +6,7 @@ import gradio as gr
 from . import scene_ui
 from .agent import device_ui
 from .agent.local_models import WEMM
-from .clip_notes import _line_id, _with_physical
+from .clip_notes import _line_id, _with_observation, _with_physical
 from .job_cancellation import job_folder, start_worker
 from .processing_jobs import _cancel_drained, _job_log, _model_update, _prog_html
 from .timeline_state import _active, _park_media, _replace_task
@@ -40,7 +40,8 @@ def _check_scene_anchors(result, edl, prepared, *, submitted=None):
 def _selection_input(result, measured, folder):
     from .agent.scene_anchor import fingerprint
     clips = [(c['idx'], c['start'], c['end'], c['physical']) for c in measured['clips']]
-    return fingerprint((result, str(folder), str(measured['video']), clips, sorted(measured['seams']),
+    return fingerprint((result, str(folder), measured['task_id'], measured['track_id'],
+                        str(measured['video']), measured['stamp'], clips, sorted(measured['seams']),
                         measured.get('manual'), measured.get('selected'), measured.get('notes')))
 
 
@@ -56,6 +57,7 @@ def _check_submission(value, binding):
     expected = scene_ui.limit_selection(json.loads(full), target_clips=limits[0], target_duration=limits[1])
     if fingerprint(expected) != approved:
         raise ValueError('片数、顺序或片段内容与本轮上限不符')
+    return limits
 
 
 def _scene_events(ui, key, local_model, prepared, state, tid, track_id, cancel, progress, *,
@@ -154,10 +156,6 @@ def _scene_events(ui, key, local_model, prepared, state, tid, track_id, cancel, 
             limits = (target_clips, target_duration)
             edl = limit_selection(edl, target_clips=target_clips, target_duration=target_duration)
             binding = (original, full, limits, fingerprint(edl))
-            if result['edl'] and not edl:
-                reason = "时长上限内没有合适的完整片段" if target_duration is not None else "未选出合适的完整片段"
-                events.put(('error', f'{reason}，已保留原轨道。'))
-                return
             events.put(("result", (result, edl, folder, measured)))
         except InterruptedError:
             events.put(("error", "已取消或原轨道已变化，未写入结果。"))
@@ -285,6 +283,42 @@ def _drain_scene_progress(events, cancel, logs, progress, completed, failure):
     yield failure("高级处理已取消，未修改轨道。")
 
 
+def _stage_observations(ui, state, tid, track_id, measured, reviews):
+    """构造私有中间态；不能提前发布，也不能修改作业锁核对的原轨。"""
+    task, = [t for t in state['tasks'] if t['id'] == tid]
+    track = _active(task)
+    if track['id'] != track_id or not scene_ui.matches(task, track, measured):
+        raise ValueError(scene_ui.PREP_REQUIRED)
+    if not any('description' in row for row in reviews):
+        return state, None
+    by_id = {row['idx']: row for row in reviews}
+    clips = []
+    for clip, ref in zip(track['clips'], measured['clips'], strict=True):
+        row = by_id[ref['idx']]
+        if 'physical' in row and row['physical'] != ref['physical']:
+            raise ValueError('逐片观察与切片测量不符')
+        clips.append(_with_observation(clip, row['description']))
+    if clips == track['clips']:
+        return state, None
+    annotated = dict(track, clips=clips)
+    if len(clips) > max(500, track.get('history_limit', 0)):
+        annotated['history_limit'] = len(clips)
+    target = dict(task, tracks=[annotated if t is track else t for t in task['tracks']])
+    return _replace_task(dict(state), target), ui._edl_undo_msg(task, track['clips'], track)
+
+
+def _include_observation_history(updated, prior):
+    if not prior:
+        return
+    if 'undo_push' not in updated:
+        updated['undo_push'] = prior
+        return
+    # 两个普通历史步骤共用一次原子提交和信箱去重；工程双栈格式不变。
+    message = json.loads(updated['undo_push'])
+    message['prior'] = json.loads(prior)['snap']
+    updated['undo_push'] = json.dumps(message, ensure_ascii=False, separators=(',', ':'))
+
+
 def _commit_scene_selection(ui, value, current, failure, mode, manual, origin, prepared, state, tid, track_id,
                             overwrite_track, logs, progress, cancel, *, binding):
     result, edl, folder, measured = value
@@ -292,9 +326,10 @@ def _commit_scene_selection(ui, value, current, failure, mode, manual, origin, p
         yield failure("原项目或轨道已变化，未写入结果。")
         return
     try:
-        _check_submission(value, binding)
+        _, duration_limit = _check_submission(value, binding)
         if mode == "wemm":
             _check_scene_anchors(result, None, measured, submitted=edl)
+        staged, prior = _stage_observations(ui, state, tid, track_id, measured, result['reviews'])
     except (ValueError, TypeError, KeyError, OverflowError):
         yield failure("选片结果与本轮审核或上限校验不符，未修改轨道。")
         return
@@ -304,13 +339,21 @@ def _commit_scene_selection(ui, value, current, failure, mode, manual, origin, p
             message = f"未选出精彩片段，已保留{origin}。"
         elif mode == "wemm":
             message = "WeMM 未选出合适的片段，已保留原轨道。"
+        if result['edl']:
+            reason = '时长上限内没有合适的完整片段' if duration_limit is not None else '未选出合适的完整片段'
+            message = f'{reason}，已保留原轨道。'
+        if prior:
+            message += '逐片观察已写入原轨。'
         update = failure(message)
-        # 仅已通过原版逐片校验的空结果能更新概述；不改变剪点、选区和操作栈。
-        if result['summary']:
-            task = next(t for t in state['tasks'] if t['id'] == tid)
-            target = dict(task, global_description=result['summary'])
-            _park_media(task, target)
-            update['tl_state'] = _replace_task(dict(state), target)
+        # 已完成观察但零入选：只提交观察与概述，不建轨、不替换剪点或选区。
+        if result['summary'] or prior:
+            task = next(t for t in staged['tasks'] if t['id'] == tid)
+            target = dict(task)
+            if result['summary']:
+                target['global_description'] = result['summary']
+                _park_media(task, target)
+            update['tl_state'] = _replace_task(dict(staged), target)
+            _include_observation_history(update, prior)
             if state['active_task'] == tid:
                 update['clip_info'] = ui._selected_info(target)
                 update['tl_html'] = ui._render_task(target, update['tl_state'])[0]
@@ -320,9 +363,10 @@ def _commit_scene_selection(ui, value, current, failure, mode, manual, origin, p
         yield update
         return
     updated = ui._tl_update(edl, [], prepared["video"], folder,
-                         state=state, target_task_id=tid, target_track_id=track_id,
+                         state=staged, target_task_id=tid, target_track_id=track_id,
                          strict_target=True, scene_prep=measured, overwrite_track=overwrite_track,
                          global_description=result["summary"])
+    _include_observation_history(updated, prior)
     latest = updated["tl_state"]
     if not current():
         yield failure("原项目或轨道已变化，未写入结果。")

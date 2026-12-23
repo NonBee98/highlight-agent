@@ -6,7 +6,7 @@ import gradio as gr
 from . import frame_tools, scene_ui
 from .agent import shot_tags as ST
 from .agent.tools import DIMENSIONS
-from .clip_notes import _merged_desc, _with_physical
+from .clip_notes import _merged_desc, _replace_description, _with_physical
 from .timeline_state import (
     _active,
     _cur_task,
@@ -160,7 +160,7 @@ def _manual_clip(ui, clip, data):
         if grades != (clip.get("grades") or {}):
             out["grades"] = grades
         if data["desc"] != _merged_desc(clip):
-            out.update(description=data["desc"], reason="")
+            out = _replace_description(out, data["desc"])
             if out.get('physical') and (out.get('source') == 'manual' or '【固定属性】' in _merged_desc(clip)):
                 out = _with_physical(out, out['physical'])
         return out, False
@@ -213,7 +213,7 @@ def _manual_clip(ui, clip, data):
         if not isinstance(data["desc"], str):
             raise ValueError
         if data["desc"] != _merged_desc(clip):
-            out.update(description=data["desc"], reason="")
+            out = _replace_description(out, data["desc"])
     return out, changed_scene
 
 

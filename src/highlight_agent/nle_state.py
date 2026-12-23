@@ -328,6 +328,11 @@ STATE_JS = r"""
       if (seenNonces.has(token)) { window.NLE.puNonce = box.value; return; }
       seenNonces.add(token);
       if (seenNonces.size > 256) seenNonces.delete(seenNonces.values().next().value);
+      // 同一份处理回执：先给发起轨记观察，再给目标轨记覆盖或建轨。
+      if (data.prior) {
+        var prior = data.prior;
+        recordEdit(historyFor(prior.task_id, prior.track_id), JSON.stringify(prior));
+      }
       var owner = historyFor(snap.task_id, snap.track_id);
       if (snap.kind === 'recut') {
         snap.t = owner.t || 0;

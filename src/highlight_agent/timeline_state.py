@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, field
 from . import scene_ui
 from .agent import tools as T
 from .agent.tools import DIMENSIONS
-from .clip_notes import _manual_note
+from .clip_notes import _user_note
 
 
 @dataclass
@@ -166,7 +166,7 @@ def _sanitize_user_edl(ui, text, duration, prev=None, *, fps=25.0):
             return None
         scores = None if item.get("scores", {}) is None else {d: 0 for d in DIMENSIONS}
         if ui.SCENE_LAB and prev:
-            notes = [_manual_note(old) for old in prev if old['start'] < e and s < old['end']]
+            notes = [_user_note(old) for old in prev if old['start'] < e and s < old['end']]
             if notes:
                 item = dict(item, reason='\n'.join(dict.fromkeys(n for n in notes if n)))
         clean.append(Clip.from_dict({
@@ -328,7 +328,7 @@ def _edl_undo_msg(ui, task, clips, previous=None, *, kept_pts=None):
 
 def _range_clip(start, end, previous=None):
     return Clip(start=start, end=end, title=(previous or {}).get('title') or '图钉切片',
-                description=_manual_note(previous) if previous else '',
+                description=_user_note(previous) if previous else '',
                 tags=copy.deepcopy(previous.get('tags') or {}) if previous else {}).to_dict()
 
 
