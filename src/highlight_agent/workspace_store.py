@@ -12,7 +12,6 @@ from pathlib import Path
 from .agent import project_store as store
 
 PRIVATE = '.editor-work'
-TTL = 24 * 3600
 _NAME = re.compile(r'(page|draft)-[a-f0-9]{32}')
 _SNAPSHOT = re.compile(r'snapshot-([1-9][0-9]{18})\.hproj')
 
@@ -198,20 +197,25 @@ class Tree:
 
     def snapshots(self):
         with store._directory(self.path) as directory:
-            return sorted((int(m[1]), name) for name in os.listdir(directory)
-                          if (m := _SNAPSHOT.fullmatch(name)))
+            entries = os.listdir(directory)
+            legacy = sorted((int(m[1]), name) for name in entries if (m := _SNAPSHOT.fullmatch(name)))
+            # A crash between publish and legacy cleanup must not revive an older draft.
+            if store._DRAFT in entries:
+                info = store._stat(directory, store._DRAFT)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError
+                legacy.append((info.st_mtime_ns, store._DRAFT))
+            return legacy
 
     def latest(self):
         snapshots = self.snapshots()
-        stamp, name = snapshots[-1] if snapshots else (self.created, None)
-        if not 0 <= time.time_ns() - stamp < TTL * 10**9:
-            return None, 0
+        stamp, name = snapshots[-1] if snapshots else (0, None)
         return name, stamp / 10**9
 
-    def trim(self, keep):
+    def trim(self, keep, retired=()):
         with store._directory(self.path, 'write') as directory:
             old = [name for _, name in self.snapshots() if name != keep]
-            retired = set()
+            retired = set(retired)
             for name in old:
                 info = store._stat(directory, name)
                 if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:

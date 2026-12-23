@@ -1,6 +1,6 @@
 """场景选片的媒体与调用边界。选片、格式重试和 EDL 均由 scene_highlight 负责。
 
-calls.jsonl 中 source_pts 按 ids 分组，始终是净片秒数；stats.pts 是解码器
+显式诊断模式下，calls.jsonl 中 source_pts 按 ids 分组，始终是净片秒数；stats.pts 是解码器
 实际读取的时间轴（总览为独立预览的秒数）。合批仍逐条记录，顶层 elapsed_s
 均摊本次调用的墙钟时间，stats 保留各行原始指标。pairs.jsonl 单独记录上下片的
 净片 PTS 与 A-B 差值，不保存问题正文或图片。每次任务须使用独立 run_dir。
@@ -20,6 +20,8 @@ import sys
 import tempfile
 import time
 import zipfile
+
+from ..agent.trace import diagnostics_enabled
 
 
 _BATCH = 12
@@ -330,8 +332,8 @@ class _SceneCloud:
         _check(self.cancel)
         response = client.chat.completions.create(
             model=model, max_tokens=max_tokens, messages=[{'role': 'user', 'content': content}])
-        text = response.choices[0].message.content
-        return '' if text is None else text
+        from ..agent.tools import checked_reply
+        return checked_reply(client, response)
 
     def _chat_text(self, prompt, *, tag, max_tokens):
         from ..agent.core import cheap_available, get_cheap_model, get_model
@@ -512,13 +514,14 @@ class _PairCallback:
             row['error'] = type(exc).__name__
             raise
         finally:
-            self.log.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + '\n')
-            self.log.flush()
+            if self.log is not None:
+                self.log.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + '\n')
+                self.log.flush()
         self.failed = False
         return margin
 
 
-def _resolve_scene_client(stack, mode, runtime, cloud, video, ranges, root, cancel_event, run_scene):
+def _resolve_scene_client(stack, mode, runtime, cloud, video, ranges, root, cancel_event, run_scene, diagnostics):
     compare = None
     if mode == 'wemm':
         from .scene_pairs import PairPanels
@@ -531,7 +534,9 @@ def _resolve_scene_client(stack, mode, runtime, cloud, video, ranges, root, canc
             client = stack.enter_context(owner)
         # 只认显式提供的方法，不能让动态属性代理凭空生成一个比较接口。
         if 'compare_pair' in dir(client) and callable(client.compare_pair):
-            pair_log = stack.enter_context((root / 'pairs.jsonl').open('x', encoding='utf-8'))
+            pair_log = None
+            if diagnostics:
+                pair_log = stack.enter_context((root / 'pairs.jsonl').open('x', encoding='utf-8'))
             stack.callback(panels.clear)
             compare = _PairCallback(client, panels, pair_log)
         elif runtime is None and (client is owner or 'compare' in signature(run_scene).parameters):
@@ -613,11 +618,12 @@ def _run_logged_scene(clips, by_id, video, root, client, compare, log, mode, wem
         finally:
             if not declined:  # 预检未执行推理；随后两次逐条调用各自记账。
                 count += len(rows)
-                elapsed = (time.monotonic() - started) / len(rows)
-                for row in rows:
-                    row['elapsed_s'] = elapsed
-                    log.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + '\n')
-                log.flush()
+                if log is not None:
+                    elapsed = (time.monotonic() - started) / len(rows)
+                    for row in rows:
+                        row['elapsed_s'] = elapsed
+                        log.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + '\n')
+                    log.flush()
 
     def ask(prompt, *, ids, stage, max_new_tokens):
         return invoke([request_row(prompt, ids, stage, max_new_tokens)])
@@ -662,33 +668,39 @@ def analyze(video, clips, *, mode, run_dir, seams=(), cancel_event=None, progres
     root = Path(run_dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
     output = root / 'result.json'
-    if output.exists():
+    diagnostics = diagnostics_enabled()
+    if output.exists() or (root / 'calls.jsonl').exists():
         raise FileExistsError('请为本次场景分析指定独立输出目录')
     options = dict(seams=seams, progress=progress, cancel_event=cancel_event)
-    with (root / 'calls.jsonl').open('x', encoding='utf-8') as log, ExitStack() as stack:
-        client, compare = _resolve_scene_client(stack, mode, runtime, cloud, video, ranges, root, cancel_event, run_scene)
+    with ExitStack() as stack:
+        log = stack.enter_context((root / 'calls.jsonl').open('x', encoding='utf-8')) if diagnostics else None
+        client, compare = _resolve_scene_client(
+            stack, mode, runtime, cloud, video, ranges, root, cancel_event, run_scene, diagnostics)
         evidence_bounds = ranges.copy()
         evidence_clips = [dict(idx=c['idx'], start=c['start'], end=c['end'], physical=dict(c['physical']))
                           for c in clips] if compare is not None else None
         evidence_seams = tuple(seams)
         result = _run_logged_scene(clips, by_id, video, root, client, compare, log, mode, wemm_batch, options, run_scene)
     _check(cancel_event)
-    with tempfile.TemporaryDirectory(dir=root) as tmp:
-        if mode == 'wemm' and compare is not None:
-            # 仅实际启用片对比较的本地会话需要决选证据；显式旧客户端没有比较器。
-            from .scene_anchor import receipt_for, validate_selection
-            validate_selection(result, evidence_bounds, evidence_seams)
-            compare.trace.verify(result)
-            if any(row['physical'] != {k: clip['physical'][k] for k in ('blur', 'motion', 'shake')}
-                   for row, clip in zip(result['reviews'], evidence_clips, strict=True)):
-                raise ValueError('分析结果与输入物理标签不一致')
-            verified = receipt_for(result, evidence_clips, evidence_seams)
-        pending = Path(tmp) / output.name
-        pending.write_text(json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2), encoding='utf-8')
+    if mode == 'wemm' and compare is not None:
+        # 仅实际启用片对比较的本地会话需要决选证据；显式旧客户端没有比较器。
+        from .scene_anchor import receipt_for, validate_selection
+        validate_selection(result, evidence_bounds, evidence_seams)
+        compare.trace.verify(result)
+        if any(row['physical'] != {k: clip['physical'][k] for k in ('blur', 'motion', 'shake')}
+               for row, clip in zip(result['reviews'], evidence_clips, strict=True)):
+            raise ValueError('分析结果与输入物理标签不一致')
+        verified = receipt_for(result, evidence_clips, evidence_seams)
+    with ExitStack() as stack:
+        if diagnostics:
+            tmp = stack.enter_context(tempfile.TemporaryDirectory(dir=root))
+            pending = Path(tmp) / output.name
+            pending.write_text(json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2), encoding='utf-8')
         _check(cancel_event)
         if compare is not None:
             compare.panels.check()
-        pending.replace(output)
+        if diagnostics:
+            pending.replace(output)
     if compare is not None and on_verified is not None:
         on_verified(verified)
     return result

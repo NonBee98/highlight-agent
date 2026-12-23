@@ -181,13 +181,17 @@ class DeviceLog(unittest.TestCase):
             self.assertFalse(self.timed_out)
             self.evidence[-1].update(final=final)
             self.assertIn('模型检查已完成', final)
-            self.assertIn('运行记录：', final)
+            if os.environ.get('HIGHLIGHT_DIAGNOSTICS') == '1':
+                self.assertIn('运行记录：', final)
+            else:
+                self.assertNotIn('运行记录：', final)
         if success:
             self.assertIn('等待检查', final)
             self.assertIn('分析切片已完成', final)
             self.assertIn('2/3 分析切片 · 1/2', str(progress))
         return final
 
+    @patch.dict(os.environ, HIGHLIGHT_DIAGNOSTICS='1')
     def test_masked_cuda_and_gpu1_qsv_are_not_inference(self):
         self.assertEqual(accel._nvidia(os.environ['CUDA_VISIBLE_DEVICES'], ''), ())
         self.assertEqual(accel.candidates(model=True), (CPU,))

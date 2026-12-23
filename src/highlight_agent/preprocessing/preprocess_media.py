@@ -12,6 +12,7 @@ from contextvars import ContextVar
 
 from ..agent import acceleration as accel
 from ..agent import tools as T
+from ..agent.trace import diagnostics_enabled
 
 
 # 同步流水线的设备快照，旁路重试也不能重读界面设置。
@@ -419,14 +420,21 @@ def _export_audio(video, out_dir, probe, report):
 def _save_motion(out_dir, motion_result, good, cancel_event):
     if motion_result is None:
         return None, 0
+
+    def kept_samples():
+        for sample in motion_result["samples"]:
+            _check_cancel(cancel_event)
+            if any(gs <= sample.mid < ge for gs, ge in good):
+                yield sample
+
+    if out_dir is None:
+        # 场景路线不读取旧的光流文件；仅保留已筛选样本的统计。
+        return None, sum(1 for _ in kept_samples())
     count = 0
     motion_path = os.path.join(out_dir, "motion.json")
     with open(motion_path, "w", encoding="utf-8") as f:
         f.write('[')
-        for m in motion_result["samples"]:
-            _check_cancel(cancel_event)
-            if not any(gs <= m.mid < ge for gs, ge in good):
-                continue
+        for m in kept_samples():
             row = m.to_dict()
             for k in ("t0", "t1", "mid"):
                 row[k] = cleaned_time(row[k], good)
@@ -440,22 +448,25 @@ def _save_motion(out_dir, motion_result, good, cancel_event):
 
 def save_outputs(video, out_dir, *, strategy, strategy_label, probe, good, bad, removed_sec,
                  motion_result, cleaned_path, initial, clips, seams, merge, note, params,
-                 report, cancel_event):
-    audio_path = _export_audio(video, out_dir, probe, report)
-    _check_cancel(cancel_event)
-    clips_path = os.path.join(out_dir, "clips.json")
-    with open(clips_path, "w", encoding="utf-8") as f:
-        json.dump(clips, f, ensure_ascii=False, indent=1)
-
+                 report, cancel_event, scene_only=False):
+    diagnostics = diagnostics_enabled()
+    legacy_files = not scene_only or diagnostics
     clean_dur = round(sum(e - s for s, e in good), 2)
-    motion_path, motion_count = _save_motion(out_dir, motion_result, good, cancel_event)
     avg_clip_len = round(clean_dur / len(clips), 2)
-    # mapping.json：恒等映射（下游 run_agent/map_time 兼容）
-    mapping_path = os.path.join(out_dir, "mapping.json")
-    with open(mapping_path, "w", encoding="utf-8") as f:
-        json.dump([{"proxy_time": 0.0, "orig_time": 0.0},
-                   {"proxy_time": clean_dur, "orig_time": clean_dur}],
-                  f, ensure_ascii=False, indent=1)
+    audio_path = clips_path = mapping_path = None
+    if legacy_files:
+        audio_path = _export_audio(video, out_dir, probe, report)
+        _check_cancel(cancel_event)
+        clips_path = os.path.join(out_dir, "clips.json")
+        with open(clips_path, "w", encoding="utf-8") as f:
+            json.dump(clips, f, ensure_ascii=False, indent=1)
+        # mapping.json：恒等映射（下游 run_agent/map_time 兼容）
+        mapping_path = os.path.join(out_dir, "mapping.json")
+        with open(mapping_path, "w", encoding="utf-8") as f:
+            json.dump([{"proxy_time": 0.0, "orig_time": 0.0},
+                       {"proxy_time": clean_dur, "orig_time": clean_dur}],
+                      f, ensure_ascii=False, indent=1)
+    motion_path, motion_count = _save_motion(out_dir if legacy_files else None, motion_result, good, cancel_event)
     stats = {
         "strategy": strategy,
         "strategy_label": strategy_label,
@@ -482,13 +493,16 @@ def save_outputs(video, out_dir, *, strategy, strategy_label, probe, good, bad, 
         "motion_samples": motion_count,
         "segments_path": clips_path,        # 兼容：路线 D 读分段
         "clips_path": clips_path,
-        "stats_path": os.path.join(out_dir, "stats.json"),
+        "stats_path": os.path.join(out_dir, "stats.json") if diagnostics else None,
         "frames_dir": None,
         "kept_pts": [],
     }
     _check_cancel(cancel_event)
-    with open(stats["stats_path"], "w", encoding="utf-8") as f:
-        json.dump(stats, f, ensure_ascii=False, indent=2)
+    if not legacy_files:
+        stats["clips"] = clips
+    if diagnostics:
+        with open(stats["stats_path"], "w", encoding="utf-8") as f:
+            json.dump(stats, f, ensure_ascii=False, indent=2)
     report(1.0, f"预处理完成：{len(clips)} 段，平均 {avg_clip_len:g} 秒")
     return stats
 

@@ -12,6 +12,8 @@ from .assessment_runtime import check_clip_prompt, check_clip_session, clip_text
 from .local_models import INTERNVL, MANUAL_PAIR_PROMPT, PAIR_PROMPT
 from .model_devices import model_devices
 from . import wemm_runtime as shared
+from .trace import diagnostics_enabled
+from .wemm_devices import diagnostic_fields
 
 _WORKER = Path(__file__).with_name('internvl_worker.py').resolve()
 _PNG = b'\x89PNG\r\n\x1a\n'
@@ -133,7 +135,7 @@ def score_pairs(pairs, run_dir, cancel_event=None, *, auto=False) -> list[float]
                  budget_mib=None, peak_allocated_mib=None, peak_reserved_mib=None)
     try:
         with rt:
-            stats.update(rt.info)
+            stats.update(diagnostic_fields(rt.info))
             stats['min_budget_mib'] = stats['budget_mib']
             for png in pairs:
                 scores.append(rt.score(png, auto=auto))
@@ -147,9 +149,10 @@ def score_pairs(pairs, run_dir, cancel_event=None, *, auto=False) -> list[float]
     except Exception as exc:
         if cancel_event is not None and cancel_event.is_set():
             stats['status'] = 'cancelled'
-        stats['error'] = str(exc)[:600]
+        stats['error'] = type(exc).__name__
         raise
     finally:
         stats.update(pid=rt.pid, scored=len(scores), returncode=rt.returncode)
-        (rt.run_dir / 'internvl_stats.json').write_text(
-            json.dumps(stats, ensure_ascii=False, allow_nan=False, indent=2), encoding='utf-8')
+        if diagnostics_enabled():
+            (rt.run_dir / 'internvl_stats.json').write_text(
+                json.dumps(stats, ensure_ascii=False, allow_nan=False, indent=2), encoding='utf-8')

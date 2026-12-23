@@ -9,6 +9,7 @@ import gradio as gr
 from ..workspace_sessions import runs_dir
 from ..advanced import scene_ui
 from ..agent import acceleration as accel, device_ui, tools as T
+from ..agent.trace import diagnostics_enabled, diagnostic_text
 from .clip_details import _clip_tags
 from ..clip_notes import _merged_desc
 from ..processing_jobs import _fmt_event, _prog_html, _todo_md
@@ -222,7 +223,9 @@ def _render_edited_impl(ui, state):
                                   cancel_event=cancel)["compilation"]
         if cancel.is_set():
             raise InterruptedError
-        T.export_edl(edl, os.path.join(run_dir, "edl.json"))
+        # 手动导出另走 on_export_edl。渲染无需复制含编辑备注的剪辑表。
+        if diagnostics_enabled() and diagnostic_text(json.dumps(edl, ensure_ascii=False)):
+            T.export_edl(edl, os.path.join(run_dir, "edl.json"))
         probe = T.probe_video(comp)
         if not probe["duration"] > 0:
             raise ValueError("成片时长无效")

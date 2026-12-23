@@ -7,6 +7,8 @@ import base64
 import json
 import math
 import os
+import re
+import tempfile
 import time
 from datetime import datetime
 
@@ -19,7 +21,7 @@ from .config import (RUNS_DIR, get_api_key, get_base_url, get_model,
                      get_cheap_base_url, get_cheap_model,
                      PROVIDERS, current_provider)
 from .memory import save_params
-from .trace import TraceLogger, summarize
+from .trace import TraceLogger, diagnostic_text, diagnostics_enabled, summarize
 
 DIMENSIONS = T.DIMENSIONS
 
@@ -179,8 +181,7 @@ class HighlightAgent:
         resp = cli.chat.completions.create(
             model=mdl, max_tokens=max_tokens,
             messages=[{"role": "user", "content": prompt}])
-        msg = resp.choices[0].message
-        raw = msg.content or ""
+        raw = T.checked_reply(cli, resp)
         if not raw.strip() and max_tokens < 16000:
             # 重思考模型（k3.1-pro）reasoning 长度不可控，可能把
             # max_tokens 全耗光导致 content 为空——放大预算重试一次
@@ -189,8 +190,7 @@ class HighlightAgent:
             resp = cli.chat.completions.create(
                 model=mdl, max_tokens=16000,
                 messages=[{"role": "user", "content": prompt}])
-            msg = resp.choices[0].message
-            raw = msg.content or ""
+            raw = T.checked_reply(cli, resp)
         self._dump_llm(tag, prompt, raw, model=mdl)
         self._emit_thought(role or tag, "", raw)
         return raw
@@ -208,8 +208,7 @@ class HighlightAgent:
         resp = self.client.chat.completions.create(
             model=get_model(), max_tokens=max_tokens,
             messages=[{"role": "user", "content": content}])
-        msg = resp.choices[0].message
-        raw = msg.content or ""
+        raw = T.checked_reply(self.client, resp)
         if not raw.strip():
             # 同 _chat_text：reasoning 耗尽 token 时放大预算重试
             print(f"[agent] {tag} 视觉调用 content 为空，max_tokens "
@@ -217,8 +216,7 @@ class HighlightAgent:
             resp = self.client.chat.completions.create(
                 model=get_model(), max_tokens=16000,
                 messages=[{"role": "user", "content": content}])
-            msg = resp.choices[0].message
-            raw = msg.content or ""
+            raw = T.checked_reply(self.client, resp)
         self._dump_llm(tag, prompt + f"\n\n[附图 {len(images)} 张："
                        + ", ".join(os.path.basename(p) for p in images) + "]",
                        raw)
@@ -232,6 +230,12 @@ class HighlightAgent:
 
     def _dump_llm(self, tag, prompt, response, reasoning="", model=""):
         """保留原有 JSON 字段，不收集服务商的推理过程。"""
+        if not diagnostics_enabled():
+            return
+        model = model or get_model()
+        if (not all(diagnostic_text(s) for s in (tag, prompt, response, model))
+                or not re.fullmatch(r"[\w.-]+", tag)):
+            return
         d = os.path.join(self.run_dir, "llm")
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, f"{tag}_prompt.md"), "w",
@@ -239,7 +243,7 @@ class HighlightAgent:
             f.write(prompt)
         with open(os.path.join(d, f"{tag}_response.json"), "w",
                   encoding="utf-8") as f:
-            json.dump({"model": model or get_model(),
+            json.dump({"model": model,
                        "reasoning": "", "content": response},
                       f, ensure_ascii=False, indent=1)
 
@@ -442,15 +446,16 @@ class HighlightAgent:
                 from .routes import extract_audio_chunks, asr_chunk
                 from .config import get_asr_model
                 dur = self.ctx["probe"]["duration"]
-                chunks = extract_audio_chunks(
-                    self.ctx.get("render_video") or self.ctx["video_path"],
-                    self.run_dir, dur)
-                sents = []
-                for path, off in chunks:
-                    r = asr_chunk(path, off, get_asr_model(),
-                                  base_url=vp["base_url"], api_key=key)
-                    if r:
-                        sents.extend(r)
+                with tempfile.TemporaryDirectory(dir=self.run_dir) as tmp:
+                    chunks = extract_audio_chunks(
+                        self.ctx.get("render_video") or self.ctx["video_path"],
+                        tmp, dur)
+                    sents = []
+                    for path, off in chunks:
+                        r = asr_chunk(path, off, get_asr_model(),
+                                      base_url=vp["base_url"], api_key=key)
+                        if r:
+                            sents.extend(r)
                 self._asr_sents = sents
                 print(f"[agent] ASR 转录 {len(sents)} 句", flush=True)
             except Exception as e:
@@ -551,7 +556,7 @@ class HighlightAgent:
                 resp = cli.chat.completions.create(
                     model=op["model"], max_tokens=6000,
                     messages=[{"role": "user", "content": prompt}])
-                raw2 = resp.choices[0].message.content or ""
+                raw2 = T.checked_reply(cli, resp)
                 self._dump_llm("02_narrative_x", prompt, raw2, model=op["model"])
                 secondary = merge(raw2)
                 if narrative_data is None:

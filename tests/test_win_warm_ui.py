@@ -73,20 +73,29 @@ class WindowsWarmUI(unittest.TestCase):
         self.session = enter(patch.object(self.rt, 'warm_session', return_value=None))
         self.cold = enter(patch.object(self.rt, 'WeMMRuntime'))
         self.analyze = enter(patch.object(scene_backend, 'analyze', wraps=scene_backend.analyze))
-        self.engine = enter(patch('highlight_agent.advanced.scene_highlight.run_scene', return_value=dict(edl=[], warnings=[])))
-        enter(patch.object(ui.scene_ui, 'checked_edl', return_value=[]))
+        from itertools import cycle
+        from highlight_agent.advanced import scene_highlight
+        # 只替换媒体问答；由真实选片器产生、密封并复核零入选回执。
+        replies = cycle(['{"概要":"湖面","事件":[["风景","白鹭起飞"]]}',
+                         '{"开头":"湖面","后面":"水波"}',
+                         '{"类别":"风景","事件号":0,"画面数":1,"主体可辨度":"良好","信息价值":"无","画面表现":"良好"}',
+                         '{"1":["中等","良好"]}'])
+        enter(patch.object(scene_backend, '_invoke', side_effect=replies))
+        self.engine = enter(patch.object(scene_highlight, 'run_scene', wraps=scene_highlight.run_scene))
         self.threads = enter(patch('cv2.setNumThreads'))
         uuid = 'GPU-12345678-0000-0000-0000-000000000001'
         self.gpu = ui.accel.Device(ui.accel._key('cuda', uuid), 'GPU', 'cuda', 0, uuid)
         self.qsv = ui.accel.Device(ui.accel._key('qsv', 'intel'), 'Intel', 'qsv', 1)
 
     def workspace(self):
+        ui = self.ui
         clip = dict(idx=1, start=0, end=2, physical=dict(blur='低', motion='中', shake='低'))
-        prepared = dict(video=self.video, stamp=self.ui.scene_ui._stamp(self.video),
+        prepared = dict(video=self.video, stamp=ui.scene_ui._stamp(self.video),
                         task_id='task1', track_id='t2', seams=(), clips=[clip])
-        track = dict(id='t2', kind='edit', name='剪辑', clips=self.ui.scene_ui.prep_edl(prepared))
-        task = dict(id='task1', name='项目1', video_path=self.video, duration=2, active_track='t2',
-                    tracks=[track], _scene_prep=prepared)
+        track = ui.Track('t2', '剪辑', 'edit', ui.scene_ui.prep_edl(prepared)).to_dict()
+        task = ui.Task('task1', '项目1', self.video, tracks=[ui._source_track(), track],
+                       duration=2, fps=25, active_track='t2').to_dict()
+        task['_scene_prep'] = prepared
         return dict(active_task='task1', tasks=[task], _source={'video': self.video})
 
     def click(self, state, label='f'):
@@ -189,6 +198,7 @@ class WindowsWarmUI(unittest.TestCase):
         self.prefetch.assert_not_called()
         self.threads.assert_called_once_with(1)
 
+    @patch.dict(os.environ, HIGHLIGHT_DIAGNOSTICS='1')
     def test_two_clicks_reuse_runtime_with_separate_jobs_then_cpu_starts_cold(self):
         ui, state = self.ui, self.workspace()
         client = Mock(spec=['ask', 'compare_pair'])

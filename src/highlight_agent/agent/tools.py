@@ -185,6 +185,17 @@ def _extract_json(text):
     return json.loads(text[start:])
 
 
+def checked_reply(client, response):
+    """只读最终正文；在解析、回填提示、写入诊断前拒绝认证信息回显。"""
+    from ..advanced.clip_assessment import _check_cloud_answer
+
+    text = response.choices[0].message.content
+    key = getattr(client, "api_key", None)
+    if isinstance(key, str) and key:
+        _check_cloud_answer(text, key)
+    return "" if text is None else text
+
+
 def _score_batch(batch, rubric, attempt_note=""):
     """单批（≤4 张图）VLM 打分。"""
     prompt = (
@@ -208,10 +219,11 @@ def _score_batch(batch, rubric, attempt_note=""):
         content.append({"type": "image_url", "image_url": {
             "url": f"data:image/jpeg;base64,{_b64(f['path'])}"}})
     # k3.1-pro 系重思考，max_tokens 必须给足，否则 content 可能为空
-    resp = _client().chat.completions.create(
+    client = _client()
+    resp = client.chat.completions.create(
         model=get_model(), max_tokens=4000,
         messages=[{"role": "user", "content": content}])
-    return resp.choices[0].message.content or ""
+    return checked_reply(client, resp)
 
 
 def score_frames(frames, rubric="", progress_cb=None):
@@ -282,10 +294,11 @@ def plan_edl(scores, target_clips, target_duration, duration):
     note = ""
     for _ in range(2):  # 失败重试一次
         try:
-            resp = _client().chat.completions.create(
+            client = _client()
+            resp = client.chat.completions.create(
                 model=get_model(), max_tokens=4000,
                 messages=[{"role": "user", "content": prompt + note}])
-            edl = _extract_json(resp.choices[0].message.content or "")
+            edl = _extract_json(checked_reply(client, resp))
             if not isinstance(edl, list) or not edl:
                 raise ValueError("EDL 为空或不是数组")
             return _sanitize_edl(edl, duration)

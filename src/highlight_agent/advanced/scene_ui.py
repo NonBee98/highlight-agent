@@ -63,16 +63,23 @@ def _bounds(clip):
     return a, b
 
 
+def prepared_clips(stats):
+    """使用本轮最终切片，兼容旧版与显式诊断模式的文件回执。"""
+    if 'clips' in stats:
+        return stats['clips']
+    with open(stats['clips_path'], encoding='utf-8') as fh:
+        return json.load(fh)
+
+
 def measure_final(stats, cancel):
-    """只读本次预处理最终的 clips.json；测量值不入页面、历史和工程。"""
+    """只测量本次预处理的最终切片；测量值不入页面、历史和工程。"""
     from .scene_physics import measure
 
     video = stats['proxy']
     if not video or not os.path.isfile(video):
         raise ValueError('缺少净片，无法测量物理标签')
     stamp = _stamp(video)
-    with open(stats['clips_path'], encoding='utf-8') as fh:
-        pieces = json.load(fh)
+    pieces = prepared_clips(stats)
     seams = tuple(stats['seams'])
     if (not isinstance(pieces, list) or not pieces or len(pieces) != stats['n_segments']
             or any(type(x) not in (float, int) or not math.isfinite(x) or x < 0 for x in seams)):

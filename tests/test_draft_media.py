@@ -69,7 +69,7 @@ class DraftMedia(unittest.TestCase):
         self.seq += 1
         cmd = dict(n=self.seq, view=self.view, edl=tl._active(self.task)['clips'], kf=self.task['kept_pts'])
         self.assertTrue(self.draft.snapshot(self.ui, self.state, copy.deepcopy(cmd)))
-        return bool(self.draft.expires)
+        return self.draft.saved
 
     def cold(self):
         self.draft.close()

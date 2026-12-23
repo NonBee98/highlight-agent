@@ -120,6 +120,8 @@ def _preprocess_events(ui, video, strategy, scene_sens, smart_th, min_clip_d,
             extra = {"repeat_strength": repeat_strength} if repeat_strength else {}
             extra.update(_continuity_options(getattr(cancel_ev, "merge_continuity", False),
                                              merge_encoder, target_clips, merge_threshold))
+            if ui.SCENE_LAB:
+                extra["scene_only"] = True
             if ui.SCENE_LAB or hasattr(cancel_ev, 'runs_dir'):
                 root = getattr(cancel_ev, 'runs_dir', ui.RUNS_DIR)
                 extra["run_dir"] = job_folder(cancel_ev, root, 'scene-prep-')

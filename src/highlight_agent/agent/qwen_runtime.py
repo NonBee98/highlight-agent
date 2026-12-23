@@ -18,6 +18,7 @@ from time import monotonic as now, sleep
 
 from ..paths import wemm_python
 from . import acceleration as accel
+from .trace import diagnostics_enabled
 from .assessment_runtime import check_clip_prompt, check_clip_session, clip_text, evaluate_clip
 from .local_models import MANUAL_PAIR_PROMPT, QWEN_PAIR_PROMPT as PAIR_PROMPT
 from .model_devices import is_cuda_uuid, model_devices
@@ -413,7 +414,10 @@ def _run(pairs, run_dir, cancel_event, *, auto=False, evaluate=None):
             stats['status'] = 'cancelled'
         stats['gpu'].setdefault('min_free_mib', None)
         stats['elapsed_s'] = round(now() - start, 3)
-        (run_dir / 'qwen_stats.json').write_text(json.dumps(stats, allow_nan=False), encoding='utf-8')
+        if diagnostics_enabled():
+            # 设备标签可能来自驱动，不原样记录名称或物理标识。
+            stats.pop('device', None)
+            (run_dir / 'qwen_stats.json').write_text(json.dumps(stats, allow_nan=False), encoding='utf-8')
 
 
 def score_pairs(pairs, run_dir, cancel_event=None, *, auto=False) -> list[float]:

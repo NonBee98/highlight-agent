@@ -55,7 +55,7 @@ class CloseAfterSwitch(unittest.TestCase):
                                              'manual', None, None, lambda **data: data)
         self.assertIn('saved', result)
         self.assertEqual(self.page.draft.watermark, n)
-        self.assertFalse(self.page.draft.expires)
+        self.assertFalse(self.page.draft.saved)
 
     def command(self, n=2):
         return copy.deepcopy(dict(n=n, view=self.view, edl=self.task['tracks'][2]['clips'], kf=self.task['kept_pts']))
@@ -118,7 +118,7 @@ class CloseAfterSwitch(unittest.TestCase):
 
     def test_newer_close_publishes_over_previous_autosave(self):
         self.edit()
-        self.assertTrue(self.event(self.command(), 'save')['expires'])
+        self.assertTrue(self.event(self.command(), 'save')['saved'])
         self.task['tracks'][2]['clips'][0]['description'] = '比暂存更新'
         cmd = self.command(3)
         self.switch()
@@ -138,7 +138,7 @@ class CloseAfterSwitch(unittest.TestCase):
 
     def test_replayed_sequence_cannot_replace_newer_draft(self):
         self.edit()
-        self.assertTrue(self.event(self.command(4), 'save')['expires'])
+        self.assertTrue(self.event(self.command(4), 'save')['saved'])
         self.task['tracks'][2]['clips'][0]['description'] = '过期操作'
         cmd = self.command(3)
         self.switch()
@@ -164,7 +164,7 @@ class CloseAfterSwitch(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.pages.action(dict(action='close', page=secrets.token_hex(32), snapshot=cmd))
         self.assertFalse(self.page.closing)
-        self.assertFalse(self.page.draft.expires)
+        self.assertFalse(self.page.draft.saved)
         self.event(cmd)
         with self.assertRaises(ValueError):
             self.event(cmd)
@@ -230,7 +230,7 @@ class CloseAfterSwitch(unittest.TestCase):
         self.task['tracks'][2]['clips'][0]['description'] = '未能落盘'
         cmd = self.command(3)
         self.switch()
-        with patch.object(project_store, 'save_revision', side_effect=OSError), self.assertRaises(OSError):
+        with patch.object(project_store, 'save_draft', side_effect=OSError), self.assertRaises(OSError):
             self.event(cmd)
         state, _ = self.reopen()
         self.assertEqual(state['tasks'][0]['tracks'][2]['clips'][0]['description'], '最后一笔')

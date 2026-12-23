@@ -322,8 +322,7 @@ PROJECT_JS = r"""
       projectField('title').textContent = '恢复临时项目？';
       projectField('files').hidden = true;
       projectField('choices').add(new Option('临时项目','临时项目',true,true));
-      projectField('message').textContent = '暂存于 ' + new Date(recovery.saved*1000).toLocaleString()
-        + '。保留至 ' + new Date(recovery.expires*1000).toLocaleString() + '。';
+      projectField('message').textContent = '暂存于 ' + new Date(recovery.saved*1000).toLocaleString();
       projectField('confirm').textContent = '恢复项目';
       projectField('other').textContent = '放弃暂存';
       projectField('cancel').textContent = '稍后';

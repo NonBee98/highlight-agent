@@ -89,9 +89,9 @@ class _Session(rt.WeMMRuntime):
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self._proc, self.pid = slot._proc, slot.child
         try:
-            # 只通过继承的匿名本地通道转交本轮锁和日志；不开放端口，锁的同一
+            # 只通过继承的匿名本地通道转交本轮锁和空设备；不开放端口，锁的同一
             # open file description 随任务进程存活，父进程异常退出也不会提前解锁。
-            with (self.run_dir / self._worker.with_suffix('.log').name).open('ab') as log:
+            with open(os.devnull, 'ab') as log:
                 packet = mask.encode('ascii')
                 if socket.send_fds(slot.control, [packet], [self._lease.fileno(), log.fileno()]) != len(packet):
                     raise RuntimeError('本地 WeMM 预读激活失败')

@@ -6,14 +6,13 @@ import os
 import re
 import secrets
 import threading
-import time
 from contextlib import suppress
 from dataclasses import dataclass, field
 
 from .agent import project_store
-from .agent.project_state import pack
+from .agent.project_state import pack, unpack
 from .frontend.timeline_state import _active, _cur_task
-from .workspace_store import TTL, Tree
+from .workspace_store import Tree
 
 
 def slot_name(secret):
@@ -150,6 +149,14 @@ def save_with_baseline(root, name, document, sources):
     return saved, baseline
 
 
+def _in_progress(ui, live, page):
+    source = (live or {}).get('_source', {})
+    if source.get('expired') or source.get('uploading') or source.get('thumb_target'):
+        return True
+    return page is not None and (page.transfer is not None or any(
+        getattr(job, 'owner', None) is page for job in ui._TASK_JOBS.values()))
+
+
 class Draft:
     def __init__(self, home, name):
         self.tree = Tree(home, name)
@@ -159,45 +166,70 @@ class Draft:
         self.cached = None
         self._verified = {}
         self.ticket = None
-        self.expires = 0
+        self.saved = False
+        self._offered = None
         if self.tree.acquire():
             try:
                 filename, stamp = self.tree.latest()
-                if not filename:
+                if not filename or self._empty_document(filename):
+                    self.tree.trim(None)
                     self.tree.release(remove=True)
                 else:
-                    self.expires = stamp + TTL
+                    self.saved = True
+                    self._offered = self._identity(filename)
+                    self.saved_at = int(stamp)
                     self.ticket = secrets.token_hex(24)
             except Exception:
                 self.tree.release()
                 raise
 
+    def _empty_document(self, filename):
+        # Legacy snapshots also recorded blank tabs. Never erase malformed data
+        # on the strength of a missing media key or a browser-provided flag.
+        try:
+            with project_store._directory(self.tree.path, 'read') as directory:
+                document, manifest = project_store._read_project(directory, filename)
+            if manifest:
+                return False
+            unpack(document, {}, lambda state: f"task{state['task_seq'] + 1}")
+            return True
+        except (KeyError, TypeError, ValueError, RecursionError):
+            return False  # Offer recovery/discard as usual; load still validates.
+
+    def _identity(self, name):
+        with project_store._directory(self.tree.path) as directory:
+            info = project_store._stat(directory, name)
+            return name, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
     def offer(self):
         if self.ticket:
-            return dict(ticket=self.ticket, expires=int(self.expires), saved=int(self.expires - TTL))
+            return dict(ticket=self.ticket, saved=self.saved_at)
 
     def valid(self, ticket):
-        return bool(self.ticket and ticket == self.ticket and time.time() < self.expires)
+        return bool(self.ticket and ticket == self.ticket)
+
+    def _matches_offer(self):
+        name, _ = self.tree.latest()
+        return bool(name and self._identity(name) == self._offered)
 
     def load(self, ticket):
         with self.lock:
-            if not self.valid(ticket):
-                raise ValueError('暂存已过期或失效。')
-            name, stamp = self.tree.latest()
-            if not name or stamp + TTL != self.expires:
-                raise ValueError('暂存已过期或失效。')
-            return project_store.load_project(self.tree.path, name)
+            if not self.valid(ticket) or not self._matches_offer():
+                raise ValueError('暂存已失效。')
+            return project_store.load_project(self.tree.path, self._offered[0])
 
     def commit(self, ticket, seq):
         # Called only at the existing commit point. No disk work under the job lock.
         if not self.valid(ticket):
-            raise ValueError('暂存已过期或失效。')
+            raise ValueError('暂存已失效。')
         self.ticket = None
         self.watermark = max(seq, self.watermark)
 
     def clear(self, seq, *, ticket=None, baseline=None):
         with self.lock:
             if self.ticket != ticket or seq <= self.watermark:
+                return False
+            if ticket and not self._matches_offer():
                 return False
             if self.tree.stream is not None:
                 self.tree.trim(None)  # Revoke before removing possibly locked media.
@@ -206,11 +238,20 @@ class Draft:
             self.ticket = None
             self.cached = None
             self._verified = {}
-            self.expires = 0
+            self.saved = False
             self.tree.release(remove=True)
             return True
 
-    def snapshot(self, ui, live, command):
+    def empty(self, ui, page, seq):
+        with self.lock:
+            with ui._job_lock:
+                live = page.live(ui)
+                if (page.state is None or _in_progress(ui, live, page)
+                        or (live is not None and (live.get('tasks') != [] or live.get('active_task')))):
+                    raise ValueError
+            return self.clear(seq)
+
+    def snapshot(self, ui, live, command, *, page=None):
         if (set(command) != {'n', 'edl', 'kf', 'view'} or type(command['n']) is not int
                 or not 0 < command['n'] < 2**53):
             raise ValueError
@@ -231,6 +272,12 @@ class Draft:
                     return False
                 state = copy.deepcopy(live)
             document, sources = pack(state, command['view'])
+            if not sources:
+                with ui._job_lock:
+                    if (live != state or _in_progress(ui, live, page)
+                            or (page and page.live(ui) is not live)):
+                        return False
+                return self.clear(command['n'])
             stamps = _media_stamp(sources)
             baseline = self.baseline
             if isinstance(baseline, _Baseline) and baseline.document == _document_stamp(document):
@@ -240,36 +287,20 @@ class Draft:
                     return self.clear(command['n'], baseline=current)
             if self.tree.stream is None:
                 self.tree.acquire(create=True)
-            previous, _ = self.tree.latest()
-            name = 'snapshot-' + str(time.time_ns()) + '.hproj'
             prior = {stamp: key for key, stamp in (self.cached or {}).items()}
-            if previous and self.cached is not None and all(s in prior for s in stamps.values()):
+            keys = None
+            if self.cached is not None and all(s in prior for s in stamps.values()):
                 # Even a track switch can rename active, original and parked manifest keys.
                 keys = {key: (prior[stamp], self._verified[stamp]) for key, stamp in stamps.items()}
-                saved = project_store.save_revision(self.tree.path, previous, name, document, media_keys=keys)
-                verified = {s: self._verified[s] for s in stamps.values()}
-            else:
-                hashes = {}
-                saved = project_store.save_project(self.tree.path, name, document, sources, digests=hashes)
-                verified = {stamps[key]: digest for key, digest in hashes.items()}
-            if saved != name:
-                raise ValueError
+            hashes, retired = project_store.save_draft(self.tree.path, document, sources, media_keys=keys)
             self.cached = stamps
-            self._verified = verified
+            self._verified = {stamps[key]: digest for key, digest in hashes.items()}
             self.watermark = command['n']
-            self.expires = int(name[9:-6]) / 10**9 + TTL
+            self.saved = True
             with suppress(OSError, ValueError):
-                self.tree.trim(saved)
+                self.tree.trim(project_store._DRAFT, retired)
             return True
-
-    def expire(self):
-        if self.expires and time.time() >= self.expires and self.lock.acquire(blocking=False):
-            try:
-                if self.expires and time.time() >= self.expires:
-                    self.clear(self.watermark + 1, ticket=self.ticket)
-            finally:
-                self.lock.release()
 
     def close(self):
         with self.lock:
-            self.tree.release(remove=not self.expires)
+            self.tree.release(remove=not self.saved)

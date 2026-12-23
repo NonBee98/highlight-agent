@@ -115,7 +115,7 @@ class Page:
 
     def snapshot_on_close(self, ui, command):
         live = self.live(ui)
-        if self.draft.snapshot(ui, live, command):
+        if self.draft.snapshot(ui, live, command, page=self):
             return True
         # pagehide 可能早于新轨挂载。只认同一项目内仍能核对剪点和关键帧的旧轨。
         with ui._job_lock:
@@ -140,7 +140,7 @@ class Page:
                 raise ValueError
             retry = dict(n=command['n'], view=fresh, edl=current['clips'], kf=task.get('kept_pts') or [])
         # 原序号、恢复票和实时状态仍由 Draft 在写盘前检查；不在任务锁内做 I/O。
-        return self.draft.snapshot(ui, live, retry)
+        return self.draft.snapshot(ui, live, retry, page=self)
 
     def cancel(self, ui):
         from . import model_fetch
@@ -269,25 +269,32 @@ class Pages:
                 return self.attach(page, command['secret'])
             if op == 'ping' and not extras:
                 return {}
-            if op == 'close' and extras <= {'snapshot'}:
+            if op == 'close' and (extras <= {'snapshot'} or extras == {'empty'}):
+                if 'empty' in command and (type(command['empty']) is not int or not 0 < command['empty'] < 2**53):
+                    raise ValueError
                 with self.lock:
                     page.closing = True
                 page.cancel(self.ui)
                 if command.get('snapshot') and page.draft:
                     page.snapshot_on_close(self.ui, command['snapshot'])
+                elif 'empty' in command and page.draft:
+                    page.draft.empty(self.ui, page, command['empty'])
                 return {}
             if not page.draft:
                 raise ValueError
             if op == 'save' and extras == {'snapshot'}:
-                ok = page.draft.snapshot(self.ui, page.live(self.ui), command['snapshot'])
-                return dict(saved=ok, expires=int(page.draft.expires))
+                with page.draft.lock:
+                    ok = page.draft.snapshot(self.ui, page.live(self.ui), command['snapshot'], page=page)
+                    return dict(saved=ok, cleared=ok and not page.draft.saved)
             if op in ('discard', 'empty') and extras == {'ticket', 'n'}:
                 seq = command['n']
                 if type(seq) is not int or not 0 < seq < 2**53:
                     raise ValueError
-                if op == 'empty' and (command['ticket'] is not None or (page.live(self.ui) or {}).get('tasks')):
-                    raise ValueError
-                if op == 'discard' and not command['ticket']:
+                if op == 'empty':
+                    if command['ticket'] is not None:
+                        raise ValueError
+                    return dict(cleared=page.draft.empty(self.ui, page, seq))
+                if not command['ticket']:
                     raise ValueError
                 return dict(cleared=page.draft.clear(seq, ticket=command['ticket']))
             raise ValueError
@@ -329,9 +336,6 @@ class Pages:
                     idle = not page.inflight
                     page.draining = idle and page.closing
                 if not page.closing:
-                    if page.draft:
-                        with suppress(OSError, ValueError):
-                            page.draft.expire()
                     continue
                 page.cancel(self.ui)
                 if not idle:

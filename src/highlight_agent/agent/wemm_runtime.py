@@ -16,6 +16,7 @@ import threading
 import time
 
 from ..paths import wemm_python
+from .trace import diagnostics_enabled
 
 
 _PYTHON = wemm_python()
@@ -372,18 +373,14 @@ class WeMMRuntime:
                     env['HIGHLIGHT_LOCAL_REUSE'] = '1'
             else:
                 raise RuntimeError('本地 WeMM 预读未启用')
-            # 跨任务存活的管道不能继承某一任务的日志。由借用方逐轮写入握手和统计。
-            log_path = Path(os.devnull)
-        else:
-            log_path = self.run_dir / self._worker.with_suffix('.log').name
-        with log_path.open('ab') as log:
-            self._proc = subprocess.Popen(
-                cmd, cwd=home, env=env, close_fds=True, bufsize=0,
-                # 父进程异常退出时，在内核清理 GPU 子进程前仍持同一把锁。
-                pass_fds=(self._lease.fileno(),) if self._lease is not None else (),
-                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
-            )
+        # 第三方库的 stderr 可能含原始输入；诊断只记录主进程筛过的协议回执。
+        self._proc = subprocess.Popen(
+            cmd, cwd=home, env=env, close_fds=True, bufsize=0,
+            # 父进程异常退出时，在内核清理 GPU 子进程前仍持同一把锁。
+            pass_fds=(self._lease.fileno(),) if self._lease is not None else (),
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
         self.pid, self.returncode = self._proc.pid, None
         if _WINDOWS:
             from .wemm_native import WindowsWorker
@@ -436,6 +433,19 @@ class WeMMRuntime:
                     or type(ready.get('gpu')) is not str or bool(ready['gpu'].strip()) != (bool(mask) or mps)):
                 raise RuntimeError('本地 WeMM 设备握手无效')
         self.info = ready
+        self._record_metrics(ready)
+
+    def _record_metrics(self, data):
+        if self._win_warm or not diagnostics_enabled():
+            return  # 持久槽由借用该槽的任务单独记录。
+        from .wemm_devices import diagnostic_fields
+
+        fields = diagnostic_fields(data)
+        if type(data.get('request_pid')) is int and data['request_pid'] == self.pid:
+            fields['request_pid'] = data['request_pid']
+        path = self.run_dir / self._worker.with_suffix('.log').name
+        with path.open('a', encoding='utf-8') as log:
+            print(json.dumps(fields, ensure_ascii=False, allow_nan=False), file=log)
 
     def _watch_cancel(self):
         # 生成器停在 yield / 两轮推理之间时也要响应任务取消。
@@ -531,7 +541,7 @@ class WeMMRuntime:
         self._check()
         if failures:
             if isinstance(failures[0], OSError):
-                raise RuntimeError(f'本地 {self._name} 进程意外退出，请查看 {self._worker.stem}.log') from failures[0]
+                raise RuntimeError(f'本地 {self._name} 进程意外退出，请检查运行环境和设备可用内存') from failures[0]
             raise failures[0]
         return result
 
@@ -557,7 +567,7 @@ class WeMMRuntime:
                     continue
                 chunk = os.read(fd, 65536)
                 if not chunk:
-                    raise RuntimeError(f'本地 {self._name} 进程意外退出，请查看任务目录下的 {self._worker.stem}.log')
+                    raise RuntimeError(f'本地 {self._name} 进程意外退出，请检查运行环境和设备可用内存')
                 result.extend(chunk)
                 if len(result) > 2**20:
                     raise RuntimeError(f'本地 {self._name} 响应过大')
@@ -634,6 +644,7 @@ class WeMMRuntime:
                                 'no_audio_stream', 'outside_audio_stream', 'digital_silence')))):
                         raise RuntimeError('本地 WeMM 音视频模式或音频 token 无效')
                 self.last_stats = stats
+                self._record_metrics(stats)
                 return reply['text']
             except BaseException:
                 self.close()
@@ -663,6 +674,8 @@ class WeMMRuntime:
                 result = _batch_reply(reply, requests)
                 if result:
                     self._cuda_window(result[0]['stats'])
+                    for row in result:
+                        self._record_metrics(row['stats'])
                 self._check()
                 return result
             except BaseException:
@@ -694,6 +707,7 @@ class WeMMRuntime:
                         or not _valid_pair_grid(stats.get('grid'))):
                     raise RuntimeError('本地 WeMM 图片比较统计无效')
                 self.last_stats = stats
+                self._record_metrics(stats)
                 return reply['score']
             except BaseException:
                 self.close()

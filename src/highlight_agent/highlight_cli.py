@@ -355,7 +355,7 @@ def _process(args, video, info, output, sidecar, mode, root, settings, *, sessio
             options['merge_continuity'] = True
         try:
             stats = preprocess_video(str(video), run_dir=str(root), strategy=device_ui.DEFAULT_STRATEGY,
-                                     merge_encoder=args.merge_encoder, cancel_event=cancel, **options)
+                                     merge_encoder=args.merge_encoder, cancel_event=cancel, scene_only=True, **options)
         except InterruptedError:
             raise
         except Exception as exc:
@@ -379,7 +379,8 @@ def _process(args, video, info, output, sidecar, mode, root, settings, *, sessio
         if args.command == 'preprocess':
             info = _probe(video)
             if sidecar is not None:
-                rows = json.loads(Path(stats['clips_path']).read_text(encoding='utf-8'))
+                from .advanced.scene_ui import prepared_clips
+                rows = prepared_clips(stats)
                 cuts = [dict(start=c['start'], end=c['end']) for c in rows]
                 # 原片探测取百分秒；净片的实际容器时长可能略短。
                 cuts[-1]['end'] = min(cuts[-1]['end'], info['duration'])

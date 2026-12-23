@@ -69,6 +69,7 @@ class NoMerge(unittest.TestCase):
         Path(cmd[-1]).touch()
         return SimpleNamespace(returncode=0)
 
+    @patch.dict(os.environ, HIGHLIGHT_DIAGNOSTICS='1')
     def process(self, strategy, edges, **params):
         log, updates = io.StringIO(), []
         with redirect_stdout(log), patch.object(prep, '_needs_visual_merge', side_effect=AssertionError), \
@@ -101,6 +102,31 @@ class NoMerge(unittest.TestCase):
         self.assertFalse(any('rawvideo' in c.args[0] for c in self.run.call_args_list))
         self.inventory.assert_not_called()
         return stats
+
+    def test_scene_keeps_only_clean_media_with_measurable_final_cuts(self):
+        from highlight_agent.advanced import scene_ui
+        from highlight_agent.advanced import scene_physics
+
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop('HIGHLIGHT_DIAGNOSTICS', None)
+        self.probe.return_value['has_audio'] = True
+        self.quality.return_value = ([(.25, 1.25)], [], [])
+        stats = prep.preprocess_video(self.video, str(self.root), strategy='keyframe_cut',
+                                      merge_encoder='none', max_clip_d=2, cancel_event=self.event, scene_only=True)
+        self.assertEqual(list((self.root / 'preprocess').iterdir()), [Path(stats['proxy'])])
+        self.assertTrue(stats['has_audio'])
+        self.assertFalse(stats['audio_exported'])
+        for key in ('clips_path', 'segments_path', 'audio', 'motion_path', 'mapping_path', 'stats_path'):
+            self.assertIsNone(stats[key])
+        render, probe = [c.args[0] for c in self.run.call_args_list]
+        self.assertIn('concat=n=2:v=1:a=1', render[render.index('-filter_complex') + 1])
+        self.assertEqual(probe[-1], stats['proxy'])
+        measured = [dict(c, physical=dict(blur='低', motion='中', shake='低')) for c in stats['clips']]
+        with patch.object(scene_physics, 'measure', return_value=measured) as measure:
+            prepared = scene_ui.measure_final(stats, self.event)
+        self.assertEqual(prepared['clips'], measured)
+        self.assertEqual(prepared['seams'], (.25,))
+        measure.assert_called_once_with(stats['proxy'], stats['clips'], seams=(.25,), cancel_event=self.event)
 
     def test_scene_short_cuts_survive_subdivision_and_conflicting_minimum(self):
         self.process('scene_cut', [0, .2, .4, 2.15, 3.9, 4], max_clip_d=2)
@@ -144,6 +170,7 @@ class NoMerge(unittest.TestCase):
         self.assertEqual(stats['seams'], [2])
         self.assertEqual([m['t0'] for m in read(stats['motion_path'])], [0, .2, 1, 1.2, 2, 2.8])
 
+    @patch.dict(os.environ, HIGHLIGHT_DIAGNOSTICS='1')
     def test_cancel_during_transcode_does_not_probe_or_publish(self):
         def cancel(cmd, cancel_event=None):
             if accel.apple_silicon():
@@ -158,6 +185,7 @@ class NoMerge(unittest.TestCase):
         self.run.assert_called_once()
         self.assertFalse((self.root / 'preprocess' / 'stats.json').exists())
 
+    @patch.dict(os.environ, HIGHLIGHT_DIAGNOSTICS='1')
     def test_failed_keyframe_probe_is_not_a_merge_fallback(self):
         with patch.object(prep, 'extract_iframes', side_effect=RuntimeError('关键帧探测失败')), \
                 self.assertRaisesRegex(RuntimeError, '关键帧探测失败'):
@@ -166,6 +194,7 @@ class NoMerge(unittest.TestCase):
         self.run.assert_called_once()
         self.assertFalse((self.root / 'preprocess' / 'clips.json').exists())
 
+    @patch.dict(os.environ, HIGHLIGHT_DIAGNOSTICS='1')
     def test_enabled_default_still_joins_short_cuts(self):
         with redirect_stdout(io.StringIO()):
             stats = prep.preprocess_video(self.video, str(self.root), cancel_event=self.event)

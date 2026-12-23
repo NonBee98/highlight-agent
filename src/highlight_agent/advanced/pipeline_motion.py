@@ -18,6 +18,7 @@ import os
 from ..preprocessing import motion as M
 from . import shot_tags as ST
 from ..agent.core import HighlightAgent
+from ..agent.trace import diagnostics_enabled
 
 
 class MotionAgent(HighlightAgent):
@@ -44,14 +45,14 @@ class MotionAgent(HighlightAgent):
             else:
                 result = M.analyze(c["render_video"])
                 c["motion_samples"] = result["samples"]
-                # 现场分析结果也落盘，便于复跑/排查
-                out = os.path.join(self.run_dir, "motion.json")
-                with open(out, "w", encoding="utf-8") as f:
-                    json.dump([m.to_dict() for m in result["samples"]], f)
-                c["motion_path"] = out
+                if diagnostics_enabled():
+                    out = os.path.join(self.run_dir, "motion.json")
+                    with open(out, "w", encoding="utf-8") as f:
+                        json.dump([m.to_dict() for m in result["samples"]], f)
+                    c["motion_path"] = out
                 print("[motion-agent] 现场运动分析完成", flush=True)
         except (OSError, RuntimeError, ValueError, TypeError, KeyError) as e:
-            print(f"[motion-agent] 运动分析降级（纯视觉继续）：{e}",
+            print(f"[motion-agent] 运动分析降级（纯视觉继续）：{type(e).__name__}",
                   flush=True)
             c["motion_samples"] = []
 

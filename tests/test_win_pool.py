@@ -236,6 +236,7 @@ class WindowsPoolTests(unittest.TestCase):
             self.assertIsNone(rt.warm_session(self.root))
             popen.assert_not_called()
 
+    @patch.dict(os.environ, HIGHLIGHT_DIAGNOSTICS='1')
     def test_async_reuse_task_and_log_isolation(self):
         from PIL import Image
         started, gate = threading.Event(), threading.Event()

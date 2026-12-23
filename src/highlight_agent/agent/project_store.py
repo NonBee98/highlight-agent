@@ -19,6 +19,7 @@ from contextlib import ExitStack, contextmanager, suppress
 
 _MEDIA = "project_media"
 _PROJECT = ".hproj"
+_DRAFT = "draft.hproj"
 _MAX_PROJECT = 128 * 1024 * 1024
 _BLOCK = 1024 * 1024
 _VIDEO_TYPES = {".mp4", ".mov", ".m4v", ".3gp", ".webm", ".mkv", ".avi", ".ts",
@@ -157,7 +158,17 @@ else:
                 write(out)
                 out.flush()
                 os.fsync(fd)
-            yield lambda parent, name: _link(directory, tmp, parent, name)
+
+            def install(parent, name, *, replace=False):
+                if not replace:
+                    return _link(directory, tmp, parent, name)
+                current = _stat(directory, tmp)
+                if not os.path.samestat(identity, current) or current.st_nlink != 1:
+                    raise _Invalid(_BAD_PROJECT)
+                os.replace(tmp, name, src_dir_fd=directory, dst_dir_fd=parent)
+                return identity
+
+            yield install
         finally:
             if identity is not None:
                 _unlink_if_same(directory, tmp, identity)
@@ -407,23 +418,36 @@ def list_projects(root: str) -> list[str]:
     return [name for _, name in sorted(found, reverse=True)]
 
 
+def _persist_media(directory, media, rollback):
+    manifest, cached, verified = {}, {}, set()
+    if media:
+        with _errors(_BAD_VIDEO), _subdir(directory, _MEDIA, create=True) as store:
+            for key, path in media.items():
+                if path not in cached:
+                    cached[path] = _persist(directory, store, path, verified, rollback)
+                manifest[key] = cached[path]
+    return manifest
+
+
 def save_project(root: str, name: str, document: dict, media: dict[str, str], *, digests=None) -> str:
     """Snapshot server-selected videos before publishing a new project version."""
     with _errors("项目保存失败，请检查文件和磁盘。"):
         filename = _filename(name, _PROJECT)
         _check_inputs(document, media)
-        manifest, cached, verified = {}, {}, set()
         with _directory(root, "write") as directory, ExitStack() as rollback:
-            if media:
-                with _errors(_BAD_VIDEO), _subdir(directory, _MEDIA, create=True) as store:
-                    for key, path in media.items():
-                        if path not in cached:
-                            cached[path] = _persist(directory, store, path, verified, rollback)
-                        manifest[key] = cached[path]
+            manifest = _persist_media(directory, media, rollback)
             saved = _publish_project(directory, filename, document, manifest, rollback)
             if digests is not None:
                 digests.update((key, entry['sha256']) for key, entry in manifest.items())
             return saved
+
+
+def _revision(manifest, media_keys):
+    # The internal slot map is bound to the previous verified digests.
+    if not all(old in manifest and manifest[old]['sha256'] == digest
+               for old, digest in media_keys.values()):
+        raise _Invalid(_BAD_PROJECT)
+    return {key: manifest[old] for key, (old, _) in media_keys.items()}
 
 
 def save_revision(root: str, previous: str, name: str, document: dict, *, media_keys=None) -> str:
@@ -431,16 +455,48 @@ def save_revision(root: str, previous: str, name: str, document: dict, *, media_
     with _errors(_BAD_PROJECT), _directory(root, 'write') as directory:
         _, manifest = _read_project(directory, _filename(previous, _PROJECT))
         if media_keys is not None:
-            # The internal slot map is bound to the previous verified digests.
-            if not all(old in manifest and manifest[old]['sha256'] == digest
-                       for old, digest in media_keys.values()):
-                raise _Invalid(_BAD_PROJECT)
-            manifest = {key: manifest[old] for key, (old, _) in media_keys.items()}
+            manifest = _revision(manifest, media_keys)
         _check_inputs(document, manifest)
         return _publish_project(directory, _filename(name, _PROJECT), document, manifest)
 
 
+def save_draft(root, document, media, *, media_keys=None):
+    """Only the leased private slot has a replaceable document. Never accept a filename."""
+    if (not getattr(root, 'folder_identity', None) or not re.fullmatch('draft-[a-f0-9]{32}', os.path.basename(root))
+            or os.path.basename(os.path.dirname(root)) != '.editor-work'):
+        raise _Invalid(_BAD_PROJECT)
+    with _errors(_BAD_PROJECT), _directory(root, 'write') as directory, ExitStack() as rollback:
+        _check_inputs(document, media)
+        old = {}
+        try:
+            previous = _stat(directory, _DRAFT)
+        except FileNotFoundError:
+            previous = None
+        else:
+            _, old = _read_project(directory, _DRAFT)
+        if media_keys is not None:
+            if media.keys() != media_keys.keys():
+                raise _Invalid(_BAD_PROJECT)
+            manifest = _revision(old, media_keys)
+        else:
+            manifest = _persist_media(directory, media, rollback)
+        hashes = {key: item['sha256'] for key, item in manifest.items()}
+        retired = {item['sha256'] for item in old.values()} - set(hashes.values())
+        with _staged(directory, _project_writer(document, manifest)) as install:
+            if previous is not None:
+                current = _stat(directory, _DRAFT)
+                if not os.path.samestat(previous, current) or current.st_nlink != 1:
+                    raise _Invalid(_BAD_PROJECT)
+            install(directory, _DRAFT, replace=previous is not None)
+            rollback.pop_all()
+        return hashes, retired
+
+
 def _publish_project(directory, filename, document, manifest, rollback=None):
+    return _publish(directory, filename, _project_writer(document, manifest), rollback)
+
+
+def _project_writer(document, manifest):
     body = _encode({"version": 1, "document": document, "media": manifest})
     checksum = hashlib.sha256(body).hexdigest()
     prefix = f'{{"checksum":"{checksum}",'.encode()
@@ -451,7 +507,7 @@ def _publish_project(directory, filename, document, manifest, rollback=None):
         out.write(prefix)
         out.write(memoryview(body)[1:])
 
-    return _publish(directory, filename, write, rollback)
+    return write
 
 
 def load_project(root: str, name: str) -> tuple[dict, dict[str, str]]:

@@ -1,11 +1,13 @@
 """场景调度：CPU 生成小预览，显式客户端替身，不启动模型、服务或真实云端。"""
 import json
+import os
 from pathlib import Path
 import re
 import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 import av
 from PIL import Image
@@ -144,6 +146,7 @@ class SceneBatchTests(unittest.TestCase):
         cls.video = Path(tmp.name) / '净片.mp4'
         _video(cls.video)
 
+    @patch.dict(os.environ, HIGHLIGHT_DIAGNOSTICS='1')
     def analyze(self, client, ids=(1, 2), *, mode='wemm', **kwargs):
         tmp = tempfile.TemporaryDirectory(dir=self.video.parent)
         self.addCleanup(tmp.cleanup)
@@ -259,6 +262,27 @@ class SceneBatchTests(unittest.TestCase):
                 self.assertNotIn('batch_size', row['stats'])
                 self.assertNotIn('batch_index', row['stats'])
         self.assertTrue(all(req['audio'] is True for pair in client.batches for req in pair))
+
+    def test_default_no_files_same_receipt_progress_and_selection(self):
+        from highlight_agent.advanced.scene_anchor import require_receipt
+
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop('HIGHLIGHT_DIAGNOSTICS', None)
+        for mode, factory in [('wemm', _PairClient), ('cloud', _Cloud)]:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(dir=self.video.parent) as folder:
+                logged, progress, receipts = [], [], []
+                baseline = self.analyze(factory(), mode=mode, progress=lambda *row: logged.append(row))
+                opts = {'runtime' if mode == 'wemm' else 'cloud': factory()}
+                clips = _clips((1, 2))
+                result = backend.analyze(self.video, clips, mode=mode, run_dir=folder, on_verified=receipts.append,
+                                         progress=lambda *row: progress.append(row), **opts)
+                self.assertEqual(result, baseline)
+                self.assertEqual(progress, logged)
+                self.assertEqual(list(Path(folder).iterdir()), [])
+                if mode == 'wemm':
+                    require_receipt(receipts, result, clips, ())
+                else:
+                    self.assertEqual(receipts, [])
 
     def test_comparison_and_supplement_stay_separate(self):
         serial, dual = _PairClient(), _PairClient()

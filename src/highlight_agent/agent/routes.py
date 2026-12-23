@@ -17,6 +17,7 @@ import json
 import os
 import re
 import time
+import tempfile
 from datetime import datetime
 
 from openai import OpenAI
@@ -25,7 +26,7 @@ from . import tools as T
 from .config import (RUNS_DIR, get_api_key, get_asr_model, get_base_url,
                      get_model)
 from .memory import save_params
-from .trace import TraceLogger, summarize
+from .trace import TraceLogger, diagnostic_text, diagnostics_enabled, summarize
 
 DIMENSIONS = T.DIMENSIONS
 
@@ -385,12 +386,11 @@ def asr_chunk(chunk_path, offset, model, base_url=None, api_key=None):
                {"type": "text", "text": prompt}]
     for _ in range(2):  # 失败重试 1 次
         try:
-            resp = OpenAI(base_url=base_url or get_base_url(),
-                          api_key=api_key or get_api_key(),
-                          timeout=180.0).chat.completions.create(
+            client = OpenAI(base_url=base_url or get_base_url(), api_key=api_key or get_api_key(), timeout=180.0)
+            resp = client.chat.completions.create(
                 model=model, max_tokens=4000,
                 messages=[{"role": "user", "content": content}])
-            arr = _parse_json_array(resp.choices[0].message.content or "")
+            arr = _parse_json_array(T.checked_reply(client, resp))
             out = []
             for item in arr:
                 try:
@@ -409,32 +409,34 @@ def asr_chunk(chunk_path, offset, model, base_url=None, api_key=None):
 
 def transcribe(video, run_dir, progress_cb=None):
     """云端多模态 ASR 转录（get_asr_model()，默认 doubao-seed-2.0-mini）。
-    分块转录后按时间合并，落盘 transcript.txt（段级文本）与
+    分块转录后按时间合并，诊断时落盘 transcript.txt（段级文本）与
     transcript_segments.json（句级时间戳）。某块失败重试 1 次再跳过。
     progress_cb(frac, desc) 按分块数回报进度。"""
     model = get_asr_model()
     duration = T.probe_video(video)["duration"]
-    chunks = extract_audio_chunks(video, run_dir, duration)
-    segs, failed = [], 0
-    for i, (path, offset) in enumerate(chunks):
-        if progress_cb:
-            progress_cb(i / len(chunks), f"正在转写第 {i + 1}/{len(chunks)} 块")
-        r = asr_chunk(path, offset, model)
-        if r is None:
-            failed += 1
-            continue
-        segs.extend(r)
+    with tempfile.TemporaryDirectory(dir=run_dir) as tmp:
+        chunks = extract_audio_chunks(video, tmp, duration)
+        segs, failed = [], 0
+        for i, (path, offset) in enumerate(chunks):
+            if progress_cb:
+                progress_cb(i / len(chunks), f"正在转写第 {i + 1}/{len(chunks)} 块")
+            r = asr_chunk(path, offset, model)
+            if r is None:
+                failed += 1
+                continue
+            segs.extend(r)
     segs.sort(key=lambda s: s["start"])
     if not segs:
         raise RuntimeError(f"转录结果为空（共 {len(chunks)} 块，失败 {failed} 块）")
-    with open(os.path.join(run_dir, "transcript.txt"), "w",
-              encoding="utf-8") as f:
-        f.write(f"# model={model} chunks={len(chunks)} failed={failed}\n")
-        for s in segs:
-            f.write(f"[{s['start']:7.2f} - {s['end']:7.2f}] {s['text']}\n")
-    with open(os.path.join(run_dir, "transcript_segments.json"), "w",
-              encoding="utf-8") as f:
-        json.dump(segs, f, ensure_ascii=False, indent=1)
+    if diagnostics_enabled() and diagnostic_text(model) and all(diagnostic_text(s["text"]) for s in segs):
+        with open(os.path.join(run_dir, "transcript.txt"), "w",
+                  encoding="utf-8") as f:
+            f.write(f"# model={model} chunks={len(chunks)} failed={failed}\n")
+            for s in segs:
+                f.write(f"[{s['start']:7.2f} - {s['end']:7.2f}] {s['text']}\n")
+        with open(os.path.join(run_dir, "transcript_segments.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump(segs, f, ensure_ascii=False, indent=1)
     return {"segments": segs, "count": len(segs), "chunks": len(chunks),
             "failed_chunks": failed, "model": model}
 
@@ -453,12 +455,11 @@ def llm_pick_segments(segs, target_clips):
     note = ""
     for _ in range(2):
         try:
-            resp = OpenAI(base_url=get_base_url(),
-                          api_key=get_api_key(),
-                          timeout=180.0).chat.completions.create(
+            client = OpenAI(base_url=get_base_url(), api_key=get_api_key(), timeout=180.0)
+            resp = client.chat.completions.create(
                 model=get_model(), max_tokens=4000,
                 messages=[{"role": "user", "content": prompt + note}])
-            arr = T._extract_json(resp.choices[0].message.content or "")
+            arr = T._extract_json(T.checked_reply(client, resp))
             if not isinstance(arr, list) or not arr:
                 raise ValueError("LLM 输出为空或不是数组")
             picks = []
@@ -568,8 +569,8 @@ class RouteB(_RouteRunner):
             self.state = "error"
             yield self._emit({"type": "error", "message": str(e)})
             return
-        yield self._finish({"transcript": os.path.join(self.run_dir,
-                                                       "transcript.txt")})
+        transcript = os.path.join(self.run_dir, "transcript.txt")
+        yield self._finish({"transcript": transcript if diagnostics_enabled() and os.path.isfile(transcript) else None})
 
 
 # ---------------------------------------------------------------- 路线 C：视觉打分

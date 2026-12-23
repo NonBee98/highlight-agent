@@ -3,6 +3,7 @@ from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import inspect
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -33,6 +34,7 @@ def _render(video, cleaned, good, audio, raw=None):
 class TargetPreprocessTest(unittest.TestCase):
     def setUp(self):
         enter = self.enterContext
+        enter(patch.dict(os.environ, HIGHLIGHT_DIAGNOSTICS='1'))
         self.root = Path(enter(tempfile.TemporaryDirectory()))
         self.video = self.root / 'source.mp4'
         self.video.touch()

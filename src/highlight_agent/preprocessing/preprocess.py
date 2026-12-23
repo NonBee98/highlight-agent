@@ -695,9 +695,8 @@ def preprocess_video(video, run_dir=None, strategy="scene_cut",
                      progress=None, *, repeat_strength=DEFAULTS["repeat_strength"],
                      merge_threshold=None,
                      merge_encoder=DEFAULTS["merge_encoder"], target_clips=DEFAULTS["target_clips"],
-                     cancel_event=None, merge_continuity=False):
-    """质量过滤 + 预切片。产物：cleaned.mp4 / clips.json / mapping.json /
-    stats.json，返回 stats dict（兼容键 proxy/proxy_duration/removed 等）。"""
+                     cancel_event=None, merge_continuity=False, scene_only=False):
+    """始终保留净片和统计。场景模式直接传最终切片；旧路线保留文件接口。"""
     min_clip_d, target_clips, merge_threshold = _validate_options(
         strategy, merge_encoder, target_clips, repeat_strength, merge_threshold, min_clip_d, max_clip_d)
     _check_cancel(cancel_event)
@@ -764,4 +763,4 @@ def preprocess_video(video, run_dir=None, strategy="scene_cut",
             video, out_dir, strategy=strategy, strategy_label=STRATEGY_LABELS[strategy], probe=probe,
             good=good, bad=bad, removed_sec=removed_sec, motion_result=motion_result, cleaned_path=cleaned_path,
             initial=initial, clips=clips, seams=seams, merge=merge, note=note, params=params,
-            report=report, cancel_event=cancel_event)
+            report=report, cancel_event=cancel_event, scene_only=scene_only)

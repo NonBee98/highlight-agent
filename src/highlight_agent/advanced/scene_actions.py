@@ -6,6 +6,7 @@ import gradio as gr
 from . import scene_ui
 from ..agent import device_ui
 from ..agent.local_models import WEMM
+from ..agent.trace import diagnostics_enabled
 from ..clip_notes import _line_id, _with_observation, _with_physical
 from ..job_cancellation import job_folder, start_worker
 from ..processing_jobs import _cancel_drained, _job_log, _model_update, _prog_html
@@ -107,7 +108,7 @@ def _scene_events(ui, key, local_model, prepared, state, tid, track_id, cancel, 
 
     def analyze_scene_selection():
         nonlocal binding
-        error = "场景分析失败，未修改轨道。请检查模型配置和运行记录。"
+        error = "场景分析失败，未修改轨道。请检查素材和模型配置。"
         try:
 
             if not current():
@@ -131,7 +132,7 @@ def _scene_events(ui, key, local_model, prepared, state, tid, track_id, cancel, 
                     raise InterruptedError
                 events.put(('progress', (0., '准备 WeMM 场景总览', None)))
             folder = job_folder(cancel, getattr(cancel, 'runs_dir', ui.RUNS_DIR), "scene-")
-            if mode == "wemm":
+            if mode == "wemm" and diagnostics_enabled():
                 events.put(("record", f"运行记录：runs/{os.path.basename(folder)}/"))
             receipts = []
             result = _analyze_scene_clips(ui, mode, folder, prepared, measured, manual, cancel, report,

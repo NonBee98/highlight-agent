@@ -14,6 +14,7 @@ from ..agent import local_visual as visual
 from ..agent.config import RUNS_DIR
 from ..agent.local_models import INTERNVL, QWEN
 from ..agent.memory import save_params
+from ..agent.trace import diagnostics_enabled
 from .pipeline_wemm import WeMMAgent, _MEMORY_ERROR, _black_intervals, _probe, _segments
 
 
@@ -164,14 +165,15 @@ class LocalVisualAgent(WeMMAgent):
             self._check()
             for row in rows:
                 del row['cuts']
-            evidence = dict(model=self.model, score_type='logit(A)-logit(B)', scores=scores,
-                            scores_all_same=same, candidates=rows, black_intervals=black, edl=edl,
-                            scoring_seconds=score_seconds, analysis_seconds=time.perf_counter() - start)
-            if by_event:
-                evidence['windows'] = windows
-                evidence['auto_selection'] = selection
-            with (Path(self.run_dir) / 'local_scores.json').open('x', encoding='utf-8') as f:
-                json.dump(evidence, f, ensure_ascii=False, indent=2, allow_nan=False)
+            if diagnostics_enabled():
+                evidence = dict(model=self.model, score_type='logit(A)-logit(B)', scores=scores,
+                                scores_all_same=same, candidates=rows, black_intervals=black, edl=edl,
+                                scoring_seconds=score_seconds, analysis_seconds=time.perf_counter() - start)
+                if by_event:
+                    evidence['windows'] = windows
+                    evidence['auto_selection'] = selection
+                with (Path(self.run_dir) / 'local_scores.json').open('x', encoding='utf-8') as f:
+                    json.dump(evidence, f, ensure_ascii=False, indent=2, allow_nan=False)
             if by_event and not edl:
                 raise ValueError(selection['error'])
             c.update(edl=edl, scores=rows, previews=[])

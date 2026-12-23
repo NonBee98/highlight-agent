@@ -207,8 +207,8 @@ def _unlink_if_same(directory, name, identity):
         os.close(fd)
 
 
-def _rename_new(fd, directory, name):
-    # FileRenameInfo cannot cross volumes or replace an entry with this flag.
+def _rename(fd, directory, name, *, replace):
+    # Only a private draft may replace the previous file.
     target = os.path.join(directory, _component(name))
     size = len(target.encode('utf-16-le'))
 
@@ -216,7 +216,7 @@ def _rename_new(fd, directory, name):
         _fields_ = [('ReplaceIfExists', _BOOL), ('RootDirectory', _PTR),
                     ('FileNameLength', _DWORD), ('FileName', wt.WCHAR * (size // 2 + 1))]
 
-    _set(fd, 3, RenameInfo(False, None, size, target))
+    _set(fd, 3, RenameInfo(replace, None, size, target))
 
 
 @contextmanager
@@ -236,9 +236,9 @@ def _staged(directory, write):
         if identity.st_nlink != 1:
             raise ValueError('文件已变化，请重试。')
 
-        def install(parent, name):
+        def install(parent, name, *, replace=False):
             nonlocal moved
-            _rename_new(fd, parent, name)
+            _rename(fd, parent, name, replace=replace)
             moved = True
             # Removable filesystems can derive the file ID from the directory entry.
             with suppress(OSError):

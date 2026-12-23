@@ -29,7 +29,7 @@ const navigator={locks:null,sendBeacon:(url,body)=>{sent.push(JSON.parse(body));
 const fetch=async(url,opts)=>{
   const cmd=JSON.parse(opts.body);
   if(cmd.action==='save') sent.push(cmd);
-  return {ok:true,json:async()=>({offer:null,saved:true,expires:999999})};
+  return {ok:true,json:async()=>({offer:null,saved:true,cleared:false})};
 };
 const window={addEventListener:(k,f)=>{events[k]=f;},fetch,NLE:{mounted:w,mem:input.view.mem}};
 """

@@ -214,6 +214,7 @@ class BatchRuntimeTests(unittest.TestCase):
                      audio_only=False, max_frames=16, max_new_tokens=length, peak_t=None)
                 for i, p in enumerate((first, 'private-two'))]
 
+    @patch.dict(os.environ, HIGHLIGHT_DIAGNOSTICS='1')
     def test_cold_protocol_decline_and_single_afterwards(self):
         with patch.dict(os.environ, HIGHLIGHT_WIN_WARM='0'), rt.WeMMRuntime(self.root) as client:
             self.assertIsNone(client.ask_batch(self.rows('decline')))
@@ -250,6 +251,7 @@ class BatchRuntimeTests(unittest.TestCase):
         self.assertEqual(len(list(self.root.glob('loaded-*'))), 1)
         self.assertEqual(len((self.root / 'dispatch').read_text().splitlines()), 3)
 
+    @patch.dict(os.environ, HIGHLIGHT_DIAGNOSTICS='1')
     def test_worker_failure_and_malformed_reply_never_replay(self):
         for mode in ('error', 'bad-empty', 'bad-audio', 'bad-order'):
             with self.subTest(mode=mode), self.assertRaises(RuntimeError) as caught:

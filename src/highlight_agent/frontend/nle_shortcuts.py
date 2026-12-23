@@ -252,7 +252,7 @@ SHORTCUT_JS = r"""
         const hint = id === 'speed' ? extra : grouped[id].join(' / ');
         for (const el of qa(targets[id] || '.tl-btn[data-act="' + id + '"]')) {
           const base = el.id === 'open_project' ? '替换当前工作区' : el.id === 'save_project' ?
-            (el.dataset.draftTime ? '已暂存至 ' + el.dataset.draftTime + ' · 保存项目' : '保存工作区') :
+            (el.dataset.draftTime ? '已暂存于 ' + el.dataset.draftTime + ' · 保存项目' : '保存工作区') :
             id === 'del' ? '删除所选切片' : spec[id][1];
           const suffix = hint ? '（' + hint + '）' : '';
           if (id === 'speed') {

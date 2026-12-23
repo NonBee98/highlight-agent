@@ -224,6 +224,7 @@ class WarmTests(unittest.TestCase):
         with (self.root / 'gpu.lock').open('a') as lease:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
+    @patch.dict(os.environ, HIGHLIGHT_DIAGNOSTICS='1')
     def test_async_single_slot_reuse_and_discard(self):
         started, gate = threading.Event(), threading.Event()
 
@@ -303,12 +304,14 @@ class WarmTests(unittest.TestCase):
             self.assertEqual(sorted(executor.map(job, range(4))), [1, 2, 3, 4])
         self.unlocked()
 
+    @patch.dict(os.environ, HIGHLIGHT_DIAGNOSTICS='0')
     def test_plain_runtime_does_not_consume_ui_slot(self):
         rt.prefetch_wemm()
         slot = self.idle()
         with rt.WeMMRuntime(self.root) as cli:
             self.assertNotIn('warm_generation', cli.info)
             self.assertEqual(cli.ask('one shot'), 'one shot')
+        self.assertFalse(list(self.root.rglob('*.log')))
         self.assertIs(slot, self.idle())
         self.assertEqual(slot.generation, 1)
 
@@ -386,6 +389,7 @@ class WarmTests(unittest.TestCase):
         self.assertIsNone(self.pool.slot)
         self.unlocked()
 
+    @patch.dict(os.environ, HIGHLIGHT_DIAGNOSTICS='1')
     def test_prefetch_while_lock_busy_then_cancel_wait(self):
         import fcntl
         with (self.root / 'gpu.lock').open('a') as other:

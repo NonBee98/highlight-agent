@@ -14,6 +14,7 @@ from . import acceleration as accel, device_ui
 from . import wemm_runtime as rt
 from . import wemm_worker as worker
 from .wemm_devices import diagnostic_fields
+from .trace import diagnostics_enabled
 from .wemm_native import open_local
 
 _IDLE = 45.
@@ -155,6 +156,8 @@ class _Client:
         self._record(self.info)
 
     def _record(self, data):
+        if not diagnostics_enabled():
+            return
         fields = diagnostic_fields(data)
         device = getattr(getattr(self, '_slot', None), '_wemm_device', None)
         if name := device_ui.verified_model_name(device, data):

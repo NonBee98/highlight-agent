@@ -15,16 +15,79 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from highlight_agent.workspace_store import InUse, Tree, TTL, check_user_folder, sweep
+from highlight_agent.workspace_store import InUse, Tree, check_user_folder, sweep
 
 
 class RecoveryDialog(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('node'), 'requires Node.js')
+    def test_fresh_document_claims_only_idle_browser_slot_and_starts_blank_after_clear(self):
+        from highlight_agent.frontend.workspace_ui import WORKSPACE_JS
+        script = r'''
+        const assert = require('node:assert/strict'), vm = require('node:vm');
+        const crypto = require('node:crypto').webcrypto, locks = new Set(), drafts = new Set();
+        const entries = new Map();
+        const localStorage = {
+          get length(){return entries.size;}, key:i=>Array.from(entries.keys())[i],
+          getItem:k=>entries.get(k), setItem:(k,v)=>entries.set(k,v), removeItem:k=>entries.delete(k)
+        };
+        const navigator = {locks:{async request(name,opts,fn){
+          if (locks.has(name)) return fn(null);
+          locks.add(name);
+          try { return await fn({name}); } finally { locks.delete(name); }
+        }}, sendBeacon(){return true;}};
+        const next = ()=>new Promise(resolve=>setImmediate(resolve));
+        async function page(){
+          let session, tick, now=5000, prompts=0, adds=0, attached=false;
+          const events={}, w={dataset:{}}, NLE={mem:{},mounted:w};
+          const fetch=async(url,opts)=>{
+            const cmd=JSON.parse(opts.body);let data={};
+            if(cmd.action==='attach'){
+              attached=true;
+              data.offer=drafts.has(cmd.secret)?{ticket:'ok',saved:1}:null;
+            }
+            if(cmd.action==='save'){
+              drafts.add(session);data={saved:true,cleared:false};
+            }
+            if(cmd.action==='empty') {drafts.delete(session);data={cleared:true};}
+            return {ok:true,json:async()=>data};
+          };
+          const ctx={crypto,TextEncoder,Blob,localStorage,navigator,fetch,
+            window:{NLE,fetch,addEventListener:(k,v)=>events[k]=v},document:{addEventListener(){}},
+            sessionStorage:{getItem:()=>session,setItem:(k,v)=>{session=v;}},
+            Date:class extends Date {static now(){return now;}},setInterval:fn=>{tick=fn;},
+            q:s=>s.startsWith('#workspace_page')?{value:'a'.repeat(64)}:s==='.tl-wrap'?w:s==='.task-add'?{}:null,
+            qa:()=>[],currentTaskId:()=>w.dataset.taskId||'',pendingUploads:[],uploadSerial:0,
+            push:k=>{assert.equal(k,'task_add');adds++;},showFileDialog:()=>{prompts++;},
+            takeView:()=>({}),kfOf:()=>[],edlOf:()=>[],bridgeSeq:0,noteFile(){},
+            projectOp:null,restorePending:null,editorDialog:null,drag:null,framePending:null,historyPending:null,recentEdit:0};
+          vm.runInNewContext(SOURCE,ctx);
+          async function step(){now+=1500;await tick();await next();}
+          for(let i=0;i<100&&!attached;i++) {await step();await new Promise(r=>setTimeout(r,1));}
+          assert(attached);await step();
+          return {w,session,step,prompts,adds,close:async()=>{events.pagehide();await next();},
+                  recover:()=>ctx.workspace.mounted(true)};
+        }
+        (async()=>{
+          const a=await page(); assert.equal(a.adds,1);
+          a.w.dataset.taskId='task1';await a.step();assert(drafts.has(a.session));
+          const b=await page();assert.notEqual(b.session,a.session);assert.equal(b.prompts,0);
+          await a.close();const c=await page();assert.equal(c.session,a.session);
+          assert.equal(c.prompts,1);assert.equal(c.adds,0);
+          c.w.dataset.taskId='task1';c.recover();c.w.dataset.taskId='';await c.step();
+          await c.close();await b.close();assert.equal(drafts.size,0);assert.equal(entries.size,0);
+          const d=await page();assert.equal(d.prompts,0);assert.equal(d.adds,1);await d.close();
+        })().catch(e=>{console.error(e);process.exitCode=1;});
+        '''
+        result = subprocess.run(['node', '-'], input='const SOURCE=' + json.dumps(WORKSPACE_JS) + ';' + script,
+                                capture_output=True, encoding='utf-8', timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     @unittest.skipUnless(shutil.which('node'), 'requires Node.js')
     def test_discard_once_with_retry_and_ticket(self):
         from highlight_agent.frontend.workspace_ui import WORKSPACE_JS
         dom = r'''
         const assert = require('node:assert/strict');
-        const offer = {ticket:'saved', expires:Date.now()/1000+60};
+        const offer = {ticket:'saved', saved:1};
         let tick, projectOp, restorePending, editorDialog, drag, framePending, historyPending;
         let recentEdit = 0, bridgeSeq = 0, prompts = 0;
         const cancel = {}, message = {}, discards = [];
@@ -270,10 +333,11 @@ class WebWorkspace(PrivateFolder):
         self.assertTrue(other.exists())
         self.assertEqual(len(list(before.iterdir())), 1)
         page.state[3]['tasks'].clear()
+        page.state[3]['active_task'] = None
         self.assertTrue(self.invoke(page, 'empty', ticket=None, n=3)['cleared'])
         self.assertFalse(before.exists())
 
-    def test_failed_publish_keeps_previous_and_expiration_blocks_restore(self):
+    def test_failed_publish_keeps_previous_without_expiry(self):
         from highlight_agent.agent import project_store
         a = self.new()
         self.invoke(a, 'attach', secret=self.secret)
@@ -281,22 +345,191 @@ class WebWorkspace(PrivateFolder):
         self.assertRaises(ValueError, self.snapshot, a, 2, path='../bad')
         self.assertRaises(ValueError, self.snapshot, a, 2, view={**self.view, 'path': '../bad'})
         self.assertFalse(self.snapshot(a, 2, edl=[{'start': 0, 'end': 2}]))
-        with patch.object(project_store, 'save_revision', side_effect=OSError):
-            self.assertRaises(OSError, self.snapshot, a, 2)
+        dest = Path(a.draft.tree.path, 'draft.hproj')
+        original = dest.read_bytes()
+        with patch.object(project_store, '_staged', side_effect=OSError):
+            self.assertRaises(ValueError, self.snapshot, a, 2, view={**self.view, 't': 4})
+        self.assertEqual(dest.read_bytes(), original)
         self.invoke(a, 'close')
         self.pages.collect()
         b = self.new('b')
         ticket = self.invoke(b, 'attach', secret=self.secret)['offer']['ticket']
         self.assertEqual(b.draft.load(ticket)[0]['view']['t'], 1.5)
-        with patch('time.time', return_value=time.time() + TTL + 1):
-            self.assertRaises(ValueError, b.draft.load, ticket)
-            self.assertRaises(ValueError, b.draft.commit, ticket, 3)
+        future = time.time() + 90 * 86400
+        with patch('time.time', return_value=future), patch('time.time_ns', return_value=int(future * 1e9)):
+            self.pages.collect()
+            self.assertEqual(b.draft.load(ticket)[0]['view']['t'], 1.5)
+            b.draft.commit(ticket, 3)
+            self.invoke(b, 'close')
+            self.pages.collect()
+            sweep(self.home)
+            c = self.new('c')
+            offer = self.invoke(c, 'attach', secret=self.secret)['offer']
+            self.assertNotIn('expires', offer)
+            self.assertEqual(c.draft.load(offer['ticket'])[0]['view']['t'], 1.5)
+        self.assertEqual(dest.read_bytes(), original)
+        self.assertTrue(self.media.exists())
+
+    def blank(self, seq=2):
+        from highlight_agent.frontend.timeline_state import Task, _source_track
+        return Task(f'task{seq}', '空白', None, [_source_track()]).to_dict()
+
+    def test_all_tabs_empty_revoke_only_this_slot_after_validation(self):
+        from highlight_agent.agent import project_store
+        a, b = self.new(), self.new('b')
+        self.invoke(a, 'attach', secret=self.secret)
+        self.invoke(b, 'attach', secret=secrets.token_hex(32))
+        for page in (a, b):
+            self.assertTrue(self.snapshot(page))
+        root = Path(a.draft.tree.path)
+        other = Path(b.draft.tree.path, 'draft.hproj')
+        original = other.read_bytes()
+        live = a.state[3]
+        live['tasks'].append(self.blank())
+        live['active_task'] = 'task2'
+        view = dict(self.view, task_id='task2', t=0)
+        self.assertTrue(self.snapshot(a, 2, view=view))
+        self.assertEqual(project_store.list_projects(a.draft.tree.path), ['draft.hproj'])
+        doc, media = project_store.load_project(a.draft.tree.path, 'draft.hproj')
+        self.assertEqual(doc['active_task'], 'task2')
+        self.assertEqual(list(media), ['task1'])
+        old = (root / 'draft.hproj').read_bytes()
+        live['tasks'][0] = self.blank(1)
+        self.assertRaises(ValueError, self.invoke, a, 'empty', ticket=None, n=3)
+        self.assertFalse(self.snapshot(a, 2, view=view))
+        self.assertFalse(self.snapshot(a, 3, view=self.view))
+        self.assertRaises(ValueError, self.snapshot, a, 3, view=dict(view, t=1))
+        live['_source']['uploading'] = True
+        self.assertFalse(self.snapshot(a, 3, view=view))
+        live['_source'].clear()
+        a.transfer = object()
+        self.assertFalse(self.snapshot(a, 3, view=view))
+        a.transfer = None
+        self.ui._TASK_JOBS['task2'] = SimpleNamespace(owner=a)
+        self.assertFalse(self.snapshot(a, 3, view=view))
+        self.ui._TASK_JOBS.clear()
+        self.assertEqual((root / 'draft.hproj').read_bytes(), old)
+        result = self.invoke(a, 'save', snapshot=dict(view=view, n=3, kf=[], edl=[]))
+        self.assertEqual(result, {'saved': True, 'cleared': True})
+        self.assertFalse(root.exists())
+        live['tasks'][0] = self.task
+        self.assertFalse(self.snapshot(a, 2, view=view))
+        self.invoke(a, 'close')
+        self.pages.collect()
+        self.assertIsNone(self.invoke(self.new('c'), 'attach', secret=self.secret)['offer'])
+        self.assertEqual(other.read_bytes(), original)
+
+    def test_last_tab_deleted_just_before_close(self):
+        page = self.new()
+        self.invoke(page, 'attach', secret=self.secret)
+        self.assertTrue(self.snapshot(page))
+        page.state[3].update(tasks=[], active_task=None)
+        self.assertRaises(ValueError, self.invoke, page, 'close', empty=True)
+        self.invoke(page, 'close', empty=2)
+        self.pages.collect()
+        self.assertIsNone(self.invoke(self.new('b'), 'attach', secret=self.secret)['offer'])
+
+    def test_legacy_snapshot_migration_fixed_precedence_and_blank_suppression(self):
+        from highlight_agent.agent import project_state, project_store
+        from highlight_agent.workspace_drafts import slot_name
+        tree = Tree(self.home, slot_name(self.secret))
+        tree.acquire(create=True)
+        self.addCleanup(tree.release)
+        old = 'snapshot-1600000000000000000.hproj'
+        document, sources = project_state.pack(self.state, self.view)
+        project_store.save_project(tree.path, old, document, sources)
+        tree.release()
+        sweep(self.home)
+        a = self.new()
+        ticket = self.invoke(a, 'attach', secret=self.secret)['offer']['ticket']
+        self.assertEqual(a.draft.load(ticket)[0], document)
+        a.draft.commit(ticket, 1)
+        self.assertTrue(self.snapshot(a, 2, view=dict(self.view, t=4)))
+        self.assertEqual(project_store.list_projects(tree.path), ['draft.hproj'])
+        project_store.save_project(tree.path, 'snapshot-9999999999999999999.hproj', document, sources)
+        self.invoke(a, 'close')
+        self.pages.collect()
+        b = self.new('b')
+        ticket = self.invoke(b, 'attach', secret=self.secret)['offer']['ticket']
+        self.assertEqual(b.draft.load(ticket)[0]['view']['t'], 4)
+        self.assertTrue(self.invoke(b, 'discard', n=1, ticket=ticket)['cleared'])
         self.invoke(b, 'close')
         self.pages.collect()
-        with patch('time.time_ns', return_value=time.time_ns() + (TTL + 5) * 10**9):
-            sweep(self.home)
-        self.assertFalse(Path(b.draft.tree.path).exists())
-        self.assertTrue(self.media.exists())
+        tree.acquire(create=True)
+        blank = dict(tasks=[self.blank(1)], active_task='task1')
+        project_store.save_project(tree.path, old, *project_state.pack(blank, dict(self.view, t=0)))
+        tree.release()
+        self.assertIsNone(self.invoke(self.new('c'), 'attach', secret=self.secret)['offer'])
+        self.assertFalse(Path(tree.path).exists())
+
+    def test_atomic_replace_failure_preserves_manifest_and_media_without_changing_permanent_saves(self):
+        from highlight_agent.agent import project_store as store
+        a = self.new()
+        self.invoke(a, 'attach', secret=self.secret)
+        self.assertTrue(self.snapshot(a))
+        path = Path(a.draft.tree.path, 'draft.hproj')
+        original = path.read_bytes()
+        old = store.load_project(a.draft.tree.path, path.name)
+        new = self.home / 'new.mp4'
+        new.write_bytes(self.media.read_bytes() + b'change')
+        a.state[3]['tasks'][0].update(video_path=str(new), input_path=str(new))
+        if os.name == 'nt':
+            from highlight_agent.agent import project_store_windows as win
+            rename = win._rename
+
+            def fail_replace(*args, **kwargs):
+                if kwargs['replace']:
+                    raise OSError
+                return rename(*args, **kwargs)
+
+            fault = patch.object(win, '_rename', side_effect=fail_replace)
+        else:
+            fault = patch.object(os, 'replace', side_effect=OSError)
+        with fault:
+            self.assertRaises(ValueError, self.snapshot, a, 2)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(store.load_project(a.draft.tree.path, path.name), old)
+        self.assertEqual(list(path.parent.rglob('*.tmp')), [])
+        self.assertEqual(list(path.parent.rglob('*.mp4')), [Path(old[1]['task1'])])
+        self.assertTrue(self.snapshot(a, 2))
+        self.assertNotEqual(path.read_bytes(), original)
+        self.assertEqual(store.list_projects(a.draft.tree.path), [path.name])
+        self.assertRaises(ValueError, store.save_draft, str(self.home), {}, {})
+        self.assertEqual(store.save_project(str(self.home), 'draft', {'a': 1}, {}), 'draft.hproj')
+        self.assertEqual(store.save_project(str(self.home), 'draft', {'a': 2}, {}), 'draft (2).hproj')
+        self.assertEqual(store.load_project(str(self.home), 'draft')[0], {'a': 1})
+
+    def test_invalid_empty_document_preserved_and_ticket_cannot_discard_replacement(self):
+        from highlight_agent.agent import project_store as store
+        from highlight_agent.workspace_drafts import slot_name
+        tree = Tree(self.home, slot_name(self.secret))
+        tree.acquire(create=True)
+        self.addCleanup(tree.release)
+        store.save_project(tree.path, 'draft', {'tasks': []}, {})
+        tree.release()
+        a = self.new()
+        ticket = self.invoke(a, 'attach', secret=self.secret)['offer']['ticket']
+        path = Path(tree.path, 'draft.hproj')
+        self.assertTrue(path.is_file())
+        path.rename(path.with_name('moved'))
+        store.save_project(tree.path, 'draft', {'replacement': True}, {})
+        self.assertRaises(ValueError, a.draft.load, ticket)
+        self.assertFalse(self.invoke(a, 'discard', ticket=ticket, n=1)['cleared'])
+        self.assertEqual(store.load_project(tree.path, 'draft')[0], {'replacement': True})
+
+    def test_draft_hard_link_cannot_be_replaced_or_read(self):
+        from highlight_agent.agent import project_store as store
+        a = self.new()
+        self.invoke(a, 'attach', secret=self.secret)
+        self.assertTrue(self.snapshot(a))
+        path = Path(a.draft.tree.path, 'draft.hproj')
+        alias = self.home / 'external.hproj'
+        os.link(path, alias)
+        original = alias.read_bytes()
+        self.assertRaises(ValueError, self.snapshot, a, 2)
+        self.assertRaises(ValueError, store.load_project, a.draft.tree.path, path.name)
+        self.assertTrue(alias.samefile(path))
+        self.assertEqual(alias.read_bytes(), original)
 
     def test_index_prompt_precedes_client_and_only_changes_the_shell(self):
         import httpx

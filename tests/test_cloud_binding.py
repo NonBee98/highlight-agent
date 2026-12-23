@@ -259,6 +259,7 @@ class CloudBinding(unittest.TestCase):
         self.engine.assert_not_called()
         self.clients.assert_not_called()
 
+    @patch.dict(os.environ, HIGHLIGHT_DIAGNOSTICS='1')
     def test_no_redirect_or_key_echo_in_results_cache_and_audit(self):
         import httpx
         ui = self.ui
@@ -278,6 +279,7 @@ class CloudBinding(unittest.TestCase):
             self.assertNotIn('dummy-', audit.read_text(encoding='utf-8'))
         self.assertFalse(list(self.root.glob('scene-*/result.json')))
 
+    @patch.dict(os.environ, HIGHLIGHT_DIAGNOSTICS='1')
     def test_transport_failure_does_not_expose_exception_or_retry(self):
         def fail(_):
             raise RuntimeError('dummy-B')

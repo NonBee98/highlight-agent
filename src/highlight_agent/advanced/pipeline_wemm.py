@@ -22,6 +22,7 @@ from ..agent.config import RUNS_DIR
 from ..agent.core import MAX_SEGMENTS
 from ..agent.memory import save_params
 from .pipeline_motion import MotionAgent
+from ..agent.trace import diagnostics_enabled
 from ..agent.wemm_decisions import (
     _PARTS, _SCENES, _observation, _quotation, _reply, _tag_prompt, _window,
     ReviewReply, StoryReply, parse_tags, review_prompt, story_prompt,
@@ -108,9 +109,10 @@ class WeMMAgent(MotionAgent):
             else:
                 samples = M.analyze(c['render_video'], cancel=self._cancel)['samples']
                 c['motion_samples'] = samples
-                c['motion_path'] = os.path.join(self.run_dir, 'motion.json')
-                with open(c['motion_path'], 'x', encoding='utf-8') as f:
-                    json.dump([m.to_dict() for m in samples], f)
+                if diagnostics_enabled():
+                    c['motion_path'] = os.path.join(self.run_dir, 'motion.json')
+                    with open(c['motion_path'], 'x', encoding='utf-8') as f:
+                        json.dump([m.to_dict() for m in samples], f)
         except (OSError, TypeError, ValueError, RuntimeError, KeyError, ImportError):
             self._check()
             yield self._note('运动测量不可用，降级为本地音视频证据')
