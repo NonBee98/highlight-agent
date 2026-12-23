@@ -105,7 +105,19 @@ class DeviceLog(unittest.TestCase):
         clip, = clips
         edl = [dict(start=0, end=2, seg_ids=[1], scene_id=1, source='scene', description='起跳', views=1,
                     physical=clip['physical'], tags={'scene_type': '运动'}, grades={'完整性': '良好', '综合': '良好'})]
-        return dict(summary='夹具概述', edl=edl, scenes=[dict(scene_id=1)], warnings=[], reviews=[dict(idx=1)])
+        result = dict(summary='夹具概述', edl=edl, scene_count=1, warnings=[],
+                      scenes=[dict(scene_id=1, description='运动')],
+                      reviews=[dict(idx=1, scene_id=1, description='起跳', decision='保留',
+                                    physical=clip['physical'], grades=edl[0]['grades'])])
+        if kwargs.get('compare') is not None:
+            from highlight_agent.agent.scene_anchor import compare_groups
+            from highlight_agent.agent.scene_highlight import _Session
+            cb = kwargs['compare']
+            result['anchors'], _ = compare_groups(_Session(ask, None, cancel_event), cb,
+                [(1, [1])], lambda *_: False, 0, targets={1: '运动'}, facts={1: '起跳'})
+            cb.trace.audits.append((1, 1, (1,)))
+            cb.trace.seal(result)
+        return result
 
     def stream(self, session, route='f'):
         from gradio.helpers import special_args
@@ -262,8 +274,8 @@ class DeviceLog(unittest.TestCase):
                 client.pid = 42
                 client._accept_ready(dict(receipt(GPU), gpu=name), mask)
             with patch.object(rt.WeMMRuntime, '_start', start):
-                prefix = 'NVIDIA Worker Model · ' if not i else ''
-                log = self.collect('redact' + str(i), [LIVE + prefix + 'cuda:0 · BF16'])
+                log = self.collect('redact' + str(i), [LIVE + 'cuda:0 · BF16'])
+                self.assertNotIn(name, log)
                 self.assertNotRegex(log, 'GPU-|GPU 3|api_key|private')
 
     def test_unverified_or_cloud_never_claims_gpu(self):

@@ -35,7 +35,7 @@ class MainInstallation(unittest.TestCase):
     def test_distribution_and_module_entry(self):
         config = tomllib.loads((ROOT / 'pyproject.toml').read_text('utf-8'))
         project = config['project']
-        self.assertEqual(project['version'], '1.6.2')
+        self.assertEqual(project['version'], '1.6.3')
         self.assertEqual(project['scripts']['highlight-agent'], 'highlight_agent.entrypoints:gui')
         packaging = config['tool']['setuptools']
         self.assertIn('highlight_agent', packaging['packages'])

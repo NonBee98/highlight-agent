@@ -35,7 +35,10 @@ class SparseAnchorTest(unittest.TestCase):
             self.calls.append((x, y, phase))
             return float(vote(x, y))
 
-        return anchor.compare_groups(self.session, ask, enumerate(groups, 1), lambda x, y: contiguous, 7)
+        return anchor.compare_groups(
+            self.session, ask, enumerate(groups, 1), lambda x, y: contiguous, 7,
+            targets={sid: '目标' for sid, group in enumerate(groups, 1)},
+            facts={i: f'观察{i}' for group in groups for i in group})
 
     def test_exhaustive_small_groups_including_cycles_draws_and_ties(self):
         for n in range(5):
@@ -45,7 +48,20 @@ class SparseAnchorTest(unittest.TestCase):
                 table = dict(zip(edges, votes))
                 got = anchor._rank(ids, lambda x, y: (table[x, y], 0))
                 self.assertEqual((got['main'], got['tied'], got['dominant']), full_result(ids, table))
-                self.assertIsNone(anchor.validate_ranking(dict(members=ids, **got)))
+                if len(got['tied']) > 1:
+                    # 首轮不是决选回执。原穷举断言仍在上面逐项检验首轮。
+                    with self.assertRaises(ValueError):
+                        anchor.validate_ranking(dict(members=ids, **got))
+                    def directed(x, y):
+                        return table[x, y] if x < y else -table[y, x]
+                    self.session.ask = lambda *a, **kw: 'B'
+                    [final], _ = self.compare([ids], directed)
+                    for key in ('duels', 'pairs', 'counts', 'tied', 'possible_pairs', 'dominant'):
+                        self.assertEqual(got[key], final[key])
+                    self.assertEqual(len(final['runoff']), len(got['tied']) - 1)
+                    self.assertIsNone(anchor.validate_ranking(final))
+                else:
+                    self.assertIsNone(anchor.validate_ranking(dict(members=ids, **got)))
 
     def test_late_winner_and_no_synthetic_losses(self):
         ids = list(range(1, 101))
@@ -58,9 +74,24 @@ class SparseAnchorTest(unittest.TestCase):
         self.assertIsNone(anchor.validate_ranking(row))
 
     def test_draw_can_skip_unrelated_pairs_but_not_possible_tie(self):
-        [row], _ = self.compare([[1, 2, 3, 4, 5]], lambda x, y: 0 if {x, y} == {1, 2} else y - x)
+        ids = [1, 2, 3, 4, 5]
+        def vote(x, y):
+            return 0 if {x, y} == {1, 2} else y - x
+        row = anchor._rank(ids, lambda x, y: (vote(x, y), vote(y, x)))
         self.assertEqual((row['main'], row['tied'], row['pairs']), (None, [1, 2], 7))
         self.assertEqual(row['counts']['3'], [0, 2, 0])
+        for letter, winner in [('A', 1), ('B', 2)]:
+            self.session.ask = lambda *a, **kw: letter
+            [final], _ = self.compare([ids], vote)
+            self.assertEqual(final['main'], winner)
+            self.assertEqual(final['duels'], row['duels'])
+            self.assertEqual(final['counts'], row['counts'])
+            self.assertEqual(final['runoff'], [dict(ids=[1, 2], margin=0.0, choice=letter)])
+            self.assertIsNone(anchor.validate_ranking(final))
+            for broken in ([], [dict(ids=[2, 1], margin=0.0, choice=letter)],
+                           [dict(ids=[1, 2], margin=1.0, choice='B')]):
+                with self.assertRaises(ValueError):
+                    anchor.validate_ranking(dict(final, runoff=broken))
 
     def test_freeze_before_supplements_progress_and_handoff(self):
         rows, done = self.compare([[], [1], list(range(2, 22)), [23, 24]], lambda x, y: y - x, True)

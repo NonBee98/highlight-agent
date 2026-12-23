@@ -33,13 +33,17 @@ class SparseUITest(unittest.TestCase):
         clips = [dict(idx=i, start=i-1, end=i, physical=physical) for i in range(1, 7)]
         self.prepared = dict(clips=clips, seams=(), task_id='task1', track_id='t2')
         groups = [(1, [1, 2, 4, 5]), (2, [3, 6])]
-        anchors, _ = compare_groups(Mock(), compare, groups, lambda a, b: b == a + 1, remaining=8)
+        anchors, _ = compare_groups(Mock(), compare, groups, lambda a, b: b == a + 1, remaining=8,
+                                    targets={sid: '事件' for sid, _ in groups},
+                                    facts={idx: '画面' for _, group in groups for idx in group})
         reviews = [dict(idx=i, scene_id=2 if i in (3, 6) else 1,
+                        description='画面', physical=dict(physical), grades={'完整性': '良好', '综合': '良好'},
                         decision='保留' if i == 1 else '待复核') for i in range(1, 7)]
         edl = [dict(start=0, end=1, seg_ids=[1], scene_id=1, source='scene', views=1,
                     grades={'完整性': '良好', '综合': '良好'}, tags={'scene_type': '运动'},
                     physical=physical, description='起跳')]
-        self.result = dict(scenes=[dict(scene_id=1), dict(scene_id=2)], reviews=reviews,
+        self.result = dict(scenes=[dict(scene_id=i, description='事件') for i in (1, 2)],
+                           scene_count=2, reviews=reviews,
                            anchors=anchors, edl=edl, summary='测试', warnings=[])
 
     def check(self):
@@ -110,6 +114,8 @@ class SparseUITest(unittest.TestCase):
 
         def analyze(*args, **kwargs):
             kwargs['progress'](3, 1, 1, '不采信模型自报对数')
+            from highlight_agent.agent.scene_anchor import receipt_for
+            kwargs['on_verified'](receipt_for(self.result, args[1], kwargs['seams']))
             return self.result
 
         with patch.object(scene_backend, 'analyze', side_effect=analyze):
@@ -134,23 +140,30 @@ class SparseUITest(unittest.TestCase):
         self.assertIn('校验不符', events[-1]['log'])
         self.assertNotIn('主片比较', events[-1]['log'])
 
-    def test_unresolved_after_extra_comparisons_keeps_track(self):
+    def test_tied_winner_below_completeness_bar_keeps_track(self):
         from highlight_agent.agent.scene_anchor import compare_groups
         from highlight_agent.agent.scene_highlight import _anchor_pick
 
         session = Mock(warnings=[])
+        session.query.return_value = 'A'
         groups = [(a['scene_id'], a['members']) for a in self.result['anchors']]
         anchors, _ = compare_groups(session, Mock(return_value=0.0), groups,
-                                    lambda a, b: b == a + 1, remaining=8)
+                                    lambda a, b: b == a + 1, remaining=8,
+                                    targets={sid: '事件' for sid, _ in groups},
+                                    facts={idx: '画面' for _, group in groups for idx in group})
         for scene, anchor in zip(self.result['scenes'], anchors, strict=True):
             rows = [r for r in self.result['reviews'] if r['scene_id'] == scene['scene_id']]
+            self.assertIn(anchor['main'], anchor['tied'])
+            for r in rows:
+                r['grades']['完整性'] = '中等'
             self.assertIsNone(_anchor_pick(session, scene, anchor, rows, {}, ()))
-            self.assertTrue(all(r['decision'] == '待复核' for r in rows))
+            self.assertEqual(next(r for r in rows if r['idx'] == anchor['main'])['decision'], '待复核')
+            self.assertFalse(any(r['decision'] == '保留' for r in rows))
         self.result.update(anchors=anchors, edl=[], warnings=session.warnings)
         events = self.events()
         self.update.assert_not_called()
         self.assertIn('主片比较：7/7 对（不含补片）', events[-1]['log'])
-        self.assertIn('需人工复核', events[-1]['log'])
+        self.assertIn('内容完整性未达到良好', events[-1]['log'])
         self.assertIn('已保留原轨道', events[-1]['log'])
         task, = events[-1]['tl_state']['tasks']
         self.assertEqual(task['active_track'], 't2')

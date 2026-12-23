@@ -75,7 +75,9 @@ class CloudBinding(unittest.TestCase):
         ask('看图', ids=[1], stage=2, max_new_tokens=192)
         os.environ.update(VLM_PROVIDER='zhipu', VLM_MODEL='changed', DEEPSEEK_API_KEY='changed')
         ask('文本', ids=[], stage=3, max_new_tokens=256)
-        return dict(edl=[], warnings=[])
+        return dict(edl=[], warnings=[], summary='', scenes=[], scene_count=0,
+                    reviews=[dict(idx=c['idx'], description='画面', physical=dict(c['physical']),
+                                  scene_id=0, decision='待复核') for c in clips])
 
     def start(self, label, model, route='d', tid='task1', request=None, *, blocked=False):
         from gradio.helpers import special_args

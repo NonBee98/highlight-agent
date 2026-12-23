@@ -60,17 +60,32 @@ class AdvancedSelection(unittest.TestCase):
                        duration=25, active_track='t2').to_dict()
         task['_scene_prep'] = prepared
         self.state = dict(tasks=[task], active_task='task1', _source={'video': self.video})
-        anchors, _ = scene_anchor.compare_groups(Mock(), Mock(), [(i, [i]) for i in ids], Mock(), remaining=2)
+        anchors, _ = scene_anchor.compare_groups(Mock(), Mock(), [(i, [i]) for i in ids], Mock(), remaining=2,
+                                                 targets={i: '事件' for i in ids}, facts={i: '动作' for i in ids})
         edl = [dict(start=c['start'], end=c['end'], seg_ids=[c['idx']], scene_id=c['idx'], source='scene',
                     grades={'完整性': '良好', '综合': grade}, tags={'scene_type': '运动'},
                     views=1, physical=dict(physical), description='起跳')
                for c, grade in zip(clips, ('良好', '非常好'), strict=True)]
-        self.result = dict(scenes=[dict(scene_id=i) for i in ids], summary='测试', edl=edl,
-                           reviews=[dict(idx=i, scene_id=i, decision='保留') for i in ids],
-                           anchors=anchors, warnings=[])
-        self.analyze = enter(patch.object(scene_backend, 'analyze', return_value=self.result))
+        self.result = dict(scenes=[dict(scene_id=i, description='事件') for i in ids], scene_count=len(ids),
+                           summary='测试', edl=edl,
+                           reviews=[dict(idx=i, scene_id=i, decision='保留', description='动作',
+                                         grades=dict(row['grades']), physical=dict(physical))
+                                    for i, row in zip(ids, edl, strict=True)], anchors=anchors, warnings=[])
+        self.analyze = enter(patch.object(scene_backend, 'analyze', side_effect=self.verified_result))
         self.write = enter(patch.object(ui, '_tl_update', wraps=ui._tl_update))
         self.render = enter(patch.object(ui, '_render_track'))
+
+    def verified_result(self, video, clips, **options):
+        from highlight_agent.agent.scene_anchor import receipt_for
+        if options.get('on_verified'):
+            options['on_verified'](receipt_for(self.result, clips, options['seams']))
+        return self.result
+
+    def test_missing_receipt_does_not_touch_track(self):
+        self.analyze.side_effect = None
+        self.analyze.return_value = self.result
+        self.assertIn('校验不符', self.start('f', None, None))
+        self.write.assert_not_called()
 
     def start(self, route, count, duration, legacy_auto=True, overwrite=True):
         from gradio.helpers import special_args
@@ -159,7 +174,7 @@ class AdvancedSelection(unittest.TestCase):
         ui = self.ui
         def analyze(video, clips, **options):
             options['progress'](3, 1, 1, '')
-            return self.result
+            return self.verified_result(video, clips, **options)
         self.analyze.side_effect = analyze
         for route in ('f', 'd', 'e'):
             progress = Mock()
