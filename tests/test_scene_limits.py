@@ -2,7 +2,7 @@
 import copy
 import unittest
 
-from highlight_agent.scene_ui import checked_edl, limit_selection
+from highlight_agent.advanced.scene_ui import checked_edl, limit_selection
 
 
 def _clip(idx, start, end, overall='良好', complete='良好', **optional):

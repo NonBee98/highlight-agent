@@ -1,4 +1,4 @@
-from .agent.preprocess import MERGE_THRESHOLDS
+from .preprocess import MERGE_THRESHOLDS
 
 
 _MERGE_DEFAULT = MERGE_THRESHOLDS["viclip"]

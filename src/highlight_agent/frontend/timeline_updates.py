@@ -2,8 +2,8 @@ import json
 import math
 import os
 import gradio as gr
-from . import scene_ui
-from .agent import tools as T
+from ..advanced import scene_ui
+from ..agent import tools as T
 from .timeline_state import (
     Clip,
     Task,
@@ -213,7 +213,7 @@ def _history_clips(data, duration, limit):
             raise ValueError("非法切片标签")
         scene_ui.check_annotations(c)
         if 'auto_lines' in c:
-            from .agent.project_state import checked_line_ids
+            from ..agent.project_state import checked_line_ids
             checked_line_ids(c['auto_lines'])
         last = b
     return data

@@ -11,9 +11,9 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from highlight_agent import highlight_cli as cli
-from highlight_agent.agent import preprocess as prep, shot_merge
-from highlight_agent.agent.preprocess_merge import VisualMerge
-from highlight_agent.agent.shot_merge import partition
+from highlight_agent.preprocessing import preprocess as prep, shot_merge
+from highlight_agent.preprocessing.preprocess_merge import VisualMerge
+from highlight_agent.preprocessing.shot_merge import partition
 
 
 review = partial(partition, merge_continuity=True)

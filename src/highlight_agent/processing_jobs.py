@@ -4,16 +4,16 @@ import queue
 import re
 import threading
 import gradio as gr
-from . import scene_ui
+from .advanced import scene_ui
 from .agent import acceleration as accel, device_ui
-from .agent.preprocess import ModelPreparationError
+from .preprocessing.preprocess import ModelPreparationError
 from .clip_notes import _user_note
-from .editor_sessions import _model_session
+from .frontend.editor_sessions import _model_session
 from .job_cancellation import (
     BUSY_MESSAGE, _job_finish, _job_register, _retire_source, finish_workers, issue_ticket,
     job_cancel, on_job_cancel, start_worker,
 )
-from .timeline_state import _active, _cur_task, _local_stamp, _replace_task, _scene_basis
+from .frontend.timeline_state import _active, _cur_task, _local_stamp, _replace_task, _scene_basis
 
 
 TODO_ICON = {"pending": "⬜", "in_progress": "🔄", "done": "✅"}

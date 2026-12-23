@@ -63,11 +63,11 @@ def _transnet_budget(total, free):
     >>> _transnet_budget(8 << 30, (1536 << 20) - 1)
     Traceback (most recent call last):
         ...
-    highlight_agent.agent.preprocess._TransNetUnavailable
+    highlight_agent.preprocessing.preprocess._TransNetUnavailable
     >>> _transnet_budget(8 << 30, 9 << 30)
     Traceback (most recent call last):
         ...
-    highlight_agent.agent.preprocess._TransNetUnavailable
+    highlight_agent.preprocessing.preprocess._TransNetUnavailable
     """
     if type(total) is not int or type(free) is not int or not 0 <= free <= total < 1 << 64:
         raise _TransNetUnavailable
@@ -180,7 +180,7 @@ def _transnet_worker_init(parent, lease_fd):
 # 只运行独立的模型入口，不导入应用、配置或 UI。先校验租约再导入 torch。
 if __name__ == "__main__":
     import runpy
-    helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "model_devices.py")
+    helper = str(Path(__file__).resolve().parents[1] / 'agent' / 'model_devices.py')
     _check_visible = runpy.run_path(helper)["check_visible"]
     parent, fd = (os.getppid(), -1) if len(sys.argv) == 3 else map(int, sys.argv[1:3])
     if len(sys.argv) == 3:  # 原独立入口没有租约，强制只在这个子进程用 CPU。
@@ -215,10 +215,10 @@ if __name__ == "__main__":
     raise SystemExit(0)
 
 
-from . import acceleration as accel
-from . import tools as T
-from .config import RUNS_DIR
-from .model_devices import check_visible as _check_visible, model_devices, native_ai_issue
+from ..agent import acceleration as accel
+from ..agent import tools as T
+from ..agent.config import RUNS_DIR
+from ..agent.model_devices import check_visible as _check_visible, model_devices, native_ai_issue
 from ..bootstrap import transnet_python
 from .preprocess_media import (
     DEFAULTS, MERGE_THRESHOLDS, _DEVICE_EVENT, _RAW_FRAME_BYTES, _check_cancel,

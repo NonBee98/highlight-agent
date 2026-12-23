@@ -4,12 +4,12 @@ import os
 import queue
 import gradio as gr
 from . import scene_ui
-from .agent import device_ui
-from .agent.local_models import WEMM
-from .clip_notes import _line_id, _with_observation, _with_physical
-from .job_cancellation import job_folder, start_worker
-from .processing_jobs import _cancel_drained, _job_log, _model_update, _prog_html
-from .timeline_state import _active, _park_media, _replace_task
+from ..agent import device_ui
+from ..agent.local_models import WEMM
+from ..clip_notes import _line_id, _with_observation, _with_physical
+from ..job_cancellation import job_folder, start_worker
+from ..processing_jobs import _cancel_drained, _job_log, _model_update, _prog_html
+from ..frontend.timeline_state import _active, _park_media, _replace_task
 
 
 def _selection_summary(edl):
@@ -30,7 +30,7 @@ def _scene_seams(measured, manual):
 
 
 def _check_scene_anchors(result, edl, prepared, *, submitted=None):
-    from .agent.scene_anchor import validate_selection
+    from .scene_anchor import validate_selection
 
     bounds = {c['idx']: (c['start'], c['end']) for c in prepared['clips']}
     seams = _scene_seams(prepared, prepared.get('manual') is True)
@@ -38,7 +38,7 @@ def _check_scene_anchors(result, edl, prepared, *, submitted=None):
 
 
 def _selection_input(result, measured, folder):
-    from .agent.scene_anchor import fingerprint
+    from .scene_anchor import fingerprint
     clips = [(c['idx'], c['start'], c['end'], c['physical']) for c in measured['clips']]
     return fingerprint((result, str(folder), measured['task_id'], measured['track_id'],
                         str(measured['video']), measured['stamp'], clips, sorted(measured['seams']),
@@ -46,7 +46,7 @@ def _selection_input(result, measured, folder):
 
 
 def _check_submission(value, binding):
-    from .agent.scene_anchor import fingerprint
+    from .scene_anchor import fingerprint
     result, submitted, folder, measured = value
     if type(submitted) is not list or binding is None:
         raise ValueError('没有本轮提交回执')
@@ -62,7 +62,7 @@ def _check_submission(value, binding):
 
 def _scene_events(ui, key, local_model, prepared, state, tid, track_id, cancel, progress, *,
                   overwrite_track=False, wemm_batch=True, cloud=None, target_clips=None, target_duration=None):
-    from .agent.scene_backend import CloudBindingError
+    from .scene_backend import CloudBindingError
 
     manual = bool(prepared and prepared.get('manual'))
     matches = scene_ui.manual_current if manual else scene_ui.matches
@@ -137,7 +137,7 @@ def _scene_events(ui, key, local_model, prepared, state, tid, track_id, cancel, 
             result = _analyze_scene_clips(ui, mode, folder, prepared, measured, manual, cancel, report,
                                           current, wemm_batch, cloud, on_verified=receipts.append)
             if mode == 'wemm':
-                from .agent.scene_anchor import require_receipt
+                from .scene_anchor import require_receipt
                 error = 'WeMM 选片结果与原切片校验不符，未修改轨道。'
                 require_receipt(receipts, result, measured['clips'], _scene_seams(measured, manual))
             if not current():
@@ -150,7 +150,7 @@ def _scene_events(ui, key, local_model, prepared, state, tid, track_id, cancel, 
             # 先校验全部模型结果（含不会入选的片段），再按上限选取完整切片。
             from .scene_ui import limit_selection
             error = "选片上限无效，已保留原轨道。"
-            from .agent.scene_anchor import fingerprint
+            from .scene_anchor import fingerprint
             original = _selection_input(result, measured, folder)
             full = json.dumps(edl, ensure_ascii=False, allow_nan=False)
             limits = (target_clips, target_duration)
@@ -178,7 +178,7 @@ def _scene_events(ui, key, local_model, prepared, state, tid, track_id, cancel, 
 
 def _analyze_scene_clips(ui, mode, folder, prepared, measured, manual, cancel, report, current, wemm_batch, cloud,
                          *, on_verified=None):
-    from .agent.scene_backend import BoundSceneCloud, analyze
+    from .scene_backend import BoundSceneCloud, analyze
 
     video = prepared["video"]
     barriers = _scene_seams(measured, manual)
@@ -195,7 +195,7 @@ def _analyze_scene_clips(ui, mode, folder, prepared, measured, manual, cancel, r
     session = None
     if mode == "wemm" and ui._warm_enabled():
         try:
-            from .agent.wemm_runtime import warm_session
+            from ..agent.wemm_runtime import warm_session
             session = warm_session(folder, cancel_event=cancel)
         except ImportError:
             pass

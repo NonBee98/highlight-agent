@@ -21,7 +21,7 @@ from highlight_agent.workspace_store import InUse, Tree, TTL, check_user_folder,
 class RecoveryDialog(unittest.TestCase):
     @unittest.skipUnless(shutil.which('node'), 'requires Node.js')
     def test_discard_once_with_retry_and_ticket(self):
-        from highlight_agent.workspace_ui import WORKSPACE_JS
+        from highlight_agent.frontend.workspace_ui import WORKSPACE_JS
         dom = r'''
         const assert = require('node:assert/strict');
         const offer = {ticket:'saved', expires:Date.now()/1000+60};
@@ -164,7 +164,7 @@ class WebWorkspace(PrivateFolder):
         return self.invoke(page, 'save', snapshot={**data, **extras})['saved']
 
     def test_settings_copy_once_preserves_legacy_and_current(self):
-        from highlight_agent.editor_preferences import migrate_settings
+        from highlight_agent.frontend.editor_preferences import migrate_settings
         legacy = self.runs / '.ui_settings.json'
         new = self.home / legacy.name
         legacy.write_bytes(b'{"merge_enabled":false,"prep_target_clips":0}')

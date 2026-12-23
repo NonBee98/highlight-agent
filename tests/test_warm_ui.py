@@ -29,7 +29,7 @@ class WarmUITest(unittest.TestCase):
         cls.events = {f.name: f for f in ui.app.fns.values()}
 
     def setUp(self):
-        from highlight_agent.agent import scene_backend
+        from highlight_agent.advanced import scene_backend
         ui = self.ui
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.video = str(self.root / "source.mp4")
@@ -135,7 +135,7 @@ class WarmUITest(unittest.TestCase):
         self.worker.warm_session.side_effect = session
         # 实际进入 scene_backend，确认注入后仍有两两比较，不另启冷实例。
         self.analyze.side_effect = self.real_analyze
-        with patch("highlight_agent.agent.scene_highlight.run_scene",
+        with patch("highlight_agent.advanced.scene_highlight.run_scene",
                    return_value={"edl": [], "warnings": []}) as engine:
             for i in range(2):
                 stream = self.run_click(state)

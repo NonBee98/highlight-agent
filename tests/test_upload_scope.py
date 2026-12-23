@@ -14,7 +14,8 @@ from unittest.mock import Mock, patch
 @unittest.skipUnless(find_spec('gradio'), 'requires editor GUI')
 class UploadScope(unittest.TestCase):
     def setUp(self):
-        from highlight_agent import source_actions, upload_cache, workspace_sessions
+        from highlight_agent.frontend import source_actions
+        from highlight_agent import upload_cache, workspace_sessions
         self.actions, self.cache = source_actions, upload_cache
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.ui = ui = SimpleNamespace(_job_lock=threading.RLock(), _TASK_JOBS={},

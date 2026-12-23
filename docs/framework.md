@@ -52,14 +52,21 @@ highlight-agent/
 │   ├── bootstrap.py       独立运行库安装与校验
 │   ├── app.py             编辑器入口
 │   ├── highlight_cli.py   命令行入口
-│   ├── agent/             切片、选片和导出
+│   ├── frontend/          页面布局、时间轴、快捷键与交互
+│   ├── preprocessing/     画面过滤、初切、相邻合并与时码映射
+│   ├── advanced/          逐片观察、事件匹配、主片比较和审核
+│   ├── agent/             共享模型运行库、媒体工具、工程存取和导出
 │   └── assets/            界面资源
 ├── scripts/               安装和离线打包脚本
 ├── tests/                 回归测试
 └── docs/                  详细用法
 ```
 
-从代码看这条流程，可以先读[预处理入口](../src/highlight_agent/agent/preprocess.py)和[相邻合并](../src/highlight_agent/agent/shot_merge.py)，再看[事件选片](../src/highlight_agent/agent/scene_highlight.py)。[时间轴状态](../src/highlight_agent/timeline_state.py)负责保存轨道上的编辑操作，[渲染器](../src/highlight_agent/agent/track_video.py)按剪点输出视频。
+按任务读代码：
+
+- **前端**：[页面布局](../src/highlight_agent/frontend/editor_layout.py) → [事件绑定](../src/highlight_agent/frontend/editor_events.py) → [时间轴状态](../src/highlight_agent/frontend/timeline_state.py)。浏览器端的播放、框选和撤销分别放在 `nle_playback.py`、`nle_timeline.py` 和 `nle_state.py`。
+- **视频预处理**：[开始预处理](../src/highlight_agent/preprocessing/prep_actions.py) → [过滤和初切](../src/highlight_agent/preprocessing/preprocess.py) → [相邻合并](../src/highlight_agent/preprocessing/shot_merge.py)。输出净片及其切片范围，不决定哪些片段入选。
+- **高级处理**：[开始高级处理](../src/highlight_agent/advanced/agent_actions.py) → [模型调用](../src/highlight_agent/advanced/scene_backend.py) → [事件选片](../src/highlight_agent/advanced/scene_highlight.py) → [写入轨道](../src/highlight_agent/advanced/scene_actions.py)。[渲染器](../src/highlight_agent/agent/track_video.py)只在请求导出时按剪点输出视频。
 
 ## 许可
 

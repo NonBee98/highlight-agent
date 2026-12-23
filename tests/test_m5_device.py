@@ -29,7 +29,8 @@ class ArmTest(unittest.TestCase):
 
 class Devices(ArmTest):
     def setUp(self):
-        from highlight_agent.agent import acceleration, model_devices, device_ui, preprocess
+        from highlight_agent.agent import acceleration, model_devices, device_ui
+        from highlight_agent.preprocessing import preprocess
         self.a, self.d, self.ui, self.p = acceleration, model_devices, device_ui, preprocess
         super().setUp()
         self.enterContext(patch.object(self.a, '_cache', None))

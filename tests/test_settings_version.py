@@ -24,7 +24,7 @@ class SettingsVersion(unittest.TestCase):
         enter(patch.object(config, 'RUNS_DIR', home))
         enter(patch.object(config, 'get_api_key', side_effect=AssertionError('no secret lookup')))
         enter(patch('highlight_agent.agent.device_ui.panel', return_value=(None,) * 3))
-        enter(patch('highlight_agent.weight_ui.panel'))
+        enter(patch('highlight_agent.frontend.weight_ui.panel'))
         enter(patch('gradio.mount_gradio_app'))
         enter(patch('gradio.queueing.safe_get_lock', asyncio.Lock))
         enter(patch('gradio.utils.safe_get_lock', asyncio.Lock))

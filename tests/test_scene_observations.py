@@ -12,8 +12,11 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from highlight_agent import clip_notes, nle_state, scene_ui, timeline_state as tl
-from highlight_agent.agent import project_state, project_store, scene_backend
+from highlight_agent import clip_notes
+from highlight_agent.frontend import nle_state, timeline_state as tl
+from highlight_agent.advanced import scene_ui
+from highlight_agent.agent import project_state, project_store
+from highlight_agent.advanced import scene_backend
 
 
 PHYSICAL = dict(blur='低', motion='中', shake='低')
@@ -22,7 +25,9 @@ USER = '手写备注\n第二行'
 
 class SceneObservations(unittest.TestCase):
     def setUp(self):
-        from highlight_agent import manual_physics, scene_actions, timeline_updates, timeline_view
+        from highlight_agent import manual_physics
+        from highlight_agent.advanced import scene_actions
+        from highlight_agent.frontend import timeline_updates, timeline_view
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         video = self.root / 'sample.mp4'
         video.write_bytes(b'\0\0\0\x10ftypisom0000')  # 工程存储只验证容器头
@@ -97,7 +102,8 @@ class SceneObservations(unittest.TestCase):
         return row['answer']
 
     def process(self, *, overwrite=False, route='f', duration=None, success=True):
-        from highlight_agent import agent_actions, processing_jobs
+        from highlight_agent.advanced import agent_actions
+        from highlight_agent import processing_jobs
         worker = partial(agent_actions._agent_events, self.ui, overwrite_track=overwrite)
         stream = processing_jobs._job_stream(self.ui, self.state, False, 'start_btn', worker,
             tl._cur_task(self.state)['video_path'], route, 0, None, duration, False, None, progress=None)
@@ -224,7 +230,7 @@ class SceneObservations(unittest.TestCase):
 
     def history(self, mem, message='', action=None):
         # 实际双栈代码；替换 DOM 与传输，回放命令仍由编辑器的 Python 入口校验。
-        from highlight_agent import source_actions, timeline_updates
+        from highlight_agent.frontend import source_actions, timeline_updates
         task = tl._cur_task(self.state)
         track = tl._active(task)
         request = dict(mem=mem, msg=message, action=action, task=task['id'], track=track,
@@ -308,7 +314,7 @@ process.stdout.write(JSON.stringify({mem:S.mem, payload, channel}));
         self.assertEqual(clip_notes._user_note(clip), USER)
 
     def test_no_observations_partial_and_tampered_answers(self):
-        from highlight_agent import scene_actions
+        from highlight_agent.advanced import scene_actions
         analyze = scene_backend.analyze
         def without(*args, **kwargs):
             result = analyze(*args, **kwargs)
@@ -337,7 +343,7 @@ process.stdout.write(JSON.stringify({mem:S.mem, payload, channel}));
         self.assertEqual(self.state, original)
 
     def test_hand_edits_duplicate_text_and_fixed_attributes(self):
-        from highlight_agent import clip_details
+        from highlight_agent.frontend import clip_details
         self.pick = 0
         self.process()
         track = tl._active(tl._cur_task(self.state))

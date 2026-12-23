@@ -12,7 +12,8 @@ import unittest
 from unittest.mock import patch
 
 from highlight_agent import mobile_restore, model_fetch as fetch, runtime_setup, weight_manager as wm
-from highlight_agent.agent import shot_features, viclip_runtime, wemm_runtime
+from highlight_agent.preprocessing import shot_features
+from highlight_agent.agent import viclip_runtime, wemm_runtime
 
 
 class Response(io.BytesIO):

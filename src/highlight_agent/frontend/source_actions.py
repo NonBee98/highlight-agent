@@ -5,11 +5,11 @@ import os
 import re
 import sys
 import gradio as gr
-from . import upload_cache
+from .. import upload_cache
 from .editor_sessions import _local_editor
-from .workspace_sessions import current_page, runs_dir
-from .agent import acceleration as accel, tools as T
-from .agent.local_models import WEMM
+from ..workspace_sessions import current_page, runs_dir
+from ..agent import acceleration as accel, tools as T
+from ..agent.local_models import WEMM
 from .timeline_state import (
     Task,
     _active,
@@ -25,7 +25,7 @@ from .timeline_state import (
     _switch_media,
     _unique_track_name,
 )
-from .clip_notes import _manual_note
+from ..clip_notes import _manual_note
 from .timeline_view import _clip_info_reset, _monitor_path, _timeline_html, _tracksel_upd
 
 
@@ -60,7 +60,7 @@ def _discard_wemm(ui, request: gr.Request = None):
         return
     if ui._warm_enabled():
         try:
-            from .agent.wemm_runtime import discard_wemm
+            from ..agent.wemm_runtime import discard_wemm
             discard_wemm()
         except Exception:
             pass  # 可选加速不可阻塞换源、设备设置或退出。
@@ -69,7 +69,7 @@ def _discard_wemm(ui, request: gr.Request = None):
 def _prefetch_wemm(ui, label, model, path):
     if ui._warm_enabled() and ui.ROUTE_KEY.get(label) == "f" and model == WEMM and path:
         try:
-            from . import bootstrap, model_fetch, runtime_setup
+            from .. import bootstrap, model_fetch, runtime_setup
             phase, _ = runtime_setup.snapshot()
             if phase in ('running', 'failed') or not os.path.isfile(path):
                 return
@@ -80,7 +80,7 @@ def _prefetch_wemm(ui, label, model, path):
             if (state in ('busy', 'incomplete') or (state == 'missing' and phase != 'idle')
                     or (phase == 'ready' and state != 'ready')):
                 return
-            from .agent.wemm_runtime import prefetch_wemm
+            from ..agent.wemm_runtime import prefetch_wemm
             if not model_fetch.guard.acquire(blocking=False):
                 return
             try:
@@ -432,7 +432,7 @@ def _same_track_content(live, expected):
 
 
 def _replay_track_change(task, data, cursor):
-    from .agent.project_state import _track_number, _tracks
+    from ..agent.project_state import _track_number, _tracks
 
     fields = {'task_id', 'track_id', 'n', 'changed_id', 'active_track', 'tracks'}
     if (type(data) is not dict or not fields <= data.keys() <= fields | {'removed', 'destination'}
@@ -485,7 +485,7 @@ def _replay_track_change(task, data, cursor):
 
 def on_tl_tracks_sync(ui, text, state, assess_cursor=None):
     """只合入一个经验证的增删差量，保留所有其他轨及其选区、图钉和标注。"""
-    from .agent.project_state import _unique_object
+    from ..agent.project_state import _unique_object
 
     noop = {"tl_state": gr.update(), "tl_html": gr.update()}
     task = _cur_task(state)

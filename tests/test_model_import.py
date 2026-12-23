@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from highlight_agent import mobile_restore, model_fetch as fetch, weight_manager as wm
-from highlight_agent.agent import shot_features
+from highlight_agent.preprocessing import shot_features
 
 
 class LocalImport(unittest.TestCase):

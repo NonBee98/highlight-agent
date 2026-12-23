@@ -13,7 +13,8 @@ from unittest.mock import Mock, patch
 from uuid import UUID
 
 from highlight_agent import bootstrap, highlight_cli as cli, weight_manager as weights
-from highlight_agent.agent import acceleration as accel, model_devices as devices, preprocess as prep
+from highlight_agent.agent import acceleration as accel, model_devices as devices
+from highlight_agent.preprocessing import preprocess as prep
 
 
 UUID1 = 'GPU-12345678-0000-0000-0000-000000000001'
@@ -64,7 +65,8 @@ class NativeDevices(unittest.TestCase):
 
     def test_viclip_keeps_selected_device_and_reports_missing_runtime(self):
         import numpy as np
-        from highlight_agent.agent import shot_features, viclip_runtime as viclip
+        from highlight_agent.preprocessing import shot_features
+        from highlight_agent.agent import viclip_runtime as viclip
 
         def encode(_source, cleaned, _good, _audio, raw):
             Path(cleaned).touch()
@@ -223,7 +225,7 @@ class NativeUI(unittest.TestCase):
         self.assertEqual(ui._saved_route({'route': 'E'})['label'], '运动增强 Agent')
         self.assertEqual(ui.ROUTE_KEY['运动增强 Agent'], 'e')
         self.assertIn(('云端 · 运动增强', '运动增强 Agent'), ui.route.choices)
-        with patch('highlight_agent.agent.pipeline_motion.MotionAgent') as motion:
+        with patch('highlight_agent.advanced.pipeline_motion.MotionAgent') as motion:
             motion.return_value.run.return_value = iter(())
             list(ui._agent_events('input', 'E', 2, 4, 30, False, None, tl_state={}, progress=None,
                                   start_task_id='task', start_track_id='track', cancel_ev=job('cpu'), segments=[]))
@@ -242,7 +244,7 @@ class NativeUI(unittest.TestCase):
                 self.assertEqual(self.fetch.call_args.args[0], key)
         cancel = job('cpu')
         with patch.object(self.worker, '_PYTHON', Path(sys.executable)), \
-                patch('highlight_agent.agent.pipeline_wemm.WeMMAgent') as agent:
+                patch('highlight_agent.advanced.pipeline_wemm.WeMMAgent') as agent:
             agent.return_value.run.return_value = iter([])
             list(ui._agent_events('input', 'F', 3, 5, 7, True, None, ui.WEMM, tl_state={}, progress=None,
                                   start_task_id='task', start_track_id='track', cancel_ev=cancel, segments=[]))
@@ -252,7 +254,7 @@ class NativeUI(unittest.TestCase):
             self.assertIsNone(options['target_duration'])
 
     def test_windows_scene_and_assessment_do_not_touch_pool_or_cloud(self):
-        from highlight_agent.agent import clip_assessment, scene_highlight, scene_pairs
+        from highlight_agent.advanced import clip_assessment, scene_highlight, scene_pairs
         # Simulate Windows routing, not the file metadata of the host OS.
         # Linux stat_result has no Windows birth-time field.
         from types import SimpleNamespace

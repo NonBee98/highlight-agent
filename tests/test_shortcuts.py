@@ -11,8 +11,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from highlight_agent.nle_controls import EDITOR_EVENTS_JS, TOOLBAR_JS
-from highlight_agent.nle_shortcuts import (
+from highlight_agent.frontend.nle_controls import EDITOR_EVENTS_JS, TOOLBAR_JS
+from highlight_agent.frontend.nle_shortcuts import (
     SHORTCUT_JS, _BINDINGS, _overrides, restore_shortcuts, save_shortcuts, shortcut_panel,
 )
 
@@ -42,7 +42,7 @@ class Mapping(unittest.TestCase):
 @unittest.skipUnless(find_spec('gradio'), 'requires Gradio')
 class ShortcutPreferences(unittest.TestCase):
     def setUp(self):
-        from highlight_agent import editor_preferences as prefs
+        from highlight_agent.frontend import editor_preferences as prefs
         self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / '.ui_settings.json'
         self.ui = SimpleNamespace(_SETTINGS_FILE=self.path, _SETTINGS_LOCK=threading.Lock())
         for name in ('_save_settings', '_load_settings', '_read_settings'):
@@ -68,7 +68,7 @@ class ShortcutPreferences(unittest.TestCase):
             self.assertEqual(n, 0)
             self.assertFalse(self.path.exists())
         self.ui._save_settings({'shortcuts': {'open': 'KeyU'}})
-        with patch('highlight_agent.editor_preferences.os.replace', side_effect=PermissionError):
+        with patch('highlight_agent.frontend.editor_preferences.os.replace', side_effect=PermissionError):
             reply, n = save_shortcuts(self.ui, '[3, {}]', 0)
         self.assertEqual(json.loads(reply), [3, {'open': 'KeyU'}])
         self.assertEqual(n, 3)

@@ -238,7 +238,7 @@ def _validate_media(row):
     else:
         row['source_pts'] = [pts]
         if row['mode'] == 'wemm':
-            from .wemm_inputs import evidence_prompt
+            from ..agent.wemm_inputs import evidence_prompt
             row['prompt'] = evidence_prompt(row['prompt'], row['stats'])
         start, end = row['ranges'][0]
         if (not isinstance(pts, list) or not 4 <= len(pts) <= _CLIP_FRAMES
@@ -253,7 +253,7 @@ def _validate_media(row):
 
 def _is_highlight_agent(client):
     # 真正的实例已加载 core；不能为识别普通桩而导入应用配置。
-    agent_type = getattr(sys.modules.get(f'{__package__}.core'), 'HighlightAgent', None)
+    agent_type = getattr(sys.modules.get(f'{__package__.rpartition(".")[0]}.agent.core'), 'HighlightAgent', None)
     return isinstance(agent_type, type) and issubclass(type(client), agent_type)
 
 
@@ -319,7 +319,7 @@ class _SceneCloud:
     """只复用客户端和选模；正文先过 _final，空答由场景引擎决定是否重问。"""
     def __init__(self, root, cancel, agent=None):
         if agent is None:
-            from .core import HighlightAgent
+            from ..agent.core import HighlightAgent
             agent = HighlightAgent(run_id=root.name, runs_dir=str(root.parent), cancel_event=cancel)
 
         self.agent = agent
@@ -334,14 +334,14 @@ class _SceneCloud:
         return '' if text is None else text
 
     def _chat_text(self, prompt, *, tag, max_tokens):
-        from .core import cheap_available, get_cheap_model, get_model
+        from ..agent.core import cheap_available, get_cheap_model, get_model
 
         if cheap_available():
             return self._once(self.agent.cheap_client, get_cheap_model(), prompt, max_tokens)
         return self._once(self.agent.client, get_model(), prompt, max_tokens)
 
     def _chat_vision(self, prompt, images, *, tag, max_tokens):
-        from .core import get_model
+        from ..agent.core import get_model
 
         content = _vision_content(prompt, images, self.cancel)
         return self._once(self.agent.client, get_model(), content, max_tokens)
@@ -350,7 +350,7 @@ class _SceneCloud:
 def _cloud_images(request, row, folder, cancel):
     # 直接复用 worker 的纯 CPU 媒体函数：相同时间对、同一边界、旋转和 JPEG。
     # 不进入 _load/_ask，不导入模型，不把音频或源文件传给多图接口。
-    from .wemm_worker import _media
+    from ..agent.wemm_worker import _media
 
     data = _media(dict(request, audio=False), row['stats'])
     row['stats']['mode'] = 'images'
@@ -386,7 +386,7 @@ def _invoke(client, video, selected, row, folder, tag, cancel):
         row['stats'] = _stats(client)
     else:
         if selected:
-            from .wemm_inputs import evidence_prompt
+            from ..agent.wemm_inputs import evidence_prompt
             images = _cloud_images(request, row, folder, cancel)
             row['prompt'] = prompt = evidence_prompt(prompt, row['stats'])
             _check(cancel)
@@ -450,7 +450,7 @@ def _invoke_batch(method, video, rows, cancel):
 
 
 def _pair_stats(client):
-    from .wemm_worker import _valid_pair_grid
+    from ..agent.wemm_worker import _valid_pair_grid
 
     stats = getattr(client, 'last_stats', None)
     if not isinstance(stats, dict) or stats.get('mode') != 'image_pair':
@@ -526,7 +526,7 @@ def _resolve_scene_client(stack, mode, runtime, cloud, video, ranges, root, canc
         panels = PairPanels(video, ranges, lambda: _check(cancel_event))
         client = runtime
         if client is None:
-            from .wemm_runtime import WeMMRuntime
+            from ..agent.wemm_runtime import WeMMRuntime
             owner = WeMMRuntime(root, cancel_event=cancel_event)
             client = stack.enter_context(owner)
         # 只认显式提供的方法，不能让动态属性代理凭空生成一个比较接口。

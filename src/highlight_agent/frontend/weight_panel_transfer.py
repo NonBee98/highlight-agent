@@ -2,7 +2,7 @@
 from html import escape
 import re
 
-from . import model_fetch, model_guide
+from .. import model_fetch, model_guide
 
 _NETWORK_STAGES = ('等待网络', '正在重试', '已恢复下载')
 

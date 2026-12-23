@@ -11,7 +11,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from highlight_agent import timeline_state as tl, workspace_drafts as drafts
+from highlight_agent.frontend import timeline_state as tl
+from highlight_agent import workspace_drafts as drafts
 from highlight_agent.agent import project_state as projects, project_store as store
 
 
@@ -53,7 +54,7 @@ class DraftMedia(unittest.TestCase):
         self.view.update(track_id=owner, sel=-1, selSet=[])
 
     def save(self):
-        from highlight_agent import project_actions
+        from highlight_agent.frontend import project_actions
         self.seq += 1
         command = dict(n=self.seq, task_id=self.task['id'], track_id=self.task['active_track'],
                        edl=tl._active(self.task)['clips'], view=self.view, action='save')

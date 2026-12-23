@@ -110,7 +110,9 @@ class WindowsInstall(unittest.TestCase):
     def test_exact_manifest_no_private_or_build_content(self):
         self.stage()
         for suffix in ('.git/config', '.venv/secret', '.env', 'setup.py', 'src/highlight_agent/private.py',
-                       'src/highlight_agent/assets/icons/private.svg', 'src/highlight_agent/agent/password.py'):
+                       'src/highlight_agent/assets/icons/private.svg', 'src/highlight_agent/agent/password.py',
+                       'src/highlight_agent/frontend/private.py', 'src/highlight_agent/preprocessing/private.py',
+                       'src/highlight_agent/advanced/private.py'):
             file = self.source / suffix
             file.parent.mkdir(exist_ok=True, parents=True)
             file.write_bytes(b'private')
@@ -119,7 +121,8 @@ class WindowsInstall(unittest.TestCase):
         files = {p.relative_to(build) for p in build.rglob('*') if p.is_file()}
         self.assertEqual(files, {Path(d) / n for d, names in install._FILES.items() for n in names})
         for folder, pattern in (('src/highlight_agent', '*.py'), ('src/highlight_agent/agent', '*.py'),
-                                ('src/highlight_agent/assets/icons', '*.svg')):
+                                ('src/highlight_agent/frontend', '*.py'), ('src/highlight_agent/preprocessing', '*.py'),
+                                ('src/highlight_agent/advanced', '*.py'), ('src/highlight_agent/assets/icons', '*.svg')):
             self.assertEqual({p.name for p in (ROOT / folder).glob(pattern)}, {p.name for p in (build / folder).glob(pattern)})
         self.run_child.assert_not_called()
 

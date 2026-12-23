@@ -4,9 +4,9 @@ import shutil
 import subprocess
 import unittest
 
-from highlight_agent.nle_menu import MENU_JS
-from highlight_agent.nle_pins import PINS_JS
-from highlight_agent.nle_timeline import DRAG_JS
+from highlight_agent.frontend.nle_menu import MENU_JS
+from highlight_agent.frontend.nle_pins import PINS_JS
+from highlight_agent.frontend.nle_timeline import DRAG_JS
 
 
 _DOM = r'''

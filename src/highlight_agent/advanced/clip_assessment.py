@@ -12,7 +12,8 @@ import re
 import tempfile
 from urllib.parse import urlsplit
 
-from . import config, local_models, shot_tags
+from ..agent import config, local_models
+from . import shot_tags
 
 
 class AssessmentError(RuntimeError):
@@ -305,7 +306,7 @@ def _worker_time(bound, origin, tick):
 
 
 def _wemm(path, start, media, run_dir, cancel, notify):
-    from .wemm_runtime import WeMMRuntime
+    from ..agent.wemm_runtime import WeMMRuntime
 
     origin, tick, audio, end = media
     lo, hi = (_worker_time(t, origin, tick) for t in (start, end))
@@ -445,9 +446,9 @@ def assess_clip(video, start, end, *, mode, local_model, provider, model, cancel
             if native:
                 return _wemm(path, start, media, run_dir, cancel, notify)
             if local_model == local_models.QWEN:
-                from .qwen_runtime import run_clip_session
+                from ..agent.qwen_runtime import run_clip_session
             elif local_model == local_models.INTERNVL:
-                from .internvl_runtime import run_clip_session
+                from ..agent.internvl_runtime import run_clip_session
             else:
                 raise AssessmentError('请选择有效的本地视觉模型')
             png, prompt = media

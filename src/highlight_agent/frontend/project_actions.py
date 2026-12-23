@@ -6,10 +6,10 @@ import tempfile
 import uuid
 from urllib.parse import quote
 import gradio as gr
-from .workspace_sessions import current_page, runs_dir
-from .workspace_store import check_user_folder
-from .workspace_drafts import content_stamp, save_with_baseline
-from .agent import config, device_ui
+from ..workspace_sessions import current_page, runs_dir
+from ..workspace_store import check_user_folder
+from ..workspace_drafts import content_stamp, save_with_baseline
+from ..agent import config, device_ui
 from .editor_sessions import _local_editor
 from .export_actions import _download_snapshot
 from .timeline_state import _active, _cur_task, _local_stamp, _scene_basis
@@ -17,12 +17,12 @@ from .timeline_view import _tracksel_upd
 
 
 def _editor_root():
-    from .project_folder import display
+    from ..project_folder import display
     return display(os.path.abspath(config.ROOT_DIR))
 
 
 def _workspace_media(task):
-    from .agent.project_state import _revisions
+    from ..agent.project_state import _revisions
     yield task
     yield from task.get('_track_media', {}).values()
     for _, revision in _revisions(task):
@@ -30,7 +30,7 @@ def _workspace_media(task):
 
 
 def _restored_workspace(ui, document, media):
-    from .agent.project_state import unpack
+    from ..agent.project_state import unpack
     st, view = unpack(document, media, ui._new_task_id)
     task = _cur_task(st)
     st["_source"]["restored"] = True
@@ -55,7 +55,7 @@ def _restored_workspace(ui, document, media):
             tab[key] = cache[original]
         if "input_path" in tab:
             tab["_input_stamp"] = _local_stamp(tab["input_path"])
-    from .agent.project_state import _revisions
+    from ..agent.project_state import _revisions
     for row in st['tasks']:
         for _, revision in _revisions(row):
             revision['basis'] = _scene_basis(dict(revision['media'], input_path=row['input_path']))
@@ -165,8 +165,8 @@ def project_action(ui, text, state, stage, request: gr.Request):
                 stage['folder'] = chosen
         if action == 'discard':
             return {ui.project_stage: stage}
-        from .agent import project_store as store
-        from . import project_folder
+        from ..agent import project_store as store
+        from .. import project_folder
         root = os.path.abspath(config.ROOT_DIR)
         if action == 'list':
             return reply(names=store.list_projects(root), root=_editor_root(), folder='')
@@ -220,7 +220,7 @@ def project_action(ui, text, state, stage, request: gr.Request):
 
 
 def _prepare_project_open(ui, cmd, state, stage, root, name, seq, reply, recovery=None):
-    from .agent import project_store as store
+    from ..agent import project_store as store
 
     if (set(cmd) != {'n', 'action', 'name', 'task_id', 'track_id', 'edl', 'kf'}
             or not ui._open_target(state, cmd)):
@@ -242,7 +242,7 @@ def _prepare_project_open(ui, cmd, state, stage, root, name, seq, reply, recover
     view, ready = ui._restored_workspace(document, media)
     baseline = None
     if current_page() and not recovery:
-        from .agent.project_state import pack
+        from ..agent.project_state import pack
         baseline = content_stamp(*pack(ready['state'], view))
     ticket = uuid.uuid4().hex
     result = reply(view=view, saved=name, ticket=ticket,
@@ -278,8 +278,8 @@ def _clear_snapshot(seq, baseline):
 
 
 def _save_project_or_export(ui, cmd, state, stage, root, name, chosen, token, reply):
-    from .agent import project_store as store
-    from . import project_folder
+    from ..agent import project_store as store
+    from .. import project_folder
 
     seq, action = cmd['n'], cmd['action']
     task = _cur_task(state)
@@ -287,7 +287,7 @@ def _save_project_or_export(ui, cmd, state, stage, root, name, chosen, token, re
             or task['id'] != cmd.get('task_id') or task['active_track'] != cmd.get('track_id')):
         return reply(error="当前项目或轨道已变化，请重新操作。")
     if action == 'save':
-        from .agent.project_state import pack
+        from ..agent.project_state import pack
         if _active(task)['clips'] != cmd.get('edl'):
             return reply(error="最后一次剪辑仍在同步，请稍后重新保存。")
         document, sources = pack(state, cmd['view'])

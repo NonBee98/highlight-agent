@@ -4,7 +4,7 @@ import shutil
 import subprocess
 import unittest
 
-from highlight_agent.nle_processing import PROCESSING_JS
+from highlight_agent.frontend.nle_processing import PROCESSING_JS
 
 
 @unittest.skipUnless(shutil.which('node'), 'requires Node.js')

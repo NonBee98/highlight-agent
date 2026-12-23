@@ -6,12 +6,12 @@ import tempfile
 import uuid
 from contextlib import contextmanager
 import gradio as gr
-from .workspace_sessions import runs_dir
-from . import scene_ui
-from .agent import acceleration as accel, device_ui, tools as T
+from ..workspace_sessions import runs_dir
+from ..advanced import scene_ui
+from ..agent import acceleration as accel, device_ui, tools as T
 from .clip_details import _clip_tags
-from .clip_notes import _merged_desc
-from .processing_jobs import _fmt_event, _prog_html, _todo_md
+from ..clip_notes import _merged_desc
+from ..processing_jobs import _fmt_event, _prog_html, _todo_md
 from .timeline_state import (
     Task,
     _active,
@@ -75,8 +75,8 @@ def _download_snapshot(text, state):
             raise ValueError("剪点越界")
         last = c["end"]
     if task.get("_scene_timing") is not None:
-        from .agent.project_state import scene_timing
-        from .agent.track_video import scene_tail_candidate
+        from ..agent.project_state import scene_timing
+        from ..agent.track_video import scene_tail_candidate
         tail = track["clips"][-1]
         if (scene_tail_candidate(tail)
                 and last == scene_timing(task["_scene_timing"], task["duration"])["end"]):
@@ -86,7 +86,7 @@ def _download_snapshot(text, state):
 
 def _render_track(ui, video, clips, output, cancel):
     """只给本次导出提供交卡工厂；探测、选卡和 CPU 编码均不取锁。"""
-    from .agent.track_video import render_track
+    from ..agent.track_video import render_track
     if not (ui._WIN_WARM and ui.SCENE_LAB) or accel.selected(cancel) == "cpu":
         return render_track(video, clips, output, cancel)
     cancel.before_encode = ui._encode_handoff
@@ -99,7 +99,7 @@ def _render_track(ui, video, clips, output, cancel):
 @contextmanager
 def _encode_handoff(ui, cancel):
     # 互斥量可能先于进程退出可用。先确认旧进程已回收，再申请硬编锁。
-    from .agent.wemm_windows_pool import pool
+    from ..agent.wemm_windows_pool import pool
     with pool.gpu_handoff(cancel), ui._encode_mutex(cancel):
         yield
 
@@ -107,7 +107,7 @@ def _encode_handoff(ui, cancel):
 @contextmanager
 def _encode_mutex(ui, cancel):
     from ctypes import wintypes as wt
-    from .agent.native_runtime import _win_api
+    from ..agent.native_runtime import _win_api
 
     # 与 native_runtime.acquire_gpu 同名。FFmpeg 不会自行取锁；在本线程同步等到它退出。
     create = _win_api("CreateMutexW", wt.HANDLE, wt.LPVOID, wt.BOOL, wt.LPCWSTR)

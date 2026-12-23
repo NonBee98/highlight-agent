@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "highlight-agent"
-version = "1.6.3"
+version = "1.6.4"
 description = "Video editing for Windows, Linux, WSL2, Intel Macs and Apple Silicon, with optional AI highlight selection"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -29,7 +29,10 @@ highlight-agent = "highlight_agent.entrypoints:gui"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
-packages = ["highlight_agent", "highlight_agent.agent"]
+packages = [
+    "highlight_agent", "highlight_agent.agent", "highlight_agent.frontend",
+    "highlight_agent.preprocessing", "highlight_agent.advanced",
+]
 include-package-data = false
 
 [tool.setuptools.dynamic]

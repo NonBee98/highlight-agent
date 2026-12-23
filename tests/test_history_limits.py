@@ -6,7 +6,7 @@ import time
 from types import SimpleNamespace
 import unittest
 
-from highlight_agent import timeline_state as timeline
+from highlight_agent.frontend import timeline_state as timeline
 from highlight_agent.agent import project_state as projects
 
 
@@ -101,7 +101,7 @@ class HistoryLimits(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('node'), 'Node.js required for history bridge')
     def test_large_step_js_delivery_and_orphan_redirect(self):
-        from highlight_agent.nle_state import STATE_JS
+        from highlight_agent.frontend.nle_state import STATE_JS
         _, _, step = copy_step(13_500)
         program = r'''
         const box = {value:require('node:fs').readFileSync(0,'utf8')};

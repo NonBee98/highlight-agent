@@ -16,7 +16,7 @@ from unittest.mock import Mock, patch
 class ModelPanel(unittest.TestCase):
     def setUp(self):
         import gradio as gr
-        from highlight_agent import weight_ui as ui
+        from highlight_agent.frontend import weight_ui as ui
         self.ui, self.gr = ui, gr
         enter = self.enterContext
         enter(patch.dict(os.environ, HIGHLIGHT_PORTABLE='0', HIGHLIGHT_OFFLINE='0'))
@@ -601,7 +601,7 @@ class ModelPanel(unittest.TestCase):
 @unittest.skipUnless(shutil.which('node'), 'requires Node.js')
 class ModelLog(unittest.TestCase):
     def run_node(self, script):
-        from highlight_agent.nle_assets import NLE_JS
+        from highlight_agent.frontend.nle_assets import NLE_JS
         run = subprocess.run(['node', '-e', script], input=json.dumps(NLE_JS),
                              text=True, capture_output=True, timeout=15)
         self.assertEqual(run.returncode, 0, '\n'.join(run.stderr.splitlines()[:7]))
@@ -659,7 +659,7 @@ assert.equal(log.value, 'history\nstart\nstop\nfinal\nstart\ndone');
 ''')
 
     def test_settings_switch_close_and_escape_blur_before_hiding_and_reset_scroll(self):
-        from highlight_agent.nle_assets import NLE_CSS
+        from highlight_agent.frontend.nle_assets import NLE_CSS
         self.assertNotIn('#undo_limit_apply', NLE_CSS)
         self.assertIn('overflow-anchor: none', NLE_CSS)
         self.run_node(r'''

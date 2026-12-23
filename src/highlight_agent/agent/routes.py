@@ -99,7 +99,7 @@ class _RouteRunner:
 
     def _map_edl(self, edl, mapping):
         """预处理映射：EDL 代理时间码 → 原始时间码（相邻映射点线性插值）。"""
-        from .preprocess import map_edl
+        from ..preprocessing.preprocess import map_edl
         orig_duration = T.probe_video(self.ctx["render_video"])["duration"]
         self.ctx["orig_duration"] = orig_duration
         return map_edl(edl, mapping, orig_duration)

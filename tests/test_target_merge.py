@@ -8,8 +8,8 @@ from unittest.mock import patch
 
 import numpy as np
 
-from highlight_agent.agent import shot_merge, target_merge
-from highlight_agent.agent.target_merge import merge_to_target
+from highlight_agent.preprocessing import shot_merge, target_merge
+from highlight_agent.preprocessing.target_merge import merge_to_target
 
 
 def clips(*times):

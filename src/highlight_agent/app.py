@@ -15,8 +15,8 @@ from importlib import metadata
 from pathlib import Path
 from types import MethodType
 import gradio as gr
-from . import (
-    agent_actions,
+from .advanced import agent_actions, scene_actions, scene_ui
+from .frontend import (
     clip_details,
     clip_review,
     editor_events,
@@ -25,41 +25,37 @@ from . import (
     export_actions,
     frame_actions,
     frame_tools,
-    prep_actions,
-    processing_jobs,
     project_actions,
     provider_settings,
-    scene_actions,
-    scene_ui,
     source_actions,
     timeline_state,
     timeline_updates,
     timeline_view,
     weight_ui,
-    upload_cache,
-    workspace_sessions,
 )
+from .preprocessing import prep_actions
+from . import processing_jobs, upload_cache, workspace_sessions
 from .agent import (
     HighlightAgent,
     ROUTE_CLASSES,
     acceleration as accel,
     config,
     device_ui,
-    shot_tags as ST,
     tools as T,
 )
+from .advanced import shot_tags as ST
 from .agent.config import RUNS_DIR
 from .agent.local_models import LOCAL_MODELS, WEMM
 from .agent.model_devices import native_ai_issue
-from .agent.preprocess import (
+from .preprocessing.preprocess import (
     DEFAULTS as PREP_DEFAULTS,
     ModelPreparationError,
     preprocess_video,
 )
 from .agent.routes import run_route_d
 from .agent.tools import DIMENSIONS
-from .agent_actions import _local_events
-from .clip_details import (
+from .advanced.agent_actions import _local_events
+from .frontend.clip_details import (
     _CARD_FIELDS,
     _DIM_LABELS,
     _SCENE_FIELDS,
@@ -80,7 +76,7 @@ from .clip_notes import (
     _with_physical,
     _without_fixed_line,
 )
-from .editor_preferences import (
+from .frontend.editor_preferences import (
     _merge_value,
     _persist,
     _prep_slider,
@@ -93,13 +89,13 @@ from .editor_preferences import (
     _valid_prep,
     _validate_merge_encoder,
 )
-from .editor_sessions import _local_editor, _model_session
-from .export_actions import _download_snapshot, _file_notice
-from .clip_gallery import GALLERY_HTML
-from .nle_assets import NLE_CSS, NLE_JS
-from .nle_processing import PROCESSING_CSS
-from .prep_actions import _confirmed_clean_tail, _video_fingerprint
-from .prep_defaults import (
+from .frontend.editor_sessions import _local_editor, _model_session
+from .frontend.export_actions import _download_snapshot, _file_notice
+from .frontend.clip_gallery import GALLERY_HTML
+from .frontend.nle_assets import NLE_CSS, NLE_JS
+from .frontend.nle_processing import PROCESSING_CSS
+from .preprocessing.prep_actions import _confirmed_clean_tail, _video_fingerprint
+from .preprocessing.prep_defaults import (
     _MERGE_DEFAULT,
     _MERGE_ENCODERS,
     _MERGE_LABELS,
@@ -119,11 +115,11 @@ from .processing_jobs import (
     _prog_text,
     _todo_md,
 )
-from .project_actions import _editor_root
-from .provider_settings import _key_box, _write_env
-from .scene_actions import _check_scene_anchors, _selection_summary
-from .source_actions import _proxy_echo, _reject_track_change
-from .timeline_state import (
+from .frontend.project_actions import _editor_root
+from .frontend.provider_settings import _key_box, _write_env
+from .advanced.scene_actions import _check_scene_anchors, _selection_summary
+from .frontend.source_actions import _proxy_echo, _reject_track_change
+from .frontend.timeline_state import (
     Clip,
     Task,
     Track,
@@ -144,8 +140,8 @@ from .timeline_state import (
     _source_track,
     _unique_track_name,
 )
-from .timeline_updates import _history_clips
-from .timeline_view import (
+from .frontend.timeline_updates import _history_clips
+from .frontend.timeline_view import (
     _EMPTY_CLIP_INFO,
     _TL_COLORS,
     _clip_info_reset,
@@ -348,7 +344,7 @@ _PORTABLE = config.PORTABLE or os.getenv("HIGHLIGHT_PORTABLE") == "1"
 _MERGE_ENCODER_DEFAULT = PREP_DEFAULTS["merge_encoder"] if _PORTABLE else "viclip"
 _WIN_WARM = sys.platform == "win32" and os.environ.get("HIGHLIGHT_WIN_WARM") == "1"
 if _WIN_WARM:
-    from .agent import motion
+    from .preprocessing import motion
     motion.configure_ui_threads()
 _LOCAL_CHOICES = (WEMM,) if SCENE_LAB or _NATIVE_DESKTOP else LOCAL_MODELS
 _SCENE_CLOUD = "云端"

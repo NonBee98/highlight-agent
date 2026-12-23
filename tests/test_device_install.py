@@ -71,7 +71,7 @@ class DeviceInstall(unittest.TestCase):
         return paths._wemm_at(home)
 
     def test_default_local_check_and_settings_button(self):
-        from highlight_agent import weight_ui
+        from highlight_agent.frontend import weight_ui
         import gradio as gr
         with patch.object(boot, 'needs_worker_python', lambda: False), patch.object(boot, 'install_ai') as install:
             setup.start()

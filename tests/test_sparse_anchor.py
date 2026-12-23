@@ -4,8 +4,8 @@ from threading import Event
 import unittest
 from unittest.mock import patch
 
-from highlight_agent.agent import scene_anchor as anchor
-from highlight_agent.agent.scene_highlight import _Session
+from highlight_agent.advanced import scene_anchor as anchor
+from highlight_agent.advanced.scene_highlight import _Session
 
 
 def full_result(ids, table):

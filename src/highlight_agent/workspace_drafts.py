@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 
 from .agent import project_store
 from .agent.project_state import pack
-from .timeline_state import _active, _cur_task
+from .frontend.timeline_state import _active, _cur_task
 from .workspace_store import TTL, Tree
 
 

@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from highlight_agent.agent import shot_features
+from highlight_agent.preprocessing import shot_features
 
 
 class OnnxPathTest(unittest.TestCase):

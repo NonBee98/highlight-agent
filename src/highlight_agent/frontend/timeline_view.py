@@ -5,7 +5,7 @@ import re
 import time
 import gradio as gr
 from . import frame_tools
-from .agent import tools as T
+from ..agent import tools as T
 from .timeline_state import _active, _cur_task, _local_stamp, _scene_basis, _selection
 
 

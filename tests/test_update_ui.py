@@ -3,7 +3,7 @@ import shutil
 import subprocess
 import unittest
 
-from highlight_agent.update_ui import UPDATE_JS
+from highlight_agent.frontend.update_ui import UPDATE_JS
 
 
 @unittest.skipUnless(shutil.which('node'), 'requires Node.js')

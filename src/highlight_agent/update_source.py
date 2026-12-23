@@ -125,7 +125,9 @@ def check_project(release):
             and project['license'] == 'LicenseRef-MITNC-1.0'
             and project['license-files'] == ['LICENSE', 'THIRD_PARTY_NOTICES.txt']
             and not {'dependencies', 'entry-points', 'gui-scripts', 'optional-dependencies'} & project.keys()
-            and tools['packages'] == ['highlight_agent', 'highlight_agent.agent']
+            and tools['packages'] == ['highlight_agent', 'highlight_agent.agent',
+                                          'highlight_agent.frontend', 'highlight_agent.preprocessing',
+                                          'highlight_agent.advanced']
             and tools['package-dir'] == {'': 'src'} and tools['include-package-data'] is False
             and tools['package-data'] == {'highlight_agent': ['assets/icons/*.svg', 'assets/mobile_graph.bin',
                                                                'agent/cpubone_nano.onnx', 'requirements-wemm.txt']}
@@ -173,7 +175,7 @@ def _files(release):
             continue
         require(entry['mode'] in ('100644', '100755') and entry['type'] == 'blob')
         if name.startswith(PACKAGE):
-            require(re.fullmatch(r'(?:(?:agent/)?[A-Za-z_]\w*\.py|agent/cpubone_nano\.onnx|'
+            require(re.fullmatch(r'(?:(?:(?:agent|frontend|preprocessing|advanced)/)?[A-Za-z_]\w*\.py|agent/cpubone_nano\.onnx|'
                                  r'assets/icons/[a-z0-9-]+\.svg|assets/mobile_graph\.bin|requirements-wemm\.txt)',
                                  name[len(PACKAGE):]), '新版资源布局不兼容，请使用完整安装命令更新。')
         elif name not in METADATA:

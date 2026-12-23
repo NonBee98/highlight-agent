@@ -13,7 +13,8 @@ import zipfile
 import av
 import numpy as np
 
-from highlight_agent.agent import scene_backend, scene_highlight, scene_pairs, wemm_batch
+from highlight_agent.advanced import scene_backend, scene_highlight, scene_pairs
+from highlight_agent.agent import wemm_batch
 from highlight_agent.agent import wemm_inputs as inputs, wemm_worker as worker
 
 

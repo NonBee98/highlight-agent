@@ -107,7 +107,7 @@ class _MotionStream:
     """只消费已通过白名单检查的显示帧。按播放时钟取样，光流使用实际 PTS。"""
 
     def __init__(self, sar):
-        from . import motion
+        from ..preprocessing import motion
         self.motion = motion
         self.cfg = motion.Settings(analysis_fps=5., long_edge=320)
         self.sar = sar
@@ -202,7 +202,7 @@ def _proposals(windows):
 
 
 def _auto_sheets(windows, views, samples, check, audit):
-    from .event_focus import focus_windows
+    from ..advanced.event_focus import focus_windows
 
     check()
     signals = focus_windows(windows, samples)

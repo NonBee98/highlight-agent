@@ -12,8 +12,8 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
 from .agent import project_store as store
-from .editor_sessions import _local_editor
-from .timeline_state import _cur_task, _local_stamp
+from .frontend.editor_sessions import _local_editor
+from .frontend.timeline_state import _cur_task, _local_stamp
 
 
 class PageCache(os.PathLike):

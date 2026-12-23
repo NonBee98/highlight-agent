@@ -31,7 +31,7 @@ class JobCancellation(unittest.TestCase):
         enter(patch.object(acceleration, 'inventory', side_effect=AssertionError('禁止探测设备')))
         enter(patch.object(acceleration, '_default', 'cpu'))
         enter(patch('highlight_agent.agent.device_ui.panel', return_value=(None,) * 3))
-        enter(patch('highlight_agent.weight_ui.panel'))
+        enter(patch('highlight_agent.frontend.weight_ui.panel'))
         enter(patch('gradio.mount_gradio_app'))
         enter(patch('gradio.queueing.safe_get_lock', asyncio.Lock))
         enter(patch('gradio.utils.safe_get_lock', asyncio.Lock))
@@ -46,8 +46,8 @@ class JobCancellation(unittest.TestCase):
     def setUp(self):
         from highlight_agent import model_fetch
         ui, enter = self.ui, self.enterContext
-        self.prep = import_module('highlight_agent.agent.preprocess')
-        scene_backend = import_module('highlight_agent.agent.scene_backend')
+        self.prep = import_module('highlight_agent.preprocessing.preprocess')
+        scene_backend = import_module('highlight_agent.advanced.scene_backend')
         self.root = Path(enter(tempfile.TemporaryDirectory()))
         enter(patch.object(ui, 'RUNS_DIR', str(self.root)))
         enter(patch.object(ui, '_warm_enabled', return_value=False))
@@ -374,7 +374,7 @@ class JobCancellation(unittest.TestCase):
                     physical=dict(blur='低', motion='低', shake='低'))
         def answer(video, clips, *, on_verified, seams, **options):
             from unittest.mock import Mock
-            from highlight_agent.agent import scene_anchor as anchor
+            from highlight_agent.advanced import scene_anchor as anchor
             anchors, _ = anchor.compare_groups(Mock(), Mock(), [(1, [1])], Mock(), 0,
                                                 targets={1: '目标'}, facts={1: '观察'})
             grades = {'完整性': '良好', '综合': '良好'}
@@ -452,7 +452,7 @@ class JobCancellation(unittest.TestCase):
         self.assertFalse(ui._TASK_JOBS)
 
     def test_macos_smart_handoff_and_viclip_are_device_and_strategy_scoped(self):
-        from highlight_agent import prep_actions
+        from highlight_agent.preprocessing import prep_actions
         from highlight_agent.agent.wemm_windows_pool import pool
         order = []
 

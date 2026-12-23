@@ -6,9 +6,9 @@ import shutil
 import subprocess
 import unittest
 
-from highlight_agent.desktop_layout import DESKTOP_CSS
-from highlight_agent.nle_assets import NLE_CSS, NLE_JS
-from highlight_agent.workspace_split import SPLIT_CSS, SPLIT_JS
+from highlight_agent.frontend.desktop_layout import DESKTOP_CSS
+from highlight_agent.frontend.nle_assets import NLE_CSS, NLE_JS
+from highlight_agent.frontend.workspace_split import SPLIT_CSS, SPLIT_JS
 
 if __package__:
     from .test_ui_scale import _DOM

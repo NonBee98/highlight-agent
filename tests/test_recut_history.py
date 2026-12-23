@@ -9,14 +9,15 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from highlight_agent import timeline_state as tl
+from highlight_agent.frontend import timeline_state as tl
 from highlight_agent.agent import project_state as project
 
 
 @unittest.skipUnless(importlib.util.find_spec('gradio'), 'requires editor')
 class RecutHistory(unittest.TestCase):
     def setUp(self):
-        from highlight_agent import prep_actions, timeline_updates
+        from highlight_agent.preprocessing import prep_actions
+        from highlight_agent.frontend import timeline_updates
         self.prep = prep_actions
         self.sync = timeline_updates.on_tl_sync
         tmp = TemporaryDirectory()
@@ -100,7 +101,7 @@ class RecutHistory(unittest.TestCase):
 
     def test_preprocessing_from_source_creates_a_track_and_leaves_the_original_intact(self):
         from functools import partial
-        from highlight_agent import source_actions
+        from highlight_agent.frontend import source_actions
         self.ui._edl_undo_msg = partial(tl._edl_undo_msg, self.ui)
         self.ui.track_sel = 'track_sel'
         self.task['active_track'] = 'source'
@@ -199,7 +200,7 @@ class RecutHistory(unittest.TestCase):
         self.assertEqual(len(doc['view']['mem']['task1|t1']['undo']), 1)
 
     def test_cold_structural_replay_does_not_reapply_another_tracks_old_timebase(self):
-        from highlight_agent import source_actions
+        from highlight_agent.frontend import source_actions
         before = self.task
         with_second = dict(before)
         track = tl._new_edit_track(with_second, [dict(start=8., end=9.)])
@@ -245,7 +246,7 @@ class RecutHistory(unittest.TestCase):
                 project.unpack(doc, media, lambda _: 'task2')
 
     def test_disk_project_restores_media_and_both_directions_without_analysis_credentials(self):
-        from highlight_agent import project_actions, source_actions
+        from highlight_agent.frontend import project_actions, source_actions
         from highlight_agent.agent import project_store
         first = self.prepare('long', short=False)
         second = self.prepare('short')
@@ -283,7 +284,8 @@ class RecutHistory(unittest.TestCase):
 
     def commit_summary(self, rows, summary, overwrite=True, current=True):
         from functools import partial
-        from highlight_agent import scene_actions, timeline_updates, timeline_view
+        from highlight_agent.advanced import scene_actions
+        from highlight_agent.frontend import timeline_updates, timeline_view
         ui = self.ui
         ui._task_tabs_html = lambda state: ''
         ui._tl_update = partial(timeline_updates._tl_update, ui)
@@ -292,7 +294,7 @@ class RecutHistory(unittest.TestCase):
         ui._selected_info = partial(timeline_view._selected_info, ui)
         ui._clip_info_html = lambda clip, *args, **kwargs: clip['description']
         prepared = self.task['_scene_prep']
-        from highlight_agent.agent.scene_anchor import fingerprint
+        from highlight_agent.advanced.scene_anchor import fingerprint
         result = dict(summary=summary, scenes=[{}], edl=rows,
                       reviews=[dict(idx=c['idx']) for c in prepared['clips']])
         value = result, rows, str(self.home), prepared
@@ -307,7 +309,7 @@ class RecutHistory(unittest.TestCase):
         return update
 
     def test_original_summary_new_track_selection_and_source_replacement(self):
-        from highlight_agent import source_actions, timeline_updates
+        from highlight_agent.frontend import source_actions, timeline_updates
         self.prepare('short')
         rows = [dict(start=0., end=2., description='切片内容')]
         summary = '船驶过湖面 & <b>回航</b>'
@@ -331,7 +333,7 @@ class RecutHistory(unittest.TestCase):
             self.assertNotIn(key, self.task)
 
     def test_empty_edl_preserves_edit_and_stacks_but_stale_summary_is_ignored(self):
-        from highlight_agent import timeline_view
+        from highlight_agent.frontend import timeline_view
         step = self.prepare('short')
         tl._set_selection(tl._active(self.task), {})
         self.assertNotIn('tl_state', self.commit_summary([], '已过期', current=False))
@@ -350,7 +352,7 @@ class RecutHistory(unittest.TestCase):
         self.assertEqual(saved['tasks'][0]['global_description'], '平静的湖面')
 
     def test_overwrite_summary_is_not_shared_with_source(self):
-        from highlight_agent import source_actions
+        from highlight_agent.frontend import source_actions
         self.prepare('short')
         update = self.commit_summary([dict(start=0., end=2., description='回航')], '小船绕岛')
         self.state = update['tl_state']

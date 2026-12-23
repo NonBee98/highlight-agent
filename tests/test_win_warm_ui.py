@@ -25,7 +25,8 @@ class WindowsWarmUI(unittest.TestCase):
                          HF_HUB_OFFLINE='1', HIGHLIGHT_SCENE_LAB='1', HIGHLIGHT_WIN_WARM='1'))
         import gradio as gr
         import uvicorn
-        from highlight_agent.agent import acceleration, config, device_ui, motion, wemm_runtime, wemm_windows_pool
+        from highlight_agent.agent import acceleration, config, device_ui, wemm_runtime, wemm_windows_pool
+        from highlight_agent.preprocessing import motion
         cls.rt = wemm_runtime
         cls.wp = wemm_windows_pool
         cls.motion = motion
@@ -57,7 +58,7 @@ class WindowsWarmUI(unittest.TestCase):
         return module
 
     def setUp(self):
-        from highlight_agent.agent import scene_backend
+        from highlight_agent.advanced import scene_backend
         enter, ui = self.enterContext, self.ui
         self.root = Path(enter(tempfile.TemporaryDirectory()))
         self.video = str(self.root / 'upload.mp4')
@@ -72,7 +73,7 @@ class WindowsWarmUI(unittest.TestCase):
         self.session = enter(patch.object(self.rt, 'warm_session', return_value=None))
         self.cold = enter(patch.object(self.rt, 'WeMMRuntime'))
         self.analyze = enter(patch.object(scene_backend, 'analyze', wraps=scene_backend.analyze))
-        self.engine = enter(patch('highlight_agent.agent.scene_highlight.run_scene', return_value=dict(edl=[], warnings=[])))
+        self.engine = enter(patch('highlight_agent.advanced.scene_highlight.run_scene', return_value=dict(edl=[], warnings=[])))
         enter(patch.object(ui.scene_ui, 'checked_edl', return_value=[]))
         self.threads = enter(patch('cv2.setNumThreads'))
         uuid = 'GPU-12345678-0000-0000-0000-000000000001'
@@ -522,7 +523,8 @@ class WindowsWarmUI(unittest.TestCase):
 
     def test_viclip_handoff_failure_has_priority_over_deadline(self):
         import numpy as np
-        from highlight_agent.agent import acceleration as accel, preprocess as prep, shot_features, viclip_runtime as vi
+        from highlight_agent.agent import acceleration as accel, viclip_runtime as vi
+        from highlight_agent.preprocessing import preprocess as prep, shot_features
 
         other = accel.Device('second', 'second', 'cuda', 1, 'GPU-12345678-0000-0000-0000-000000000002')
         clips = [dict(idx=i + 1, start=i, end=i + 1) for i in range(2)]
@@ -598,7 +600,8 @@ class WindowsWarmUI(unittest.TestCase):
     def test_viclip_only_yields_gpu_at_actual_use_and_measures_final_clips(self):
         import av
         import numpy as np
-        from highlight_agent.agent import preprocess as prep, shot_features, viclip_runtime
+        from highlight_agent.preprocessing import preprocess as prep, shot_features
+        from highlight_agent.agent import viclip_runtime
         ui, order = self.ui, []
         self.enterContext(patch.object(self.wp.pool, 'discard', self.discard))
         self.discard.side_effect = lambda: order.append('discard')

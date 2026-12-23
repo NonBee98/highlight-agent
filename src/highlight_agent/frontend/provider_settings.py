@@ -1,7 +1,7 @@
 import os
 import threading
 import gradio as gr
-from .agent import config
+from ..agent import config
 from .editor_sessions import _local_editor, _model_session
 
 
@@ -68,7 +68,7 @@ def _discard_page_keys(ui, request: gr.Request):
 
 
 def _page_api_key(ui, provider, request):
-    from .agent.clip_assessment import _provider_key
+    from ..advanced.clip_assessment import _provider_key
 
     if not isinstance(provider, str) or provider not in ui.PROVIDER_LABELS:
         return ''
@@ -129,7 +129,7 @@ def fetch_models(ui, label, route, shown, request: gr.Request):
     models = []
     try:
         import httpx
-        from .agent.clip_assessment import _cloud_settings, _valid_cloud_model
+        from ..advanced.clip_assessment import _cloud_settings, _valid_cloud_model
 
         url, key = _cloud_settings(pkey, p['model'], api_key=ui._page_api_key(pkey, request))
         with httpx.Client(trust_env=False, follow_redirects=False, timeout=10.) as client:
@@ -152,7 +152,7 @@ def fetch_models(ui, label, route, shown, request: gr.Request):
 def select_model(ui, model_name, provider_label, route="d", shown=True):
     if not ui._cloud_route(route, shown):
         return {"log": gr.skip()}
-    from .agent.clip_assessment import _valid_cloud_model
+    from ..advanced.clip_assessment import _valid_cloud_model
 
     pkey = ui.PROVIDER_KEYS.get(provider_label)
     if not pkey or not _valid_cloud_model(model_name):

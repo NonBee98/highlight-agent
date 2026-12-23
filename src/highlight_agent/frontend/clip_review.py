@@ -4,14 +4,15 @@ import math
 import queue
 import re
 import gradio as gr
-from .agent import acceleration as accel, device_ui, shot_tags as ST
-from .agent.local_models import WEMM
-from .agent.tools import DIMENSIONS
+from ..agent import acceleration as accel, device_ui
+from ..advanced import shot_tags as ST
+from ..agent.local_models import WEMM
+from ..agent.tools import DIMENSIONS
 from .clip_details import _clip_tags, _score_total, _tag_choices, _with_custom_tags
-from .clip_notes import _merged_desc, _with_physical
+from ..clip_notes import _merged_desc, _with_physical
 from .editor_sessions import _local_editor, _model_session
-from .job_cancellation import finish_workers, start_worker
-from .processing_jobs import _bind_models, _cancel_drained, _job_log, _model_update
+from ..job_cancellation import finish_workers, start_worker
+from ..processing_jobs import _bind_models, _cancel_drained, _job_log, _model_update
 from .timeline_state import (
     _active,
     _cur_task,
@@ -96,7 +97,7 @@ def _assessed_clip(ui, clip, result):
 def _assess_worker(ui, messages, video, clip, options, cancel):
     # 仅后端明确标为安全的错误可见；不记录异常原文、请求或模型输出。
     try:
-        from .agent.clip_assessment import AssessmentError, assess_clip
+        from ..advanced.clip_assessment import AssessmentError, assess_clip
         try:
             if options.get("mode") == "local":
                 device_ui.check_device(cancel, model=True)

@@ -161,7 +161,7 @@ class VisionProtocol(unittest.TestCase):
         self.launch.assert_not_called()
 
     def test_real_model_device_route_and_adjacent_merge(self):
-        from highlight_agent.agent import preprocess as prep, shot_features
+        from highlight_agent.preprocessing import preprocess as prep, shot_features
 
         def render(*args):
             Path(args[-1]).write_bytes(bytes(prep._RAW_FRAME_BYTES))

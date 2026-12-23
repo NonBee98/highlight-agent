@@ -4,11 +4,11 @@ import math
 import os
 import uuid
 import gradio as gr
-from .agent import config, device_ui
-from .agent.local_models import WEMM
+from ..agent import config, device_ui
+from ..agent.local_models import WEMM
 from .editor_sessions import _local_editor
 from .nle_shortcuts import restore_shortcuts
-from .prep_defaults import (
+from ..preprocessing.prep_defaults import (
     MERGE_THRESHOLDS,
     _MERGE_LABELS,
     _PREP_CHECKS,
@@ -104,7 +104,7 @@ def _select_prep_target(ui, value):
 
 def migrate_settings(runs, destination):
     """One-way, no-clobber copy. Never alter old runs or follow links into other folders."""
-    from .agent import project_store as store
+    from ..agent import project_store as store
     name = os.path.basename(destination)
     try:
         with store._directory(os.path.dirname(destination), 'write') as root:
@@ -125,7 +125,7 @@ def migrate_settings(runs, destination):
 def _read_settings(ui):
     """仅文件不存在表示首次使用；损坏或暂时不可读的文件不能当空配置覆盖。"""
     try:
-        from .agent import project_store as store
+        from ..agent import project_store as store
         parent, name = os.path.split(ui._SETTINGS_FILE)
         with store._directory(parent) as root, store._reader(root, name, links=1) as (stream, size):
             if size > 1024 * 1024:
@@ -195,7 +195,7 @@ def _save_wemm_batch(ui, value):
 def _model_proxy_panel(ui, app):
     if not ui._NATIVE_DESKTOP or config.PORTABLE:
         return
-    from . import model_fetch, runtime_setup, weight_manager
+    from .. import model_fetch, runtime_setup, weight_manager
 
     key = 'model_system_proxy'
     enabled = ui._load_settings().get(key) is True

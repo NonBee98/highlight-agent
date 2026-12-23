@@ -12,7 +12,8 @@ from unittest.mock import patch
 
 class CloseAfterSwitch(unittest.TestCase):
     def setUp(self):
-        from highlight_agent import workspace_sessions, timeline_state
+        from highlight_agent import workspace_sessions
+        from highlight_agent.frontend import timeline_state
         from highlight_agent.agent import project_state
 
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -47,7 +48,7 @@ class CloseAfterSwitch(unittest.TestCase):
             return page
 
     def baseline(self, n=1):
-        from highlight_agent.project_actions import _save_project_or_export
+        from highlight_agent.frontend.project_actions import _save_project_or_export
         cmd = dict(self.command(n), action='save', task_id='task1', track_id='t2')
         with self.pages.using(self.page.session, self.page.state):
             result = _save_project_or_export(self.ui, cmd, self.live, {}, str(self.home),

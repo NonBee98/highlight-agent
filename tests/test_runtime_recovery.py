@@ -303,7 +303,7 @@ class Recovery(unittest.TestCase):
     @unittest.skipUnless(sys.platform == 'win32', 'Windows native UI')
     def test_local_panel_explains_recovery_without_starting_installer(self):
         import gradio as gr
-        from highlight_agent import weight_ui
+        from highlight_agent.frontend import weight_ui
         self.files(self.home)
         for state, word in [('legacy', '旧版'), ('existing', '校验标记'), ('incomplete', '未完成')]:
             if state == 'existing':

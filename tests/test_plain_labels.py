@@ -32,7 +32,7 @@ class PlainLabels(unittest.TestCase):
         enter(patch('gradio.queueing.safe_get_lock', asyncio.Lock))
         enter(patch('gradio.utils.safe_get_lock', asyncio.Lock))
         enter(patch('gradio.utils.safe_get_stop_event', asyncio.Event))
-        enter(patch('highlight_agent.weight_ui.panel'))
+        enter(patch('highlight_agent.frontend.weight_ui.panel'))
         spec = util.spec_from_file_location('highlight_agent._labels_test', util.find_spec('highlight_agent.app').origin)
         cls.ui = util.module_from_spec(spec)
         enter(patch.dict(sys.modules, {spec.name: cls.ui}))
@@ -252,7 +252,7 @@ class PlainLabels(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('node'), 'requires Node.js')
     def test_export_dialog_and_actual_tooltips(self):
-        from highlight_agent.project_ui import PROJECT_JS
+        from highlight_agent.frontend.project_ui import PROJECT_JS
         ui = self.ui
         self.assertIn("data-act='add' title='在播放头添加切片'", ui._tl_toolbar())
         self.assertIn("data-act='del' title='删除所选切片'", ui._tl_toolbar())

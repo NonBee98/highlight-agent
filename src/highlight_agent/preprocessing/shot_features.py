@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 
 # CPUBone-Nano 的末层空间均值，不经过分类头。L2 归一化在推理后完成。
-_MODEL = Path(__file__).with_name('cpubone_nano.onnx')
+_MODEL = Path(__file__).resolve().parents[1] / 'agent' / 'cpubone_nano.onnx'
 _MAX_MODEL_BYTES = 9 * 1024 * 1024
 _SHA = '83924c46bffb1a9a3b4061c42cf60392eda7a8c6d8f60d35fbc25e4f0c7025ac'
 _DIM = 192

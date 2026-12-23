@@ -28,7 +28,7 @@ def _check_bundled(cancel=None):
     """Both routes use the same bundled CPU model. Never fetch the old backbone."""
     import hashlib
     from pathlib import Path
-    from .agent import shot_features as sf
+    from .preprocessing import shot_features as sf
     path = Path(__file__).parent / 'agent' / 'cpubone_nano.onnx'
     if cancel is not None:
         wm._check(cancel)

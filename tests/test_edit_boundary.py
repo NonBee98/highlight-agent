@@ -5,9 +5,9 @@ import json
 from types import SimpleNamespace
 import unittest
 
-from highlight_agent import timeline_state as state, timeline_updates as updates
-from highlight_agent.editor_events import _timeline_write
-from highlight_agent.timeline_view import _render_task
+from highlight_agent.frontend import timeline_state as state, timeline_updates as updates
+from highlight_agent.frontend.editor_events import _timeline_write
+from highlight_agent.frontend.timeline_view import _render_task
 
 
 class EditBoundary(unittest.TestCase):

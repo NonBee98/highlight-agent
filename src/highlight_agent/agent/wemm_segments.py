@@ -231,7 +231,7 @@ def _extend_motion_core(c, ids, core, peak):
 
 def _focus_story(c, story, starts):
     """只从模型已选的同一事件收边；没有可靠运动核心或有原话时保留原计划。"""
-    from .event_focus import focus_windows
+    from ..advanced.event_focus import focus_windows
 
     usable, strength = c['usable'], c['intensity']
     groups = []

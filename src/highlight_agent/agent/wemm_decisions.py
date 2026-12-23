@@ -4,7 +4,7 @@ from itertools import pairwise
 import re
 import unicodedata
 
-from . import shot_tags as ST
+from ..advanced import shot_tags as ST
 from . import tools as T
 
 _PARTS = ('beginning', 'process', 'ending')

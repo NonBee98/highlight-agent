@@ -2,7 +2,7 @@
 from unittest import TestCase
 from unittest.mock import Mock
 
-from highlight_agent.agent import scene_anchor as rank
+from highlight_agent.advanced import scene_anchor as rank
 
 
 class RankContext(TestCase):

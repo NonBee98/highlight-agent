@@ -78,7 +78,7 @@ class Bootstrap(unittest.TestCase):
     @unittest.skipUnless(sys.platform == 'linux' and importlib.util.find_spec('gradio'), 'editor GUI')
     def test_gui_requires_local_click_and_preserves_weight_cancel(self):
         import gradio as gr
-        from highlight_agent import weight_ui as ui
+        from highlight_agent.frontend import weight_ui as ui
         self.enterContext(patch.object(boot, 'needs_worker_python', lambda: False))
         with gr.Blocks(analytics_enabled=False) as panel:
             ui.panel(lambda request: request.local)
@@ -116,7 +116,7 @@ class Bootstrap(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == 'linux' and importlib.util.find_spec('gradio'), 'editor GUI')
     def test_transnet_probe_and_worker_command(self):
-        from highlight_agent.agent import preprocess
+        from highlight_agent.preprocessing import preprocess
         root = self.home / '.venv-transnet'
         self.home.mkdir(mode=0o700)
         env = boot._env(self.root, True)

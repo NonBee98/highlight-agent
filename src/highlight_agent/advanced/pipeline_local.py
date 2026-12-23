@@ -10,10 +10,10 @@ import time
 from typing import ClassVar
 from uuid import uuid4
 
-from . import local_visual as visual
-from .config import RUNS_DIR
-from .local_models import INTERNVL, QWEN
-from .memory import save_params
+from ..agent import local_visual as visual
+from ..agent.config import RUNS_DIR
+from ..agent.local_models import INTERNVL, QWEN
+from ..agent.memory import save_params
 from .pipeline_wemm import WeMMAgent, _MEMORY_ERROR, _black_intervals, _probe, _segments
 
 
@@ -57,9 +57,9 @@ class LocalVisualAgent(WeMMAgent):
 
     def _score(self, pairs):
         if self.model == QWEN:
-            from .qwen_runtime import score_pairs
+            from ..agent.qwen_runtime import score_pairs
         elif self.model == INTERNVL:
-            from .internvl_runtime import score_pairs
+            from ..agent.internvl_runtime import score_pairs
         else:
             raise ValueError('不支持的本地模型')
         self._check()

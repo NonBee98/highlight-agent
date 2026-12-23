@@ -16,8 +16,10 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from highlight_agent import bootstrap, entrypoints, highlight_cli as cli, model_fetch, runtime_setup
-from highlight_agent.agent import acceleration as accel, config, model_devices, preprocess as prep
-from highlight_agent.agent import shot_features, track_video, viclip_runtime
+from highlight_agent.agent import acceleration as accel, config, model_devices
+from highlight_agent.preprocessing import preprocess as prep
+from highlight_agent.preprocessing import shot_features
+from highlight_agent.agent import track_video, viclip_runtime
 
 
 class Isolated(unittest.TestCase):
@@ -54,7 +56,7 @@ class EditorDefaults(Isolated):
         enter(patch.object(bootstrap, 'transnet_python', return_value=Path(sys.executable)))
         self.backend = enter(patch.object(prep, 'preprocess_video', side_effect=InterruptedError))
         enter(patch('highlight_agent.agent.wemm_runtime.discard_wemm'))
-        enter(patch('highlight_agent.weight_ui.panel'))
+        enter(patch('highlight_agent.frontend.weight_ui.panel'))
         enter(patch('gradio.mount_gradio_app'))
         self.server = enter(patch('uvicorn.run'))
         self.settings = self.root / '.ui_settings.json'

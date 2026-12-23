@@ -13,7 +13,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from highlight_agent import highlight_cli as cli
-from highlight_agent.agent import acceleration as accel, config, device_ui, motion, preprocess as prep
+from highlight_agent.agent import acceleration as accel, config, device_ui
+from highlight_agent.preprocessing import motion, preprocess as prep
 from highlight_agent.agent import project_state, track_video
 
 

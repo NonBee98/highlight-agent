@@ -24,7 +24,7 @@ class CloudBinding(unittest.TestCase):
         from highlight_agent.agent import config
         enter(patch.object(config, 'RUNS_DIR', home))
         enter(patch('highlight_agent.agent.device_ui.panel', return_value=(None,) * 3))
-        enter(patch('highlight_agent.weight_ui.panel'))
+        enter(patch('highlight_agent.frontend.weight_ui.panel'))
         enter(patch('gradio.mount_gradio_app'))
         enter(patch('gradio.queueing.safe_get_lock', asyncio.Lock))
         enter(patch('gradio.utils.safe_get_lock', asyncio.Lock))
@@ -38,7 +38,7 @@ class CloudBinding(unittest.TestCase):
 
     def setUp(self):
         import httpx
-        from highlight_agent.agent import scene_backend, scene_highlight
+        from highlight_agent.advanced import scene_backend, scene_highlight
         ui, enter = self.ui, self.enterContext
         self.root = Path(enter(tempfile.TemporaryDirectory()))
         self.request = ui.gr.Request(client={'host': '127.0.0.1'}, session_hash='page',
@@ -212,7 +212,7 @@ class CloudBinding(unittest.TestCase):
         return stream
 
     def test_assessment_freezes_page_preset_and_absence_before_first_yield(self):
-        ca = import_module('highlight_agent.agent.clip_assessment')
+        ca = import_module('highlight_agent.advanced.clip_assessment')
         ui = self.ui
         media = self.enterContext(patch.object(ca, '_media', return_value=(b'image', 'prompt')))
         cloud = self.enterContext(patch.object(ca, '_cloud', side_effect=ca.AssessmentError('offline-stop')))
@@ -246,7 +246,7 @@ class CloudBinding(unittest.TestCase):
         self.check_calls('kimi', 'page-default', 'dummy-A')
 
     def test_missing_or_invalid_selection_never_falls_back(self):
-        clip_assessment = import_module('highlight_agent.agent.clip_assessment')
+        clip_assessment = import_module('highlight_agent.advanced.clip_assessment')
         with self.assertRaisesRegex(clip_assessment.AssessmentError, '通用 → 右键切片评估'):
             clip_assessment._cloud_settings('kimi', 'model')
         self.ui._submit_assess_key('dummy-other', 'kimi', 'cloud', 'kimi', self.other)

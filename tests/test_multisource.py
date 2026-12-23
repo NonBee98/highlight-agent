@@ -18,7 +18,7 @@ from highlight_agent.agent import project_state, project_store
 @unittest.skipUnless(shutil.which('node') and util.find_spec('gradio'), 'requires node and gradio for event order')
 class LeaveEditor(unittest.TestCase):
     def test_cancel_leave_keeps_gradio_streams_open_for_tasks_and_uploads(self):
-        from highlight_agent.project_ui import PROJECT_JS
+        from highlight_agent.frontend.project_ui import PROJECT_JS
         from highlight_agent.workspace_sessions import EARLY_LEAVE
         early = EARLY_LEAVE.decode().removeprefix('<script>').removesuffix('</script>')
         listeners = PROJECT_JS.split('function noteFile', 1)[0]
@@ -88,7 +88,7 @@ class MultiSource(unittest.TestCase):
         enter(patch('gradio.utils.safe_get_lock', asyncio.Lock))
         enter(patch('gradio.utils.safe_get_stop_event', asyncio.Event))
         enter(patch('highlight_agent.agent.device_ui.panel', return_value=(None,) * 3))
-        enter(patch('highlight_agent.weight_ui.panel'))
+        enter(patch('highlight_agent.frontend.weight_ui.panel'))
         spec = util.spec_from_file_location('highlight_agent._multi_test', util.find_spec('highlight_agent.app').origin)
         cls.ui = util.module_from_spec(spec)
         sys.modules[spec.name] = cls.ui
@@ -373,9 +373,9 @@ class MultiSource(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('node'), 'requires node for browser callbacks')
     def test_browser_rejects_stale_upload_and_same_name_wrong_preview(self):
-        from highlight_agent.nle_files import FILES_JS
-        from highlight_agent.clip_gallery import GALLERY_JS
-        from highlight_agent.nle_assets import NLE_JS
+        from highlight_agent.frontend.nle_files import FILES_JS
+        from highlight_agent.frontend.clip_gallery import GALLERY_JS
+        from highlight_agent.frontend.nle_assets import NLE_JS
         handlers = """
         const assert = require('node:assert/strict'), window = {NLE:{}};
         let current = '', choose;

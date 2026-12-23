@@ -14,8 +14,10 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from highlight_agent import highlight_cli as cli
-from highlight_agent.agent import acceleration as accel, config, motion, preprocess as prep
-from highlight_agent.agent import shot_features, track_video, viclip_runtime
+from highlight_agent.agent import acceleration as accel, config
+from highlight_agent.preprocessing import motion, preprocess as prep
+from highlight_agent.preprocessing import shot_features
+from highlight_agent.agent import track_video, viclip_runtime
 
 
 def _clips(*edges):
@@ -45,7 +47,7 @@ class TargetPreprocessTest(unittest.TestCase):
         self.mobile = enter(patch.object(shot_features, 'extract', return_value=self.rows))
         self.centers = np.eye(3, 512, dtype=np.float32)
         self.viclip = enter(patch.object(viclip_runtime, 'extract_centers', return_value=self.centers))
-        module = ModuleType('highlight_agent.agent.target_merge')
+        module = ModuleType('highlight_agent.preprocessing.target_merge')
         self.merge = module.merge_to_target = Mock(return_value=_clips(0, 4, 6))
         enter(patch.dict(sys.modules, {module.__name__: module}))
 

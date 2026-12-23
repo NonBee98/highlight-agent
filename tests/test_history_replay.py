@@ -7,14 +7,14 @@ import time
 from types import SimpleNamespace
 import unittest
 
-from highlight_agent import timeline_state as timeline
+from highlight_agent.frontend import timeline_state as timeline
 from highlight_agent.agent import project_state as projects
 
 
 @unittest.skipUnless(importlib.util.find_spec('gradio'), 'requires editor')
 class HistoryReplay(unittest.TestCase):
     def setUp(self):
-        from highlight_agent import frame_actions, source_actions
+        from highlight_agent.frontend import frame_actions, source_actions
         self.ui = SimpleNamespace(time=time, _busy=lambda _: False, _btns_upd=lambda _: {},
                                   _selected_info=lambda _: {}, _render_task=lambda *_: ('timeline', None))
         for fn in (timeline._edit_state, timeline._tracks_undo_msg, source_actions.on_add_track,
@@ -129,7 +129,7 @@ class HistoryReplay(unittest.TestCase):
         self.assertEqual(self.task['kept_pts'], self.pts)
 
     def test_manual_keyframes_are_track_local_before_first_preprocessing(self):
-        from highlight_agent import timeline_updates
+        from highlight_agent.frontend import timeline_updates
         self.ui.SCENE_LAB = True
         self.ui._snap_edl_to_bounds = partial(timeline._snap_edl_to_bounds, self.ui)
         self.ui.on_add_track(self.state)

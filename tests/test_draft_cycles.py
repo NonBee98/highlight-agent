@@ -83,7 +83,8 @@ class LeaseCycles(unittest.TestCase):
 @unittest.skipUnless(find_spec('gradio'), 'requires editor GUI')
 class DraftCycles(unittest.TestCase):
     def setUp(self):
-        from highlight_agent import job_cancellation, project_actions, timeline_state as ts
+        from highlight_agent import job_cancellation
+        from highlight_agent.frontend import project_actions, timeline_state as ts
         from highlight_agent.agent import config
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(patch.object(config, 'ROOT_DIR', str(self.home)))
@@ -133,14 +134,14 @@ class DraftCycles(unittest.TestCase):
                           selection=None, tabs='', info='')
 
     def send(self, action, **args):
-        from highlight_agent.project_actions import project_action
+        from highlight_agent.frontend.project_actions import project_action
         self.n += 1
         text = json.dumps(dict(n=self.n, action=action, **args))
         result = project_action(self.ui, text, self.live, self.stage, self.request)
         return json.loads(result['project_reply'])
 
     def snapshot(self):
-        from highlight_agent.timeline_state import _active, _cur_task
+        from highlight_agent.frontend.timeline_state import _active, _cur_task
         self.n += 1
         task = _cur_task(self.live)
         cmd = dict(n=self.n, view=self.view, edl=_active(task)['clips'], kf=task['kept_pts'])
@@ -155,7 +156,7 @@ class DraftCycles(unittest.TestCase):
         return result['saved']
 
     def reopen(self, name, **options):
-        from highlight_agent.project_actions import commit_project
+        from highlight_agent.frontend.project_actions import commit_project
         self.live = {}
         result = self.send('recover' if options else 'open', name=name, task_id='', track_id='',
                            edl=[], kf=[], **options)
@@ -167,7 +168,7 @@ class DraftCycles(unittest.TestCase):
         self.live, self.view = updates['tl_state'], result['view']
 
     def test_stale_same_clips_request_does_not_report_or_persist_wrong_track(self):
-        from highlight_agent.timeline_state import _new_edit_track
+        from highlight_agent.frontend.timeline_state import _new_edit_track
         self.snapshot()
         previous = self.draft.tree.snapshots()
         task = self.live['tasks'][0]
@@ -204,7 +205,7 @@ class DraftCycles(unittest.TestCase):
         self.assertFalse(self.draft.valid(ticket))
 
     def test_save_delete_undo_restores_both_stacks_and_redoes_exact_cut(self):
-        from highlight_agent.timeline_updates import on_tl_edit, on_tl_sync
+        from highlight_agent.frontend.timeline_updates import on_tl_edit, on_tl_sync
         self.save()
         cut = dict(task_id='task1', track_id='t1', edl=self.full[1:], kf=[0, 2, 5])
         result = on_tl_edit(self.ui, json.dumps(cut), self.live)

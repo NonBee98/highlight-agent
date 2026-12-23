@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from highlight_agent.agent import scene_backend, scene_highlight
+from highlight_agent.advanced import scene_backend, scene_highlight
 
 
 OBSERVE = ('只看这段画面。开头能看到谁或什么，正在做什么？后面主体的动作或状态怎样变化？'

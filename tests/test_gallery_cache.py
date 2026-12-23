@@ -3,7 +3,7 @@ import shutil
 import subprocess
 import unittest
 
-from highlight_agent.clip_gallery import GALLERY_JS
+from highlight_agent.frontend.clip_gallery import GALLERY_JS
 
 
 _DOM = r'''

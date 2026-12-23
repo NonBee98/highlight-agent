@@ -9,7 +9,7 @@ import threading
 import gradio as gr
 
 from .agent import acceleration as accel
-from .editor_sessions import _model_session
+from .frontend.editor_sessions import _model_session
 from .workspace_sessions import current_page, runs_dir
 
 

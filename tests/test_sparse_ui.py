@@ -22,7 +22,7 @@ class SparseUITest(unittest.TestCase):
         cls.ui = app
 
     def setUp(self):
-        from highlight_agent.agent.scene_anchor import compare_groups
+        from highlight_agent.advanced.scene_anchor import compare_groups
 
         def compare(top, bottom, prompt, phase):
             if phase == 'rank':
@@ -85,8 +85,8 @@ class SparseUITest(unittest.TestCase):
             self.check()
 
     def events(self):
-        from highlight_agent.agent import scene_backend
-        from highlight_agent.timeline_state import Task, Track, _source_track
+        from highlight_agent.advanced import scene_backend
+        from highlight_agent.frontend.timeline_state import Task, Track, _source_track
 
         ui = self.ui
         root = self.enterContext(tempfile.TemporaryDirectory())
@@ -114,7 +114,7 @@ class SparseUITest(unittest.TestCase):
 
         def analyze(*args, **kwargs):
             kwargs['progress'](3, 1, 1, '不采信模型自报对数')
-            from highlight_agent.agent.scene_anchor import receipt_for
+            from highlight_agent.advanced.scene_anchor import receipt_for
             kwargs['on_verified'](receipt_for(self.result, args[1], kwargs['seams']))
             return self.result
 
@@ -141,8 +141,8 @@ class SparseUITest(unittest.TestCase):
         self.assertNotIn('主片比较', events[-1]['log'])
 
     def test_tied_winner_below_completeness_bar_keeps_track(self):
-        from highlight_agent.agent.scene_anchor import compare_groups
-        from highlight_agent.agent.scene_highlight import _anchor_pick
+        from highlight_agent.advanced.scene_anchor import compare_groups
+        from highlight_agent.advanced.scene_highlight import _anchor_pick
 
         session = Mock(warnings=[])
         session.query.return_value = 'A'

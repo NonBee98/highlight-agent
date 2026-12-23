@@ -110,6 +110,8 @@ def install_editor(source, python, env, pip, wheels):
     build.mkdir()
     for pattern in ('pyproject.toml', 'requirements.txt', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.txt',
                     'src/highlight_agent/*.py', 'src/highlight_agent/agent/*.py', 'src/highlight_agent/agent/cpubone_nano.onnx',
+                    'src/highlight_agent/frontend/*.py', 'src/highlight_agent/preprocessing/*.py',
+                    'src/highlight_agent/advanced/*.py',
                     'src/highlight_agent/assets/icons/*.svg', 'src/highlight_agent/assets/mobile_graph.bin',
                     'src/highlight_agent/requirements*.txt', 'requirements-wemm.txt'):
         for src in source.glob(pattern):

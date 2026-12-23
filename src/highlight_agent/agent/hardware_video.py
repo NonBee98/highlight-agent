@@ -172,7 +172,7 @@ def _lease(cancel, *, videotoolbox=False):
         yield None
         return
     import fcntl
-    from .preprocess import _GPU_LOCK, _ROOT
+    from ..preprocessing.preprocess import _GPU_LOCK, _ROOT
 
     # Old native Linux installs have no shared WSL mount. A configured root
     # explicitly opts in to the same lock as the local inference workers.

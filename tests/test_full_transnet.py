@@ -153,7 +153,7 @@ class NativeExtension(unittest.TestCase):
     @unittest.skipUnless(os.name == 'nt', 'Windows native worker')
     def test_windows_cpu_launch(self):
         from highlight_agent import win_media
-        from highlight_agent.agent import preprocess as prep
+        from highlight_agent.preprocessing import preprocess as prep
         tools = self.home / 'media-tools' / f'windows-amd64-{win_media._CACHE_ID}'
         tools.mkdir(parents=True)
         for name in ('ffmpeg.exe', 'ffprobe.exe'):

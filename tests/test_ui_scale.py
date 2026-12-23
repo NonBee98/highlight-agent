@@ -6,8 +6,8 @@ import shutil
 import subprocess
 import unittest
 
-from highlight_agent.nle_assets import NLE_CSS, NLE_JS
-from highlight_agent.ui_scale import _design_css, with_ui_scale
+from highlight_agent.frontend.nle_assets import NLE_CSS, NLE_JS
+from highlight_agent.frontend.ui_scale import _design_css, with_ui_scale
 
 
 class EditorCSS(unittest.TestCase):

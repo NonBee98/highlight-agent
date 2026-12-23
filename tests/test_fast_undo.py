@@ -3,10 +3,10 @@ import shutil
 import subprocess
 import unittest
 
-from highlight_agent.nle_controls import EDITOR_EVENTS_JS, TOOLBAR_JS
-from highlight_agent.nle_menu import MENU_JS
-from highlight_agent.nle_shortcuts import SHORTCUT_JS
-from highlight_agent.nle_state import STATE_JS
+from highlight_agent.frontend.nle_controls import EDITOR_EVENTS_JS, TOOLBAR_JS
+from highlight_agent.frontend.nle_menu import MENU_JS
+from highlight_agent.frontend.nle_shortcuts import SHORTCUT_JS
+from highlight_agent.frontend.nle_state import STATE_JS
 
 
 _DOM = r'''

@@ -1,6 +1,6 @@
 import gradio as gr
 from . import update_ui, weight_ui
-from .agent import config, device_ui
+from ..agent import config, device_ui
 from .clip_gallery import GALLERY_HTML
 from .editor_preferences import (
     _prep_slider,
@@ -10,7 +10,7 @@ from .editor_preferences import (
 )
 from .editor_sessions import _local_editor
 from .nle_shortcuts import shortcut_panel
-from .prep_defaults import _MERGE_ENCODERS, _PREP_CHECKS
+from ..preprocessing.prep_defaults import _MERGE_ENCODERS, _PREP_CHECKS
 from .provider_settings import _key_box
 from .timeline_view import _EMPTY_CLIP_INFO, _timeline_html
 

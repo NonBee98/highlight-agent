@@ -5,10 +5,10 @@ import os
 import re
 import uuid
 from dataclasses import asdict, dataclass, field
-from . import scene_ui
-from .agent import tools as T
-from .agent.tools import DIMENSIONS
-from .clip_notes import _user_note
+from ..advanced import scene_ui
+from ..agent import tools as T
+from ..agent.tools import DIMENSIONS
+from ..clip_notes import _user_note
 
 
 @dataclass
@@ -420,7 +420,7 @@ def _recut_entry(task, token):
 
 
 def _recut_undo_msg(ui, before, after):
-    from .agent.project_state import _MAX_STACK
+    from ..agent.project_state import _MAX_STACK
     owner = before['active_track']
     token = uuid.uuid4().hex
     bank = dict(before.get('_recuts', {}))

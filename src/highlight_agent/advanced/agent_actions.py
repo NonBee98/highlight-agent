@@ -4,13 +4,13 @@ import os
 import queue
 import uuid
 import gradio as gr
-from .workspace_sessions import runs_dir
-from .agent import HighlightAgent, ROUTE_CLASSES, device_ui, tools as T
-from .agent.local_models import LOCAL_MODELS, WEMM
-from .agent.routes import run_route_d
-from .editor_sessions import _local_editor
-from .job_cancellation import BUSY_MESSAGE, finish_workers, start_worker
-from .processing_jobs import _fmt_event, _job_log, _prog_html, _prog_text, _todo_md
+from ..workspace_sessions import runs_dir
+from ..agent import HighlightAgent, ROUTE_CLASSES, device_ui, tools as T
+from ..agent.local_models import LOCAL_MODELS, WEMM
+from ..agent.routes import run_route_d
+from ..frontend.editor_sessions import _local_editor
+from ..job_cancellation import BUSY_MESSAGE, finish_workers, start_worker
+from ..processing_jobs import _fmt_event, _job_log, _prog_html, _prog_text, _todo_md
 from .scene_actions import _selection_summary
 
 
@@ -118,7 +118,7 @@ def _run_agent_impl(ui, video, route, interval, target_clips, target_duration,
     if ui.SCENE_LAB:
         cloud = None
         if ui.ROUTE_KEY.get(route) in ('d', 'e'):
-            from .agent.scene_backend import BoundSceneCloud
+            from .scene_backend import BoundSceneCloud
 
             if request is not None and not _local_editor(request):
                 yield {'log': '⚠️ 请在本机编辑器中运行云端处理。'}
@@ -450,10 +450,10 @@ def _create_route_agent(ui, key, local_model, auto, cancel_ev, progress, log_lin
                 return
         try:
             if local_model == WEMM:
-                from .agent.pipeline_wemm import WeMMAgent
+                from .pipeline_wemm import WeMMAgent
                 agent = WeMMAgent(auto=auto, cancel_event=cancel_ev, **_run_options(cancel_ev))
             else:
-                from .agent.pipeline_local import LocalVisualAgent
+                from .pipeline_local import LocalVisualAgent
                 agent = LocalVisualAgent(model=local_model, auto=auto, cancel_event=cancel_ev, **_run_options(cancel_ev))
         except Exception as exc:
             detail = device_ui.device_message(exc) or f"本地小模型 {local_model} 加载失败：{exc}"
@@ -463,7 +463,7 @@ def _create_route_agent(ui, key, local_model, auto, cancel_ev, progress, log_lin
         log_lines.append(f"本地小模型 {local_model} · 离线处理")
         prep_note = '\n'.join(log_lines) + '\n'
     elif key == "e":
-        from .agent.pipeline_motion import MotionAgent
+        from .pipeline_motion import MotionAgent
         agent = MotionAgent(auto=auto, cancel_event=cancel_ev, **_run_options(cancel_ev))
         prep_note += ("📈 已载入预处理运动采样\n" if prep_kwargs.get(
             "motion_path") else "📈 无预处理运动数据，将现场做运动分析\n")

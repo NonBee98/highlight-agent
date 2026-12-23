@@ -13,7 +13,8 @@ import unittest
 from unittest.mock import patch
 
 from highlight_agent import highlight_cli as cli, project_folder as picker, weight_manager as weights
-from highlight_agent.agent import acceleration as accel, hardware_video as hw, preprocess as prep
+from highlight_agent.agent import acceleration as accel, hardware_video as hw
+from highlight_agent.preprocessing import preprocess as prep
 from highlight_agent.agent import project_store as store, viclip_runtime as viclip
 
 

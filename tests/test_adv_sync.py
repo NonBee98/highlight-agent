@@ -23,7 +23,7 @@ class AdvancedSelection(unittest.TestCase):
         enter(patch.object(config, 'get_api_key', side_effect=AssertionError('禁止读取密钥')))
         enter(patch.object(acceleration, 'inventory', side_effect=AssertionError('禁止检测设备')))
         enter(patch('highlight_agent.agent.device_ui.panel', return_value=(None,) * 3))
-        enter(patch('highlight_agent.weight_ui.panel'))
+        enter(patch('highlight_agent.frontend.weight_ui.panel'))
         enter(patch('gradio.mount_gradio_app'))
         spec = util.spec_from_file_location('highlight_agent._adv_test', util.find_spec('highlight_agent.app').origin)
         cls.ui = util.module_from_spec(spec)
@@ -32,7 +32,7 @@ class AdvancedSelection(unittest.TestCase):
         cls.click = next(f for f in cls.ui.app.fns.values() if f.name == 'run_agent')
 
     def setUp(self):
-        from highlight_agent.agent import scene_backend, scene_anchor
+        from highlight_agent.advanced import scene_backend, scene_anchor
         ui, enter = self.ui, self.enterContext
         root = Path(enter(tempfile.TemporaryDirectory()))
         path = root / 'source.mp4'
@@ -76,7 +76,7 @@ class AdvancedSelection(unittest.TestCase):
         self.render = enter(patch.object(ui, '_render_track'))
 
     def verified_result(self, video, clips, **options):
-        from highlight_agent.agent.scene_anchor import receipt_for
+        from highlight_agent.advanced.scene_anchor import receipt_for
         if options.get('on_verified'):
             options['on_verified'](receipt_for(self.result, clips, options['seams']))
         return self.result

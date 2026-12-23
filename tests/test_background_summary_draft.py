@@ -9,7 +9,7 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from highlight_agent.workspace_ui import WORKSPACE_JS
+from highlight_agent.frontend.workspace_ui import WORKSPACE_JS
 
 
 DOM = r"""
@@ -49,7 +49,9 @@ SCENARIO = r"""
 @unittest.skipUnless(shutil.which('node'), 'requires Node.js')
 class BackgroundSummary(unittest.TestCase):
     def check_summary(self, *, changed=True, stale=False, immediate=False):
-        from highlight_agent import editor_events, processing_jobs, scene_actions, workspace_drafts
+        from highlight_agent.frontend import editor_events
+        from highlight_agent import processing_jobs, workspace_drafts
+        from highlight_agent.advanced import scene_actions
         from highlight_agent.agent import project_state, project_store
 
         home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -79,8 +81,8 @@ class BackgroundSummary(unittest.TestCase):
 
         def run(*args):
             yield {ui.job_ticket: 'started'}
-            from highlight_agent import scene_ui
-            from highlight_agent.agent import scene_anchor as anchor
+            from highlight_agent.advanced import scene_ui
+            from highlight_agent.advanced import scene_anchor as anchor
             measured = scene_ui.selected_snapshot(tasks[0], tasks[0]['tracks'][1])
             measured['clips'][0]['physical'] = dict(blur='低', motion='低', shake='低')
             measured['_measurement'] = scene_ui._measurement(measured)
@@ -161,7 +163,7 @@ class BackgroundSummary(unittest.TestCase):
             restored.close()
 
     def test_foreground_history_and_stream_close_are_unchanged(self):
-        from highlight_agent import editor_events
+        from highlight_agent.frontend import editor_events
 
         ui = Mock(SCENE_LAB=True, legacy_controls=[], preference_event={})
         ui.wrap.side_effect = lambda fn: fn

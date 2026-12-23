@@ -10,7 +10,8 @@ import time
 from types import SimpleNamespace
 import unittest
 
-from highlight_agent import source_actions as actions, timeline_state as tl, workspace_drafts
+from highlight_agent.frontend import source_actions as actions, timeline_state as tl
+from highlight_agent import workspace_drafts
 from highlight_agent.agent import project_state as state, project_store as store
 
 

@@ -16,8 +16,10 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from highlight_agent import bootstrap, highlight_cli as cli, model_fetch, runtime_setup
-from highlight_agent.agent import acceleration as accel, config, model_devices, preprocess as prep
-from highlight_agent.agent import shot_features, track_video, viclip_runtime
+from highlight_agent.agent import acceleration as accel, config, model_devices
+from highlight_agent.preprocessing import preprocess as prep
+from highlight_agent.preprocessing import shot_features
+from highlight_agent.agent import track_video, viclip_runtime
 from highlight_agent.model_fetch import ensure as real_ensure
 
 
@@ -146,7 +148,7 @@ class EditorJobs(Media):
 
     def setUp(self):
         super().setUp()
-        from highlight_agent.agent import clip_assessment, scene_backend
+        from highlight_agent.advanced import clip_assessment, scene_backend
         ui, enter = self.ui, self.enterContext
         enter(patch.object(ui, 'RUNS_DIR', str(self.root)))
         enter(patch.object(ui, '_warm_enabled', return_value=False))
@@ -483,7 +485,7 @@ class EditorJobs(Media):
         self.issue.assert_not_called()
 
     def test_legacy_local_click_and_empty_track(self):
-        with patch.object(self.ui, 'SCENE_LAB', False), patch('highlight_agent.agent.pipeline_wemm.WeMMAgent') as agent:
+        with patch.object(self.ui, 'SCENE_LAB', False), patch('highlight_agent.advanced.pipeline_wemm.WeMMAgent') as agent:
             with patch.dict(self.track, clips=[]):
                 list(self.click('run_agent', self.request))
             self.ensure.assert_not_called()

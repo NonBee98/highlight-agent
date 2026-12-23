@@ -3,8 +3,8 @@ import shutil
 import subprocess
 import unittest
 
-from highlight_agent.settings_hub import HUB_CSS, HUB_JS
-from highlight_agent.ui_scale import with_ui_scale
+from highlight_agent.frontend.settings_hub import HUB_CSS, HUB_JS
+from highlight_agent.frontend.ui_scale import with_ui_scale
 
 
 class SettingsHub(unittest.TestCase):

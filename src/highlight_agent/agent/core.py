@@ -19,7 +19,6 @@ from .config import (RUNS_DIR, get_api_key, get_base_url, get_model,
                      get_cheap_base_url, get_cheap_model,
                      PROVIDERS, current_provider)
 from .memory import save_params
-from .preprocess import _complement, detect_black
 from .trace import TraceLogger, summarize
 
 DIMENSIONS = T.DIMENSIONS
@@ -309,6 +308,7 @@ class HighlightAgent:
         c = self.ctx
         duration = c["probe"]["duration"]
         fps = c["probe"].get("fps") or 0
+        from ..preprocessing.preprocess import _complement, detect_black
         good = _complement(detect_black(c["render_video"], duration=duration), duration)
         usable = []
         for seg in c["segments"]:

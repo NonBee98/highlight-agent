@@ -5,20 +5,20 @@ import queue
 import sys
 from contextlib import nullcontext
 import gradio as gr
-from . import scene_ui
-from .agent import acceleration as accel, device_ui, tools as T
-from .agent.preprocess_merge import _continuity_options
-from .editor_preferences import (
+from ..advanced import scene_ui
+from ..agent import acceleration as accel, device_ui, tools as T
+from .preprocess_merge import _continuity_options
+from ..frontend.editor_preferences import (
     _merge_value,
     _prep_target_value,
     _repeat_value,
     _validate_merge_encoder,
 )
-from .job_cancellation import job_folder, start_worker
+from ..job_cancellation import job_folder, start_worker
 from .prep_defaults import _MERGE_LABELS
-from .processing_jobs import _SCENE_TIME_WARNING, _cancel_drained, _model_update, _prog_html
-from .source_actions import _proxy_echo
-from .timeline_state import (
+from ..processing_jobs import _SCENE_TIME_WARNING, _cancel_drained, _model_update, _prog_html
+from ..frontend.source_actions import _proxy_echo
+from ..frontend.timeline_state import (
     _active,
     _cur_task,
     _local_stamp,
@@ -30,7 +30,7 @@ from .timeline_state import (
     _scene_can_recut,
     _set_selection,
 )
-from .timeline_view import _monitor_path, _tracksel_upd
+from ..frontend.timeline_view import _monitor_path, _tracksel_upd
 
 
 _DEFAULT_ENCODER = object()
@@ -177,7 +177,7 @@ def _prep_handoff(ui, strategy, merge_encoder, cancel):
     if (not ui.SCENE_LAB or not (ui._WIN_WARM or mac_warm) or accel.selected(cancel) == 'cpu'
             or (merge_encoder != 'viclip' and not (mac_warm and strategy == 'smart_cut'))):
         return nullcontext()
-    from .agent.wemm_windows_pool import pool
+    from ..agent.wemm_windows_pool import pool
     if merge_encoder == 'viclip':
         cancel.before_viclip = pool.gpu_handoff
     # TransNet 在预处理内部启动。先等旧 MPS 进程退出，并防止切换项目重新占槽。
@@ -341,7 +341,7 @@ def _confirmed_clean_tail(job, prepared, stats, edl, duration):
             or stats.get('proxy') != prepared['video'] or stats.get('n_segments') != len(edl)
             or stats.get('clean_duration') != edl[-1]['end'] or edl[-1]['seg_ids'] != [len(edl)]):
         return False
-    from .agent.track_video import confirm_scene_tail
+    from ..agent.track_video import confirm_scene_tail
     video, stamp = prepared['video'], prepared['stamp']
     try:
         return (scene_ui._stamp(video) == stamp and confirm_scene_tail(video, edl, duration, job)
@@ -357,7 +357,7 @@ def send_to_editing(ui, p_state, cur_video, tl_state_v=None,
     orig = p_state["orig"]
     if cur_video and _video_fingerprint(cur_video) != _video_fingerprint(orig):
         return {ui.prep_state: None}
-    from .agent.preprocess import load_mapping
+    from .preprocess import load_mapping
     mapping = [] if ui.SCENE_LAB else load_mapping(p_state["mapping_path"])
     st = dict(p_state)
     st["mapping"] = mapping
@@ -502,7 +502,7 @@ def _check_prepared_timing(ui, task, state, track_id, target_task_id, tail_job, 
     stats = p_state["stats"]
     prepared, orig = p_state["prepared"], p_state["orig"]
     end = init_edl[-1]["end"]
-    from .agent.project_state import scene_timing
+    from ..agent.project_state import scene_timing
     job = ui._TASK_JOBS.get(target_task_id)
     if (not job or job.is_set() or job.source is not state.get("_source")
             or (tail_job is not None and job is not tail_job)

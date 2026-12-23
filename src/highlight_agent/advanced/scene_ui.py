@@ -8,9 +8,9 @@ from fractions import Fraction
 from html import escape
 from typing import NamedTuple
 
-from .agent.project_state import (SCENE_GRADES as GRADES, SCENE_LEVELS as LEVELS, STORED_SCENE_GRADES,
+from ..agent.project_state import (SCENE_GRADES as GRADES, SCENE_LEVELS as LEVELS, STORED_SCENE_GRADES,
                                   _TASK_ID, _TRACK_ID, scene_timing)
-from .agent.shot_tags import SCENE_TYPE
+from .shot_tags import SCENE_TYPE
 
 
 PHYSICAL = {'blur': '模糊程度', 'motion': '画面运动', 'shake': '镜头抖动'}
@@ -65,7 +65,7 @@ def _bounds(clip):
 
 def measure_final(stats, cancel):
     """只读本次预处理最终的 clips.json；测量值不入页面、历史和工程。"""
-    from .agent.scene_physics import measure
+    from .scene_physics import measure
 
     video = stats['proxy']
     if not video or not os.path.isfile(video):
@@ -243,7 +243,7 @@ def _measured(prepared):
 
 def measure_manual(prepared, cancel_event=None):
     """缓存只接收剪点。以原始编号、时码和媒体戳逐项复核，不复用轨上自报的标签。"""
-    from .manual_physics import measure_cached
+    from ..manual_physics import measure_cached
 
     def verify():
         if cancel_event is not None and cancel_event.is_set():
@@ -311,7 +311,7 @@ def _manual_description(notes, description):
 
 def checked_edl(result, prepared):
     """模型后端返回后、渲染前再次核对原子片并集；从可信切片重算合并标签。"""
-    from .agent.scene_physics import combine
+    from .scene_physics import combine
 
     clips = prepared['clips']
     manual = prepared.get('manual') is True

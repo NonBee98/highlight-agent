@@ -34,7 +34,7 @@ class UpdateTests(unittest.TestCase):
                 self.assertTrue(context.get_ca_certs())
 
     def test_settings_has_confirmation_and_health_barrier(self):
-        from highlight_agent.nle_assets import NLE_JS
+        from highlight_agent.frontend.nle_assets import NLE_JS
         for text in ('检测更新', '稍后', '重启并更新', '/editor/update/health', 'rolled_back'):
             self.assertIn(text, NLE_JS if text in NLE_JS else '')
 

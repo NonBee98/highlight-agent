@@ -10,8 +10,8 @@ import os
 import re
 from contextvars import ContextVar
 
-from . import acceleration as accel
-from . import tools as T
+from ..agent import acceleration as accel
+from ..agent import tools as T
 
 
 # 同步流水线的设备快照，旁路重试也不能重读界面设置。

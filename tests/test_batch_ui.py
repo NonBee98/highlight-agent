@@ -69,7 +69,7 @@ class BatchUI(unittest.TestCase):
             self.assertFalse(hasattr(self.editor(), 'wemm_batch'))
 
     def test_local_performance_without_runtime_tutorial_at_start_and_restore(self):
-        from highlight_agent.agent import motion
+        from highlight_agent.preprocessing import motion
         self.enterContext(patch.object(motion, '_UI_THREADS_CONFIGURED', False))
         for platform, flag, warm in (('win32', '1', True), ('win32', '0', False),
                                      ('linux', '0', True), ('darwin', '1', False)):
@@ -119,7 +119,8 @@ class BatchUI(unittest.TestCase):
 
     def test_click_freezes_batch_for_cold_and_warm_but_not_cloud(self):
         from gradio.helpers import special_args
-        from highlight_agent.agent import scene_backend, wemm_runtime
+        from highlight_agent.advanced import scene_backend
+        from highlight_agent.agent import wemm_runtime
         ui, click = self.ui, self.events['run_agent']
         marker = self.root / 'identity'
         marker.touch()

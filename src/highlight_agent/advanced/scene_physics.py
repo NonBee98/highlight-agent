@@ -15,7 +15,7 @@ import av
 import cv2
 import numpy as np
 
-from . import motion
+from ..preprocessing import motion
 
 
 _FLOW = motion.Settings(analysis_fps=20, long_edge=320, max_points=140)

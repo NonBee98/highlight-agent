@@ -4,7 +4,7 @@ import json
 from types import SimpleNamespace as NS
 import unittest
 
-from highlight_agent.agent import scene_anchor as Anchor, scene_backend as Backend, scene_highlight as H
+from highlight_agent.advanced import scene_anchor as Anchor, scene_backend as Backend, scene_highlight as H
 
 
 def fail(*args, **kwargs):

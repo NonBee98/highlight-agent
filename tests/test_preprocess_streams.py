@@ -9,8 +9,11 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from highlight_agent.agent import acceleration, motion, preprocess_media as media
-from highlight_agent.agent import scene_physics as physics, shot_features, tools, viclip_runtime as vi
+from highlight_agent.agent import acceleration
+from highlight_agent.preprocessing import motion, preprocess_media as media
+from highlight_agent.advanced import scene_physics as physics
+from highlight_agent.preprocessing import shot_features
+from highlight_agent.agent import tools, viclip_runtime as vi
 
 
 class StreamingTests(unittest.TestCase):

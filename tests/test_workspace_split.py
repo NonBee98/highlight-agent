@@ -5,8 +5,8 @@ import shutil
 import subprocess
 import unittest
 
-from highlight_agent.nle_assets import NLE_JS
-from highlight_agent.workspace_split import SPLIT_CSS, SPLIT_JS
+from highlight_agent.frontend.nle_assets import NLE_JS
+from highlight_agent.frontend.workspace_split import SPLIT_CSS, SPLIT_JS
 
 
 class SplitAssets(unittest.TestCase):

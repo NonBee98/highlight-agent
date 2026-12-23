@@ -2,7 +2,7 @@
 import re
 import unittest
 
-from highlight_agent.nle_assets import NLE_CSS
+from highlight_agent.frontend.nle_assets import NLE_CSS
 
 
 class OptionStyles(unittest.TestCase):

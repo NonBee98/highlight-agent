@@ -10,8 +10,8 @@ import unittest
 import av
 from PIL import Image
 
-from highlight_agent.agent import scene_backend as backend
-from highlight_agent.agent import scene_highlight as scene
+from highlight_agent.advanced import scene_backend as backend
+from highlight_agent.advanced import scene_highlight as scene
 
 
 def _video(path):

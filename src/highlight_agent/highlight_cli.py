@@ -272,8 +272,8 @@ def _publish(files):
 
 
 def _select(stats, mode, root, cancel, settings):
-    from .agent.scene_backend import analyze
-    from . import scene_ui
+    from .advanced.scene_backend import analyze
+    from .advanced import scene_ui
     prepared = scene_ui.measure_final(stats, cancel)
     receipts = []
     result = analyze(prepared['video'], copy.deepcopy(prepared['clips']), mode=mode,
@@ -282,7 +282,7 @@ def _select(stats, mode, root, cancel, settings):
                      **({'cloud_settings': settings} if settings is not None else {}))
     edl = scene_ui.checked_edl(result, prepared)
     if mode == 'wemm':
-        from .agent.scene_anchor import require_receipt, validate_selection
+        from .advanced.scene_anchor import require_receipt, validate_selection
         bounds = {c['idx']: (c['start'], c['end']) for c in prepared['clips']}
         try:
             require_receipt(receipts, result, prepared['clips'], prepared['seams'])
@@ -295,7 +295,7 @@ def _select(stats, mode, root, cancel, settings):
 def _bind_cli_models(cancel, session):
     """已通过输入、输出、视频和设备校验的本地命令；同次调用共用一个会话。"""
     from .agent import acceleration as accel, device_ui
-    from .agent.preprocess import ModelPreparationError
+    from .preprocessing.preprocess import ModelPreparationError
     started = False
 
     def ensure(key):
@@ -344,7 +344,7 @@ def _process(args, video, info, output, sidecar, mode, root, settings, *, sessio
     if args.command == 'render':
         clips = _cuts(args, info['duration'])
     else:
-        from .agent.preprocess import ModelPreparationError, preprocess_video
+        from .preprocessing.preprocess import ModelPreparationError, preprocess_video
         if session:
             _bind_cli_models(cancel, session)
         target = 0 if args.merge_encoder == 'none' else getattr(args, 'target_clips', 0)

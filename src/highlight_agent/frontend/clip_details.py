@@ -3,10 +3,11 @@ import math
 import re
 import uuid
 import gradio as gr
-from . import frame_tools, scene_ui
-from .agent import shot_tags as ST
-from .agent.tools import DIMENSIONS
-from .clip_notes import _merged_desc, _replace_description, _with_physical
+from . import frame_tools
+from ..advanced import scene_ui
+from ..advanced import shot_tags as ST
+from ..agent.tools import DIMENSIONS
+from ..clip_notes import _merged_desc, _replace_description, _with_physical
 from .timeline_state import (
     _active,
     _cur_task,

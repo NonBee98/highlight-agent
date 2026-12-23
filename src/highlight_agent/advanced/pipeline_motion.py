@@ -3,9 +3,9 @@
 在路线 D 的叙事管线上叠加两个外部脚本的整合（均通过 core.py 的
 复用钩子实现，基类行为不变）：
 
-- agent/motion.py：逐段客观运镜证据注入角色1.5 叙事分析与角色2 精评，
+- preprocessing/motion.py：逐段客观运镜证据注入角色1.5 叙事分析与角色2 精评，
   精评/编导抽帧的中间帧替换为运动峰值帧（看到动作顶点而非均匀盲点）。
-- agent/shot_tags.py：角色1 除客观描述外输出三层受控词表标签，清洗后
+- advanced/shot_tags.py：角色1 除客观描述外输出三层受控词表标签，清洗后
   随证据行注入叙事分析与场景化精评。
 
 运动采样来源优先级：预处理「运动分析切」落盘的 motion.json
@@ -15,9 +15,9 @@
 import json
 import os
 
-from . import motion as M
+from ..preprocessing import motion as M
 from . import shot_tags as ST
-from .core import HighlightAgent
+from ..agent.core import HighlightAgent
 
 
 class MotionAgent(HighlightAgent):

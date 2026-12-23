@@ -15,8 +15,8 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import MutableHeaders
 
 from . import upload_cache
-from .editor_sessions import _local_editor
-from .timeline_state import _active, _cur_task, _input_path
+from .frontend.editor_sessions import _local_editor
+from .frontend.timeline_state import _active, _cur_task, _input_path
 from .workspace_drafts import Draft, slot_name
 from .workspace_store import InUse, Tree, sweep
 

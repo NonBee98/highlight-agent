@@ -9,7 +9,8 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
 
-from highlight_agent.agent import acceleration as accel, native_runtime, scene_backend, scene_highlight
+from highlight_agent.agent import acceleration as accel, native_runtime
+from highlight_agent.advanced import scene_backend, scene_highlight
 from highlight_agent.agent import wemm_runtime as rt, wemm_windows_pool as wp
 
 
@@ -50,7 +51,7 @@ class DeviceLog(unittest.TestCase):
         enter(patch.object(accel, 'inventory', side_effect=AssertionError('禁止硬件探测')))
         enter(patch('highlight_agent.agent.config.get_api_key', side_effect=AssertionError('禁止读取密钥')))
         enter(patch('highlight_agent.agent.device_ui.panel', return_value=(None,) * 3))
-        enter(patch('highlight_agent.weight_ui.panel'))
+        enter(patch('highlight_agent.frontend.weight_ui.panel'))
         enter(patch('gradio.mount_gradio_app'))
         spec = util.spec_from_file_location('highlight_agent._device_log_test', util.find_spec('highlight_agent.app').origin)
         cls.ui = util.module_from_spec(spec)
@@ -110,8 +111,8 @@ class DeviceLog(unittest.TestCase):
                       reviews=[dict(idx=1, scene_id=1, description='起跳', decision='保留',
                                     physical=clip['physical'], grades=edl[0]['grades'])])
         if kwargs.get('compare') is not None:
-            from highlight_agent.agent.scene_anchor import compare_groups
-            from highlight_agent.agent.scene_highlight import _Session
+            from highlight_agent.advanced.scene_anchor import compare_groups
+            from highlight_agent.advanced.scene_highlight import _Session
             cb = kwargs['compare']
             result['anchors'], _ = compare_groups(_Session(ask, None, cancel_event), cb,
                 [(1, [1])], lambda *_: False, 0, targets={1: '运动'}, facts={1: '起跳'})

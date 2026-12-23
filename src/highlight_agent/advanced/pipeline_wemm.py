@@ -15,19 +15,19 @@ from pathlib import Path
 from typing import ClassVar
 from uuid import uuid4
 
-from . import motion as M
+from ..preprocessing import motion as M
 from . import shot_tags as ST
-from . import tools as T
-from .config import RUNS_DIR
-from .core import MAX_SEGMENTS
-from .memory import save_params
+from ..agent import tools as T
+from ..agent.config import RUNS_DIR
+from ..agent.core import MAX_SEGMENTS
+from ..agent.memory import save_params
 from .pipeline_motion import MotionAgent
-from .wemm_decisions import (
+from ..agent.wemm_decisions import (
     _PARTS, _SCENES, _observation, _quotation, _reply, _tag_prompt, _window,
     ReviewReply, StoryReply, parse_tags, review_prompt, story_prompt,
     _NO_TRANSCRIPT, _PHASES, _events, _number, _plan, _review, _score, _text,
 )
-from .wemm_segments import (
+from ..agent.wemm_segments import (
     _MAX_WINDOW, _audible, _black_intervals, _dialogue, _focus_story, _probe,
     _rank, _segments, _usable,
 )
@@ -62,7 +62,7 @@ class WeMMAgent(MotionAgent):
     _role_director = _role_narrative = _role_reviewer = _role_editor = _offline_only
 
     def _runtime(self):
-        from .wemm_runtime import WeMMRuntime
+        from ..agent.wemm_runtime import WeMMRuntime
         return WeMMRuntime(self.run_dir, cancel_event=self._cancel)
 
     def _check(self):

@@ -2,7 +2,7 @@
 import os
 import time
 
-from . import acceleration as accel
+from ..agent import acceleration as accel
 from .preprocess_media import MERGE_THRESHOLDS, _RAW_FRAME_BYTES, _check_cancel
 
 
@@ -153,7 +153,7 @@ class VisualMerge:
     def _centers(self, clips, indices):
         _check_cancel(self.cancel_event)
         self.stage = 'viclip'
-        from .viclip_runtime import extract_centers
+        from ..agent.viclip_runtime import extract_centers
         _prepare_model(self.cancel_event, 'viclip')
         self._notify(.93, "正在用 ViCLIP 仔细比较相似的切片")
         # 仍交给解码器全部原始窗口，不能因某段不参与视觉比较而漏检空段。

@@ -19,28 +19,31 @@ from .media_tools import StartupError, media_platform
 from .paths import data_root
 
 
-# No recursive discovery, including inside the two Python packages.
-_PACKAGE = '''__init__ __main__ agent_actions ai_bundle app bootstrap clip_details clip_gallery clip_notes
-clip_review desktop_layout editor_dialog editor_events editor_layout editor_preferences
-editor_sessions editor_wheels entrypoints export_actions frame_actions frame_tools
-highlight_cli installer_cli installer_runtime installer_source job_cancellation mac_check manual_physics
-media_tools mobile_restore model_fetch model_guide native_bundle native_bundle_lock nle_assets
-nle_base_styles nle_controls nle_files nle_inspector nle_menu nle_pins nle_playback
-nle_processing nle_settings nle_shortcuts nle_state nle_timeline nle_workspace_styles paths prep_actions
-prep_defaults processing_jobs project_actions project_folder project_ui provider_settings
-runtime_setup scene_actions scene_ui settings_hub source_actions timeline_state
-timeline_updates timeline_view ui_scale update_install update_restart update_service update_source update_ui
-upload_cache weight_manager weight_panel_transfer weight_ui
-weight_win win_media windows_install workspace_drafts workspace_sessions workspace_split
-workspace_store workspace_ui'''
-_AGENT = '''__init__ acceleration assessment_runtime clip_assessment config core device_ui event_focus
-hardware_video internvl_runtime internvl_worker local_models local_visual memory model_devices
-motion native_runtime pipeline_local pipeline_motion pipeline_wemm preprocess preprocess_media
-preprocess_merge project_state project_store project_store_windows qwen_runtime qwen_worker
-routes scene_anchor scene_backend scene_highlight scene_pairs scene_physics seccomp_loader
-shot_features shot_merge shot_tags target_merge tools trace track_video viclip_runtime
-viclip_worker wemm_batch wemm_decisions wemm_devices wemm_inputs wemm_native wemm_pool
-wemm_runtime wemm_segments wemm_snapshot wemm_windows_pool wemm_worker'''
+# Explicit per-package manifests exclude untracked files from offline installers.
+_PACKAGE = '''__init__ __main__ ai_bundle app bootstrap clip_notes editor_wheels entrypoints highlight_cli
+installer_cli installer_runtime installer_source job_cancellation mac_check manual_physics
+media_tools mobile_restore model_fetch model_guide native_bundle native_bundle_lock paths
+processing_jobs project_folder runtime_setup update_install update_restart update_service
+update_source upload_cache weight_manager weight_win win_media windows_install
+workspace_drafts workspace_sessions workspace_store'''
+_AGENT = '''__init__ acceleration assessment_runtime config core device_ui hardware_video
+internvl_runtime internvl_worker local_models local_visual memory model_devices
+native_runtime project_state project_store project_store_windows qwen_runtime qwen_worker
+routes seccomp_loader tools trace track_video viclip_runtime viclip_worker wemm_batch
+wemm_decisions wemm_devices wemm_inputs wemm_native wemm_pool wemm_runtime wemm_segments
+wemm_snapshot wemm_windows_pool wemm_worker'''
+_FRONTEND = '''__init__ clip_details clip_gallery clip_review desktop_layout editor_dialog editor_events
+editor_layout editor_preferences editor_sessions export_actions frame_actions frame_tools
+nle_assets nle_base_styles nle_controls nle_files nle_inspector nle_menu nle_pins
+nle_playback nle_processing nle_settings nle_shortcuts nle_state nle_timeline
+nle_workspace_styles project_actions project_ui provider_settings settings_hub source_actions
+timeline_state timeline_updates timeline_view ui_scale update_ui weight_panel_transfer
+weight_ui workspace_split workspace_ui'''
+_PREPROCESSING = '''__init__ motion prep_actions prep_defaults preprocess preprocess_media preprocess_merge
+shot_features shot_merge target_merge'''
+_ADVANCED = '''__init__ agent_actions clip_assessment event_focus pipeline_local pipeline_motion
+pipeline_wemm scene_actions scene_anchor scene_backend scene_highlight scene_pairs
+scene_physics scene_ui shot_tags'''
 _ICONS = '''check clapperboard download minus pause play plus redo repeat reset scissors settings
 skip-back skip-forward square-plus trash undo x zoom-in zoom-out'''
 _PKG = 'src/highlight_agent'
@@ -48,6 +51,9 @@ _FILES = {
     '.': ('pyproject.toml', 'requirements.txt', 'requirements-windows.lock', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.txt'),
     _PKG: ('requirements-wemm.txt', *(m + '.py' for m in _PACKAGE.split())),
     _PKG + '/agent': ('cpubone_nano.onnx', *(m + '.py' for m in _AGENT.split())),
+    _PKG + '/frontend': tuple(m + '.py' for m in _FRONTEND.split()),
+    _PKG + '/preprocessing': tuple(m + '.py' for m in _PREPROCESSING.split()),
+    _PKG + '/advanced': tuple(m + '.py' for m in _ADVANCED.split()),
     _PKG + '/assets': ('mobile_graph.bin',),
     _PKG + '/assets/icons': tuple(m + '.svg' for m in _ICONS.split()),
 }
@@ -129,7 +135,9 @@ def _stage(source, build):
             or project['license-files'] != ['LICENSE', 'THIRD_PARTY_NOTICES.txt']
             or tools['dynamic'] != {'dependencies': {'file': ['requirements.txt']}}
             or tools.keys() - {'dynamic', 'package-dir', 'packages', 'include-package-data', 'package-data'}
-            or tools['package-dir'] != {'': 'src'} or tools['packages'] != ['highlight_agent', 'highlight_agent.agent']
+            or tools['package-dir'] != {'': 'src'} or tools['packages'] != ['highlight_agent', 'highlight_agent.agent',
+                                          'highlight_agent.frontend', 'highlight_agent.preprocessing',
+                                          'highlight_agent.advanced']
             or tools['package-data'] != {'highlight_agent': ['assets/icons/*.svg', 'assets/mobile_graph.bin', 'agent/cpubone_nano.onnx',
                                                             'requirements-wemm.txt']}
             or len(backend['requires']) != 1 or not re.fullmatch(r'setuptools>=[0-9.]+', backend['requires'][0])):

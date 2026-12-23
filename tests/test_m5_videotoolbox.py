@@ -12,7 +12,14 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from highlight_agent.media_tools import media_path
-from highlight_agent.agent import acceleration as accel, hardware_video as hw, native_runtime, preprocess, tools, track_video
+from highlight_agent.agent import (
+    acceleration as accel,
+    hardware_video as hw,
+    native_runtime,
+    tools,
+    track_video,
+)
+from highlight_agent.preprocessing import preprocess
 
 
 VT = accel.Device(accel._key('videotoolbox', 'Apple M5'), 'Apple M5', 'videotoolbox', 0)
