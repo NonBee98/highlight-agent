@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -14,6 +16,53 @@ import unittest
 from unittest.mock import patch
 
 from highlight_agent.workspace_store import InUse, Tree, TTL, check_user_folder, sweep
+
+
+class RecoveryDialog(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('node'), 'requires Node.js')
+    def test_discard_once_with_retry_and_ticket(self):
+        from highlight_agent.workspace_ui import WORKSPACE_JS
+        dom = r'''
+        const assert = require('node:assert/strict');
+        const offer = {ticket:'saved', expires:Date.now()/1000+60};
+        let tick, projectOp, restorePending, editorDialog, drag, framePending, historyPending;
+        let recentEdit = 0, bridgeSeq = 0, prompts = 0;
+        const cancel = {}, message = {}, discards = [];
+        const q = s => s.startsWith('#workspace_page') ? {value:'a'.repeat(64)} : null;
+        const projectField = key => key==='cancel' ? cancel : message;
+        const projectControls = (job, busy) => { job.busy = busy; };
+        const showFileDialog = (_,button,recovery) => { prompts++; projectOp = {recovery}; };
+        const showEditorDialog = () => assert.fail('duplicate confirmation');
+        const closeProjectDialog = () => { projectOp = null; };
+        const setInterval = fn => {tick = fn;}, noteFile = () => {};
+        const document = {addEventListener(){}}, navigator = {locks:null};
+        const sessionStorage = {getItem:()=> 'b'.repeat(64), setItem(){}};
+        const fetch = async (url,opts) => {
+          const cmd = JSON.parse(opts.body);
+          if (cmd.action === 'discard') discards.push(cmd);
+          return {ok:true,json:async()=>({offer,cleared:discards.length===2})};
+        };
+        const window = {addEventListener(){},fetch,NLE:{busy:false}};
+        '''
+        scenario = r'''
+        (async () => {
+          await tick(); tick();
+          assert.equal(prompts,1);
+          const job = projectOp;
+          await workspace.discard({...job}); assert.equal(discards.length,0);
+          await Promise.all([workspace.discard(job),workspace.discard(job)]);
+          assert.equal(discards.length,1); assert.equal(job.busy,false);
+          assert.equal(cancel.disabled,false); assert.match(message.textContent,/重试/);
+          assert.equal(workspace.pending(),offer);
+          await workspace.discard(job);
+          assert.deepEqual(discards.map(c=>[c.ticket,c.n]),[['saved',1],['saved',2]]);
+          assert.equal(projectOp,null); assert.equal(workspace.pending(),null);
+          assert.equal(prompts,1);
+        })().catch(e=>{console.error(e);process.exitCode=1;});
+        '''
+        result = subprocess.run(['node', '-'], input=dom + WORKSPACE_JS + scenario,
+                                capture_output=True, encoding='utf-8', timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class PrivateFolder(unittest.TestCase):
@@ -191,6 +240,20 @@ class WebWorkspace(PrivateFolder):
         self.assertFalse(self.snapshot(c, 3))
         self.assertFalse(Path(c.draft.tree.path).exists())
         self.assertTrue(Path(b.draft.tree.path).exists())
+
+    def test_discard_requires_the_offered_ticket_and_new_sequence(self):
+        page = self.new()
+        self.invoke(page, 'attach', secret=self.secret)
+        self.assertTrue(self.snapshot(page))
+        self.invoke(page, 'close')
+        self.pages.collect()
+        restored = self.new('restored')
+        ticket = self.invoke(restored, 'attach', secret=self.secret)['offer']['ticket']
+        self.assertFalse(self.invoke(restored, 'discard', ticket='other', n=1)['cleared'])
+        self.assertTrue(restored.draft.valid(ticket))
+        self.assertTrue(self.invoke(restored, 'discard', ticket=ticket, n=2)['cleared'])
+        self.assertFalse(self.invoke(restored, 'discard', ticket=ticket, n=3)['cleared'])
+        self.assertFalse(Path(restored.draft.tree.path).exists())
 
     def test_changed_media_prunes_only_unreferenced_snapshot_assets(self):
         page = self.new()

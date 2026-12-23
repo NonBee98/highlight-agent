@@ -510,6 +510,12 @@ WORKSPACE_CSS = r"""
 #main_row .nle-side > #assess_cfg_btn { margin: 0 !important; bottom: 0; }
 /* 空态不过度留白；有选区时优先给信息卡，日志始终有自己的滚动视口。 */
 #main_row #clip_info { flex: 0 1 78px !important; overscroll-behavior: contain; }
+#nle-tab #main_row #clip_info:has(.ci-global) {
+  flex: 0 1 auto !important; min-height: 116px !important; max-height: 48% !important;
+  overflow-y: auto !important;
+}
+#clip_info .ci-global .ci-body { color: #d0d6de; font-size: 13px; line-height: 1.7;
+  white-space: pre-wrap; overflow-wrap: anywhere; padding: 5px 0 8px; user-select: text; }
 #main_row #clip_info:has(.ci-tbl) { flex-basis: min(66%, 490px) !important; }
 #main_row #clip_info .ci-title { display: flex; justify-content: space-between; align-items: baseline;
   gap: 8px; white-space: nowrap; margin: 0; }

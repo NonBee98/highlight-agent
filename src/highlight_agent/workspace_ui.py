@@ -72,7 +72,8 @@ WORKSPACE_JS = r"""
       var histories = historyMark();
       var nonce = /"nonce"\s*:\s*(\d+)/.exec(window.NLE.puNonce || '');
       return JSON.stringify([tabs, nonce && nonce[1], w.dataset.taskId, w.dataset.trackIds, w.dataset.trackId,
-          w.dataset.mediaKey, q('.tl-data',w)?.textContent, q('.tl-kfdata',w)?.textContent, pins, histories]);
+          w.dataset.mediaKey, w.dataset.summaryKey, q('.tl-data',w)?.textContent,
+          q('.tl-kfdata',w)?.textContent, pins, histories]);
     }
     function snapshot(w) {
       return {n:++bridgeSeq, view:takeView(w, true), edl:edlOf(w), kf:kfOf(w)};
@@ -101,22 +102,23 @@ WORKSPACE_JS = r"""
       offered = true;
       showFileDialog('open', q('#open_project'), pending);
     }
-    function discard(job) {
-      if (!pending || job.recovery !== pending || job.pending) return;
-      showEditorDialog({title:'放弃临时项目？', message:'未保存的修改将无法恢复。', accept:'放弃暂存'}, async function (yes) {
-        if (!yes || projectOp !== job || job.pending || pending !== job.recovery) return;
-        projectControls(job, true); projectField('cancel').disabled = true;
-        try {
-          var result = await request('discard', {ticket:pending.ticket, n:++bridgeSeq});
-          if (!result.cleared) throw Error();
-          pending = null; offered = false;
-          closeProjectDialog(); noteFile('已放弃临时项目。');
-        } catch (e) {
-          if (projectOp !== job) return;
-          projectField('message').textContent = '清理失败，请重试。';
-          projectControls(job, false); projectField('cancel').disabled = false;
-        }
-      });
+    async function discard(job) {
+      if (!pending || projectOp !== job || job.recovery !== pending || job.pending || job.discarding) return;
+      job.discarding = true;
+      projectControls(job, true); projectField('cancel').disabled = true;
+      try {
+        const result = await request('discard', {ticket:pending.ticket, n:++bridgeSeq});
+        if (!result.cleared) throw Error();
+        if (pending !== job.recovery) return;
+        pending = null; offered = false;
+        if (projectOp === job) closeProjectDialog();
+        noteFile('已放弃临时项目。');
+      } catch (e) {
+        if (projectOp !== job) return;
+        job.discarding = false;
+        projectField('message').textContent = '清理失败，请重试。';
+        projectControls(job, false); projectField('cancel').disabled = false;
+      }
     }
     async function save(w, mark) {
       busy = true;

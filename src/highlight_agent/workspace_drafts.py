@@ -32,6 +32,12 @@ def content_stamp(document):
     tasks = []
     for task in document['tasks']:
         values = {key: value for key, value in task.items() if key != 'active_track'}
+        if 'timelines' in values:
+            # 切轨只调换顶层和停放区的位置。按轨号比较，仍保留各轨剪点、时基和概述变化。
+            keys = ('duration', 'fps', 'kept_pts', 'scene_timing', 'global_description')
+            current = {key: values.pop(key) for key in keys if key in values}
+            values['timelines'] = {**values['timelines'], task['active_track']: current}
+            values.pop('media_kind')  # 多轨的 source / clean 已由是否有 scene_timing 唯一确定。
         values['tracks'] = [{k: v for k, v in row.items() if k not in ('sel', 'selSet')}
                             for row in task['tracks']]
         tasks.append(values)

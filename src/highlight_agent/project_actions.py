@@ -12,7 +12,7 @@ from .workspace_drafts import content_stamp
 from .agent import config, device_ui
 from .editor_sessions import _local_editor
 from .export_actions import _download_snapshot
-from .timeline_state import _active, _cur_task, _local_stamp
+from .timeline_state import _active, _cur_task, _local_stamp, _scene_basis
 from .timeline_view import _tracksel_upd
 
 
@@ -21,13 +21,21 @@ def _editor_root():
     return display(os.path.abspath(config.ROOT_DIR))
 
 
+def _workspace_media(task):
+    from .agent.project_state import _revisions
+    yield task
+    yield from task.get('_track_media', {}).values()
+    for _, revision in _revisions(task):
+        yield revision['media']
+
+
 def _restored_workspace(ui, document, media):
     from .agent.project_state import unpack
     st, view = unpack(document, media, ui._new_task_id)
     task = _cur_task(st)
     st["_source"]["restored"] = True
     thumbnails, cache = {}, {}
-    for tab in st["tasks"]:
+    for tab in (entry for task_row in st['tasks'] for entry in _workspace_media(task_row)):
         path = tab["video_path"]
         if not path:
             continue
@@ -45,7 +53,14 @@ def _restored_workspace(ui, document, media):
                 if not _local_stamp(cache[original]):
                     raise ValueError("项目素材缺失")
             tab[key] = cache[original]
-        tab["_input_stamp"] = _local_stamp(tab["input_path"])
+        if "input_path" in tab:
+            tab["_input_stamp"] = _local_stamp(tab["input_path"])
+    from .agent.project_state import _revisions
+    for row in st['tasks']:
+        for _, revision in _revisions(row):
+            revision['basis'] = _scene_basis(dict(revision['media'], input_path=row['input_path']))
+            if not revision['basis']:
+                raise ValueError('项目重切素材无效')
     movie = task["video_path"]
     if movie:
         movie = ui.monitor.move_resource_to_block_cache(ui.monitor.postprocess(movie).path)
@@ -237,6 +252,7 @@ def _prepare_project_open(ui, cmd, state, stage, root, name, seq, reply, recover
     for tab in ready['state']['tasks']:
         if tab['video_path']:
             files.update((tab['input_path'], tab['video_path']))
+            files.update(entry['video_path'] for entry in _workspace_media(tab))
     if ready['movie']:
         files.add(ready['movie'])
     with ui._job_lock:

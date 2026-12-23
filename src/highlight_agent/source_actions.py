@@ -22,6 +22,7 @@ from .timeline_state import (
     _new_edit_track,
     _replace_task,
     _source_track,
+    _switch_media,
     _unique_track_name,
 )
 from .clip_notes import _manual_note
@@ -332,11 +333,12 @@ def on_add_track(ui, state, owner=None):
     new_tr = _new_edit_track(task, [])
     tracks.append(new_tr)
     task.update({"tracks": tracks, "active_track": tracks[-1]["id"]})
+    _switch_media(before, task)
     state = _replace_task(state, task)
     tl_html, mon = ui._render_task(task, state)
     return {"tl_state": state, "tl_html": tl_html,
             "track_sel": _tracksel_upd(task),
-            "monitor": mon, "clip_info": _clip_info_reset(),
+            "monitor": mon, "clip_info": ui._selected_info(task),
             "undo_push": ui._tracks_undo_msg(before, task),
             **ui._btns_upd(state)}
 
@@ -372,6 +374,7 @@ def on_track_sel(ui, sel, state, owner=None):
     for t in task["tracks"]:
         if t["name"] == str(sel):
             task["active_track"] = t["id"]
+            _switch_media(_cur_task(state), task)
             break
     state = _replace_task(state, task)
     tl_html, mon = ui._render_task(task, state)
@@ -404,6 +407,7 @@ def on_del_track(ui, name, state, owner=None):
     task["tracks"] = tracks
     if task.get("active_track") not in [t["id"] for t in tracks]:
         task["active_track"] = "source"
+        _switch_media(before, task)
     state = _replace_task(state, task)
     task = _cur_task(state)
     tl_html, mon = ui._render_task(task, state)
@@ -440,7 +444,8 @@ def _replay_track_change(task, data, cursor):
     if (not 0 < _track_number(changed) <= high or not _matches_track(task, data, cursor)
             or (cursor and data['n'] <= cursor.get((task['id'], changed), 0))):
         return None
-    tracks = _tracks(data['tracks'], active, task['duration'], bridge=True)
+    lengths = {k:v['duration'] for k,v in task.get('_track_media', {}).items()}
+    tracks = _tracks(data['tracks'], active, task['duration'], bridge=True, lengths=lengths, delta=changed)
     ids = [t['id'] for t in tracks]
     if any(_track_number(tid) > high for tid in ids):
         return None
@@ -450,7 +455,7 @@ def _replay_track_change(task, data, cursor):
     if present:
         if owner not in (changed, active) or 'removed' not in data:
             return None
-        expected = _tracks([tracks[0], data['removed']], changed, task['duration'], bridge=True)[1]
+        expected = _tracks([tracks[0], data['removed']], changed, task['duration'], bridge=True, lengths=lengths)[1]
         if not _same_track_content(present, expected):
             return None  # 另一轨的旧删除重做不能删掉已继续编辑的轨道。
         # 仅撤销建轨时允许原活动轨已被删除。两端必须同意反向栈的落点；
@@ -475,7 +480,7 @@ def _replay_track_change(task, data, cursor):
         live.insert(index, restored)
     if not any(t['id'] == active for t in live):
         return None
-    return dict(task, tracks=live, active_track=active, track_seq=high, compilation=None)
+    return _switch_media(task, dict(task, tracks=live, active_track=active, track_seq=high, compilation=None))
 
 
 def on_tl_tracks_sync(ui, text, state, assess_cursor=None):

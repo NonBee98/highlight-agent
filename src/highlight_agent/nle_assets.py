@@ -19,6 +19,7 @@ from .project_ui import PROJECT_CSS, PROJECT_JS
 from .settings_hub import HUB_CSS, HUB_JS
 from .ui_scale import with_ui_scale
 from .workspace_ui import WORKSPACE_JS
+from .update_ui import UPDATE_CSS, UPDATE_JS
 
 
 # 脚本共享编辑器闭包。图钉、片角删除与菜单先于通用拖动处理器接收事件。
@@ -48,6 +49,7 @@ _JS_PARTS = (
     HUB_JS,
     SHORTCUT_JS,
     SETTINGS_JS,
+    UPDATE_JS,
     PLAYBACK_JS,
     DRAG_JS,
     TOOLBAR_JS,
@@ -72,6 +74,7 @@ _CSS_PARTS = (
     GALLERY_CSS,
     HUB_CSS,
     SHORTCUT_CSS,
+    UPDATE_CSS,
 )
 
 NLE_JS, NLE_CSS = with_ui_scale("".join(_JS_PARTS), "".join(_CSS_PARTS))

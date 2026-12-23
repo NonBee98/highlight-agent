@@ -89,6 +89,42 @@ class FastUndo(unittest.TestCase):
         assert.deepEqual(JSON.parse(S.redo[0]).edl,[]); assert.equal(sent.length,2);
         ''')
 
+    def test_recut_uses_one_slot_and_moves_only_on_matching_receipt(self):
+        self.js(r'''
+        const box = {value:''}, originalQuery = document.querySelector;
+        document.querySelector = s => s.startsWith('#undo_push') ? box :
+          s.startsWith('#undo_limit_value') ? {value:'1'} : originalQuery(s);
+        function syncClipCard() {}
+        monitor.pause = () => { monitor.paused = true; };
+        tick();
+        const owner = S.mem[S.curTrack];
+        owner.t = .25;
+        const recut = {task_id:'A', track_id:'t1', kind:'recut', token:'a'.repeat(32)};
+        box.value = JSON.stringify({nonce:41, snap:recut}); tick();
+        assert.equal(JSON.parse(S.undo[0]).t,.25);
+        assert.equal(owner.t,0);
+        owner.t = .15;
+        recut.token = 'b'.repeat(32);
+        box.value = JSON.stringify({nonce:42, snap:recut}); tick(); tick();
+        assert.equal(S.undo.length,1);
+        assert.equal(JSON.parse(S.undo[0]).token,recut.token);
+        applyHistory(true);
+        assert.equal(sent[0].token,recut.token);
+        assert.deepEqual(sent[0].base,old.map(c=>[c.start,c.end]));
+        assert.equal(sent[0].undo,true);
+        assert.equal('edl' in sent[0],false);
+        ack(sent[0].n,false);
+        assert.equal(S.undo.length,1); assert.equal(S.redo.length,0);
+        applyHistory(true); ack(sent[0].n);
+        assert.equal(S.undo.length,1);
+        ack(sent[1].n);
+        assert.equal(S.undo.length,0); assert.equal(S.redo.length,1);
+        assert.equal(owner.t,.15);
+        applyHistory(false); assert.equal(sent[2].undo,false); ack(sent[2].n);
+        assert.equal(S.undo.length,1); assert.equal(S.redo.length,0);
+        assert.equal(owner.t,0);
+        ''')
+
     def test_empty_stack_button_or_meta_before_receipt(self):
         for trigger in ('clickUndo()', "action('KeyZ',{metaKey:true})"):
             with self.subTest(trigger=trigger):

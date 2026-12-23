@@ -329,6 +329,16 @@ STATE_JS = r"""
       seenNonces.add(token);
       if (seenNonces.size > 256) seenNonces.delete(seenNonces.values().next().value);
       var owner = historyFor(snap.task_id, snap.track_id);
+      if (snap.kind === 'recut') {
+        snap.t = owner.t || 0;
+        owner.t = 0;
+        if (window.NLE.curTrack === snap.task_id + '|' + snap.track_id) {
+          window.NLE.kfSel = -1;
+          // 同一首片重切后 Gradio 可能复用被手编过的表单，恢复服务端默认值。
+          syncClipCard();
+          var movie = vid(); if (movie) { movie.pause(); movie.currentTime = 0; }
+        }
+      }
       recordEdit(owner, JSON.stringify(snap));
       window.NLE.puNonce = box.value;
     } catch (e) {}
@@ -363,6 +373,23 @@ STATE_JS = r"""
     var tracks = snap.kind === 'tracks';
     var target = tracks ? snap[undo ? 'before' : 'after'] : snap;
     if (target.task_id !== w.dataset.taskId || target.track_id !== w.dataset.trackId) return;
+    if (snap.kind === 'recut') {
+      var key = S.curTrack, owner = S.mem[key], clock = owner.t || 0;
+      submitTimeline(w, 'tl_sync', {kind:'recut', token:snap.token, undo:undo}, function () {
+        if (S.mem[key] !== owner || stack.at(-1) !== top) return;
+        stack.pop();
+        remember(owner, !undo, JSON.stringify({...snap, t:clock}));
+        invalidateDeleteRedo(snap.task_id, snap.track_id);
+        owner.t = snap.t || 0;
+        if (S.curTrack === key) {
+          S.kfSel = -1;
+          S.pendingClock = key;
+          syncClipCard();
+          var movie = vid(); if (movie) movie.pause();
+        }
+      });
+      return;
+    }
     if (snap.kind === 'pin' || snap.kind === 'pin_move') {
       if (!validPin(snap)) return;
       // 只回放当前轨的一枚图钉，等对应回执再移栈。

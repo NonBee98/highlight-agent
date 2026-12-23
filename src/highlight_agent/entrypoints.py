@@ -1,4 +1,5 @@
 """Installed commands and source launchers share the same startup checks."""
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import sys
 
 from .media_tools import StartupError, media_path, private_dir
 from .paths import data_root
+from .update_restart import running
 
 
 def _prepare_data() -> Path:
@@ -57,7 +59,7 @@ def cli() -> int:
         if arg in ('-h', '--help'):
             return highlight_cli.main(argv)
     try:
-        with media_path(_prepare_data()):
+        with running(), media_path(_prepare_data()):
             return highlight_cli.main(argv)
     except StartupError as exc:
         message = str(exc)
@@ -84,7 +86,8 @@ def gui() -> int:
         print('参数无效，请查看 highlight-agent --help。', file=sys.stderr)
         return 2
     try:
-        with media_path(_prepare_data()):
+        with running(gui=True) as lease, ExitStack() as stack:
+            stack.enter_context(media_path(_prepare_data()))
             os.environ.setdefault('GRADIO_ANALYTICS_ENABLED', 'False')
             # 只为实际启动的桌面编辑器启用单槽。命令行、导入和自检不创建后台模型。
             if sys.platform == 'win32':
@@ -101,10 +104,13 @@ def gui() -> int:
                     runtime_setup.start()
                 except (ImportError, OSError, RuntimeError, ValueError, StartupError):
                     print('本地 AI 运行库检查失败，仍可手工剪辑。', file=sys.stderr)
-                runpy.run_module('highlight_agent.app', init_globals={'_LISTEN_PORT': port},
-                                 run_name='__main__', alter_sys=True)
+                result = runpy.run_module('highlight_agent.app', run_name='__main__', alter_sys=True,
+                                          init_globals={'_LISTEN_PORT': port, '_UPDATE_LEASE': lease})
             finally:
                 runtime_setup.use_console(None)
+            stack.close()  # Restore the original media PATH before starting a fresh interpreter.
+            if lease and isinstance(result, dict):
+                result['_updates'].finish()
     except StartupError as exc:
         print(f'highlight-agent: {exc}', file=sys.stderr)
         return 2

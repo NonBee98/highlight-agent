@@ -1,3 +1,4 @@
+from hashlib import sha256
 import json
 import os
 import re
@@ -81,13 +82,15 @@ def _timeline_html(edl, duration, fps=25.0, preview=True, kept_pts=None,
     kfdata = _html.escape(json.dumps([float(p) for p in kept_pts]),
                           quote=False)
     tdata = _html.escape(json.dumps(thumbs), quote=True)
+    summary = (task or {}).get('global_description') or ''
+    summary_key = sha256(summary.encode()).hexdigest() if summary else ''
     head = (f"<div class='tl-wrap' data-render='{time.monotonic_ns()}' data-duration='{duration}' data-fps='{fps}'"
             f" data-preview='{1 if preview else 0}' data-track='{track}'"
             f" data-task-id='{_html.escape(task_id)}' data-track-id='{_html.escape(track_id)}'"
             f" data-sel='{sel}' data-sel-set='{json.dumps(sel_set)}'"
             f" data-track-ids='{_html.escape(json.dumps(track_ids or {}), quote=True)}'"
             f" data-reset-undo='{1 if reset_undo else 0}' data-sync-input='{int(sync_input)}'"
-            f" data-media-key='{_media_key(task)}' data-thumbs='{tdata}'>"
+            f" data-summary-key='{summary_key}' data-media-key='{_media_key(task)}' data-thumbs='{tdata}'>"
             f"<div class='tl-data' style='display:none'>{data}</div>"
             f"<div class='tl-kfdata' style='display:none'>{kfdata}</div>")
     ticks = "<div class='tl-tick' style='left:0%'><span>0s</span></div>"
@@ -168,7 +171,19 @@ def _selected_info(ui, task):
     track = _active(task)
     sel = _selection(track)
     if sel < 0:
-        return _clip_info_reset()
+        from html import escape
+        chosen = [i for i in track.get('selSet', []) if type(i) is int and 0 <= i < len(track['clips'])]
+        if len(chosen) == 1:
+            sel = chosen[0]
+        elif chosen:
+            return gr.update(value=f"<div class='ci-title'>已选 {len(chosen)} 个切片</div>", visible=True)
+        else:
+            summary = task.get('global_description')
+            if not summary:
+                return _clip_info_reset()
+            card = ("<section class='ci-global' aria-label='全局描述'><div class='ci-title'>全局描述</div>"
+                    "<div class='ci-body'>" + escape(summary) + "</div></section>")
+            return gr.update(value=card, visible=True)
     return gr.update(value=ui._clip_info_html(track["clips"][sel], sel,
                                           task["id"], track["id"], task=task), visible=True)
 

@@ -8,7 +8,7 @@ from .agent.local_models import WEMM
 from .clip_notes import _line_id, _with_physical
 from .job_cancellation import job_folder, start_worker
 from .processing_jobs import _cancel_drained, _job_log, _model_update, _prog_html
-from .timeline_state import _active
+from .timeline_state import _active, _park_media, _replace_task
 
 
 def _selection_summary(edl):
@@ -271,18 +271,31 @@ def _commit_scene_selection(ui, value, current, failure, mode, manual, origin, p
     if not current():
         yield failure("原项目或轨道已变化，未写入结果。")
         return
-    if not edl and manual:
-        yield failure(f"未选出精彩片段，已保留{origin}。")
-        return
-    if mode == "wemm" and "anchors" in result and not edl:
-        yield failure("WeMM 未选出合适的片段，已保留原轨道。")
-        return
     if not edl:
-        yield failure("未选出精彩片段，已保留原轨道。")
+        message = "未选出精彩片段，已保留原轨道。"
+        if manual:
+            message = f"未选出精彩片段，已保留{origin}。"
+        elif mode == "wemm" and "anchors" in result:
+            message = "WeMM 未选出合适的片段，已保留原轨道。"
+        update = failure(message)
+        # 仅已通过原版逐片校验的空结果能更新概述；不改变剪点、选区和操作栈。
+        if result['summary']:
+            task = next(t for t in state['tasks'] if t['id'] == tid)
+            target = dict(task, global_description=result['summary'])
+            _park_media(task, target)
+            update['tl_state'] = _replace_task(dict(state), target)
+            if state['active_task'] == tid:
+                update['clip_info'] = ui._selected_info(target)
+                update['tl_html'] = ui._render_task(target, update['tl_state'])[0]
+            if not current():
+                yield failure("原项目或轨道已变化，未写入结果。")
+                return
+        yield update
         return
     updated = ui._tl_update(edl, [], prepared["video"], folder,
                          state=state, target_task_id=tid, target_track_id=track_id,
-                         strict_target=True, scene_prep=measured, overwrite_track=overwrite_track)
+                         strict_target=True, scene_prep=measured, overwrite_track=overwrite_track,
+                         global_description=result["summary"])
     latest = updated["tl_state"]
     if not current():
         yield failure("原项目或轨道已变化，未写入结果。")

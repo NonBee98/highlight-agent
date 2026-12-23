@@ -262,7 +262,7 @@ def connect_project_and_timeline(ui):
     ui.kf_edit.change(_timeline_write(ui, ui.on_kf_edit), [ui.kf_edit, ui.tl_state, ui.assess_cursor],
                    [ui.tl_state, ui.tl_html, ui.clip_info, ui.frame_reply], **ui.timeline_queue)
     ui.tl_sync.change(_timeline_write(ui, ui.on_tl_sync), [ui.tl_sync, ui.tl_state, ui.assess_cursor],
-                   [ui.tl_state, ui.tl_html, ui.clip_info, ui.render_btn, ui.export_btn, ui.frame_reply], **ui.timeline_queue)
+                   [ui.tl_state, ui.tl_html, ui.clip_info, ui.render_btn, ui.export_btn, ui.frame_reply, ui.monitor], **ui.timeline_queue)
     # 单选框的轨名跨项目重复；任务号随点击提交，不到回调执行时才决定删哪一页的轨。
     ui.scope_track = "(...args) => { args[args.length - 1] = document.querySelector('.tl-wrap')?.dataset.taskId || ''; return args; }"
     ui.track_sel.input(ui.wrap(ui.on_track_sel), [ui.track_sel, ui.tl_state, ui.task_idx],
@@ -275,7 +275,7 @@ def connect_project_and_timeline(ui):
         return {ui.outs[k]: v for k, v in ui.on_frame_edit(*args).items()}
 
     ui.frame_request.change(frame_result, [ui.frame_request, ui.tl_state, ui.assess_cursor],
-                         [ui.frame_reply, ui.tl_state, ui.tl_html, ui.track_sel, ui.render_btn, ui.export_btn, ui.clip_info, ui.undo_push],
+                         [ui.frame_reply, ui.tl_state, ui.tl_html, ui.track_sel, ui.render_btn, ui.export_btn, ui.clip_info, ui.undo_push, ui.monitor],
                          trigger_mode='multiple', api_visibility='private', show_progress='hidden', **ui.timeline_queue)
     ui.track_del.change(ui.wrap(ui.on_del_track), [ui.track_del, ui.tl_state, ui.task_idx],
                      [ui.tl_state, ui.tl_html, ui.track_sel, ui.monitor, ui.render_btn,

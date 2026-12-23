@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 import tomllib
-import uvicorn
+from .update_service import Updates
 from contextlib import contextmanager
 from importlib import metadata
 from pathlib import Path
@@ -628,6 +628,9 @@ def build_editor(ui):
 app = build_editor(_editor)
 _fast = fastapi.FastAPI(lifespan=app.workspace_pages.lifespan)
 _fast.add_middleware(workspace_sessions.EditorIndex)
+_updates = Updates(app.workspace_pages, _SETTINGS_VERSION, globals().get('_LISTEN_PORT', 7860),
+                   globals().get('_UPDATE_LEASE') if not _PORTABLE else None)
+_updates.mount(_fast)
 _fast.add_api_route('/editor/page', app.workspace_pages.receive, methods=['POST'], include_in_schema=False)
 _fast.add_api_route('/editor/upload', app.workspace_pages.upload, methods=['POST'], include_in_schema=False)
 _fast.add_api_route('/gradio_api/upload', upload_cache.unscoped, methods=['POST'], include_in_schema=False)
@@ -640,7 +643,6 @@ _fast = gr.mount_gradio_app(_fast, app, path="/", css=NLE_CSS + PROCESSING_CSS +
 
 if __name__ == "__main__":
     try:
-        uvicorn.run(_fast, host="127.0.0.1", port=globals().get('_LISTEN_PORT', 7860),
-                    proxy_headers=False, access_log=False)
+        _updates.serve(_fast)
     finally:
         _discard_wemm()

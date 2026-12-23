@@ -10,6 +10,7 @@ from .timeline_state import (
     _range_clip,
     _replace_task,
     _set_selection,
+    _switch_media,
 )
 from .timeline_view import _tracksel_upd
 
@@ -91,11 +92,16 @@ def on_frame_edit(ui, text, state, assess_cursor=None):
             raise ValueError
         if not current():
             return reply(error='操作已过期。')
+        _switch_media(task, after, copy_from=req.get('target') if op == 'copy' else None)
+        html, movie = ui._render_task(after, state)
+        if not current():
+            return reply(error='操作已过期。')
+        monitor = {'monitor': movie} if task.get('video_path') != after.get('video_path') else {}
         _mark_track_write(req, assess_cursor)
         latest = _replace_task(ui._edit_state(state), after)
-        return dict(reply(ok=True), tl_state=latest, tl_html=ui._render_task(after, latest)[0],
+        return dict(reply(ok=True), tl_state=latest, tl_html=html,
                     track_sel=_tracksel_upd(after), clip_info=ui._selected_info(after),
-                    undo_push=history, **ui._btns_upd(latest))
+                    undo_push=history, **monitor, **ui._btns_upd(latest))
     except (OSError, ValueError, KeyError, IndexError, TypeError, OverflowError, RecursionError):
         return reply(error='帧位置或目标轨道不可用，请重新选择。')
 

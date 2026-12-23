@@ -3,6 +3,7 @@ import json
 import math
 import os
 import re
+import uuid
 from dataclasses import asdict, dataclass, field
 from . import scene_ui
 from .agent import tools as T
@@ -101,9 +102,12 @@ class Task:
     run_dir: "str | None" = None
     clips: list = field(default_factory=list)   # 最近渲染片段文件（兼容旧键）
     input_path: str | None = None
+    global_description: str = ""
 
     def to_dict(self):
         d = asdict(self)
+        if not self.global_description:
+            d.pop('global_description')
         if self.input_path is None and self.video_path:
             d.pop("input_path")  # 旧格式 Task 不声明原片身份。
         d["tracks"] = [t.to_dict() if isinstance(t, Track) else t
@@ -119,7 +123,7 @@ class Task:
                 if track.id == d.get("active_track", "source") and track.frame_pins is None:
                     track.frame_pins = list(d["frame_pins"])
         return Task(id=d["id"], name=d["name"], video_path=d["video_path"],
-                    input_path=d.get("input_path"),
+                    input_path=d.get("input_path"), global_description=d.get("global_description", ""),
                     tracks=tracks,
                     active_track=d.get("active_track", "source"),
                     track_seq=d.get("track_seq", 0),
@@ -392,14 +396,95 @@ def _scene_basis(task):
 
 
 def _scene_can_recut(task, media, timing):
-    prior = task.get('_scene_timing')
-    if not (prior or task.get('track_seq') or task.get('kept_pts') or 'frame_pins' in task or any(
-            t['kind'] != 'source' or t['clips'] or 'frame_pins' in t or t.get('undo_stack') or t.get('history_limit')
-            for t in task['tracks'])):
-        return True
+    """是否能沿用本轨的图钉和关键帧，不控制其他轨或阻止合法重切。"""
     if task['duration'] != media['duration'] or task['fps'] != media['fps']:
         return False
+    prior = task.get('_scene_timing')
     if prior:
         return prior == timing
     return (timing['orig_duration'] == timing['clean_duration'] == timing['end'] == task['duration']
-            and timing['good_intervals'] == [[0, task['duration']]])
+            and timing['good_intervals'] == [[0, task['duration']]] and not timing['seams'])
+
+
+# 非活动轨的媒体只停放在服务端，不进入浏览器的轨道增删历史。
+_TRACK_MEDIA = ('video_path', 'duration', 'fps', 'kept_pts', 'thumbs', 'compilation', 'clips',
+                'run_dir', '_scene_input', '_scene_timing', '_scene_prep', '_preview_original',
+                '_preview_cache', 'global_description')
+
+
+def _recut_entry(task, token):
+    # 剪点与媒体成对保存；不把整个项目、其他轨或历史本身递归放进快照。
+    media = {k: task[k] for k in _TRACK_MEDIA if k in task}
+    track = {k: v for k, v in _active(task).items() if k != 'undo_stack'}
+    return dict(token=token, track=copy.deepcopy(track), media=media, basis=_scene_basis(task))
+
+
+def _recut_undo_msg(ui, before, after):
+    from .agent.project_state import _MAX_STACK
+    owner = before['active_track']
+    token = uuid.uuid4().hex
+    bank = dict(before.get('_recuts', {}))
+    undo = bank.get(owner, {}).get('undo', []) + [_recut_entry(before, token)]
+    # 浏览器按用户上限裁剪所有操作；服务端只缓存有限的媒体边界，保存时只收仍在栈中的项。
+    bank[owner] = dict(undo=undo[-_MAX_STACK:], redo=[])
+    after['_recuts'] = bank
+    snap = dict(kind='recut', task_id=before['id'], track_id=owner, token=token)
+    return json.dumps(dict(nonce=ui.time.time_ns(), snap=snap))
+
+
+def _replay_recut(task, payload):
+    owner = task['active_track']
+    if (set(payload) != {'task_id', 'track_id', 'n', 'kind', 'token', 'undo', 'base'}
+            or type(payload['undo']) is not bool or _active(task)['kind'] != 'edit'):
+        raise ValueError('重切历史无效')
+    src, dst = ('undo', 'redo') if payload['undo'] else ('redo', 'undo')
+    stacks = task['_recuts'][owner]
+    if not stacks[src] or stacks[src][-1]['token'] != payload['token']:
+        raise ValueError('重切历史已过期')
+    entry = stacks[src][-1]
+    track = dict(entry['track'], name=_active(task)['name'], undo_stack=[])
+    updated = {k: v for k, v in task.items() if k not in _TRACK_MEDIA}
+    updated.update(entry['media'])
+    updated['tracks'] = [track if row['id'] == owner else row for row in task['tracks']]
+    reverse = _recut_entry(task, entry['token'])
+    basis = _scene_basis(updated)
+    if (not basis or not basis[1] or basis != entry.get('basis', basis)
+            or not reverse['basis'] or reverse['basis'][:2] != basis[:2]):
+        raise ValueError('媒体已变化')
+    updated['_recuts'] = {**task['_recuts'], owner: {
+        src: stacks[src][:-1], dst: stacks[dst] + [reverse]}}
+    return updated
+
+
+def _park_media(before, after):
+    if '_track_media' not in before and '_scene_timing' not in before and '_scene_timing' not in after:
+        # 不能把缺少原片绑定的旧工程升级为已验证的多轨时间基。
+        if '_scene_input' in before or _input_path(before) != before.get('video_path'):
+            return
+        if all(before.get(k) == after.get(k) for k in ('video_path', 'kept_pts', 'global_description')):
+            return
+    bank = dict(before.get('_track_media', {}))
+    current = {k:before[k] for k in _TRACK_MEDIA if k in before}
+    for track in before['tracks']:
+        bank.setdefault(track['id'], current)
+    bank[before['active_track']] = current
+    bank.pop(after['active_track'], None)
+    if bank:
+        after['_track_media'] = bank
+    else:
+        after.pop('_track_media', None)
+
+
+def _switch_media(before, after, *, copy_from=None):
+    if before['active_track'] == after['active_track']:
+        return after
+    target = copy_from or after['active_track']
+    saved = before.get('_track_media', {}).get(target)
+    _park_media(before, after)
+    if saved is not None:
+        for key in _TRACK_MEDIA:
+            after.pop(key, None)
+        after.update(saved)
+    if copy_from:
+        after['compilation'] = None
+    return after

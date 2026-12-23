@@ -21,7 +21,10 @@ from .source_actions import _proxy_echo
 from .timeline_state import (
     _active,
     _cur_task,
+    _local_stamp,
     _new_edit_track,
+    _park_media,
+    _recut_undo_msg,
     _replace_task,
     _scene_basis,
     _scene_can_recut,
@@ -296,6 +299,7 @@ def _publish_prep_result(ui, state, stages, video, start_video, start_task_id, s
     if ui.SCENE_LAB:
         p_state["prepared"] = state["prepared"]
         p_state["start_video"] = start_video
+        p_state["same_clean"] = state.get("same_clean", True)
     log_text = '\n'.join([*stages, log_text])
     out = {"p_log": log_text, "p_stats": "\n".join(summary) + device_ui.usage(cancel_ev), "p_state": p_state}
     send = ui.send_to_editing(p_state, video, tl_state,
@@ -389,6 +393,10 @@ def send_to_editing(ui, p_state, cur_video, tl_state_v=None,
             if isinstance(verified, dict):
                 return verified
             basis, timing = verified
+        before = task
+        rebased = ui.SCENE_LAB and (not p_state.get("same_clean", True) or not _scene_can_recut(task, media, timing))
+        if ui.SCENE_LAB and not rebased:
+            media["kept_pts"] = task.get("kept_pts") or []
         previous_pts = task.get("kept_pts") or []
         # 时间线未删帧时沿用已加载的原片预览，避免重新缓冲；真实删减则切到代理视频。
         identity = (stats.get("orig_duration") is not None
@@ -397,11 +405,18 @@ def send_to_editing(ui, p_state, cur_video, tl_state_v=None,
         preview_original = bool(ui.SCENE_LAB and identity and basis[1] is not None and new_src != orig)
         refresh_monitor = _monitor_path(task) != (orig if preview_original else new_src)
         task = {**task, **media, "active_track": track_id}
+        if ui.SCENE_LAB:
+            task['thumbs'] = media.get('thumbs', [])
+            task.pop('global_description', None)
+            task.pop('_preview_cache', None)
+            task['clips'] = []
         if act["kind"] == "edit":
             if not init_edl:
                 return {ui.prep_state: gr.update()}
             updated = dict(act, clips=init_edl, sel=-1)
             updated.pop("selSet", None)
+            if rebased:
+                updated.pop('frame_pins', None)
             task["tracks"] = [updated if t["id"] == track_id else t for t in task["tracks"]]
         else:
             new_track = _new_edit_track(task, init_edl)
@@ -411,6 +426,7 @@ def send_to_editing(ui, p_state, cur_video, tl_state_v=None,
             task['_preview_original'] = preview_original
             task["_scene_input"] = orig
             task['_scene_timing'] = timing
+            _park_media(before, task)
             task["_scene_prep"] = dict(prepared, task_id=task["id"], track_id=task["active_track"],
                                        original=basis[:2])
             if not scene_ui.matches(task, _active(task), task["_scene_prep"]):
@@ -418,7 +434,11 @@ def send_to_editing(ui, p_state, cur_video, tl_state_v=None,
             _set_selection(_active(task), {"sel": 0})
         # 默认轨的空快照也要进入新轨的撤销栈。信箱带项目和轨道 ID。
         _active(task)["history_limit"] = max(act.get("history_limit", 0), len(act["clips"]), len(init_edl))
-        upd[ui.undo_push] = ui._edl_undo_msg(task, act["clips"], act, kept_pts=previous_pts)
+        if ui.SCENE_LAB and act['kind'] == 'edit':
+            upd[ui.undo_push] = _recut_undo_msg(ui, before, task)
+        else:
+            upd[ui.undo_push] = ui._edl_undo_msg(task, act["clips"], act,
+                                                  kept_pts=[] if act['kind']=='source' else previous_pts)
         upd[ui.tl_state] = _replace_task(state, task)
         if state["active_task"] != task["id"]:
             return upd  # 后台项目不重绘前台的监视器、轨道和信息卡
@@ -500,9 +520,9 @@ def _check_prepared_timing(ui, task, state, track_id, target_task_id, tail_job, 
                                    seams=list(prepared['seams'])), media['duration'])
     except ValueError:
         return {ui.log_all: _SCENE_TIME_WARNING}
-    if not _scene_can_recut(task, media, timing):
+    if (getattr(job, 'scene_measurement', None) is not prepared or prepared['video'] != media['video_path']
+            or not prepared.get('stamp') or _local_stamp(media['video_path']) != prepared['stamp']):
         return {ui.log_all: _SCENE_TIME_WARNING}
-    media['kept_pts'] = task.get('kept_pts') or []
     return basis, timing
 
 
@@ -535,12 +555,11 @@ def clear_prep_outputs(ui, p_state, prep_state, cur_video=None):
 
 
 def _verify_and_measure(ui, state, cancel_ev, start_video, report):
-    # 重新生成同一净片；不同或无法核实则不能把历史挂到新媒体上。
+    # 对比重开的净片；内容变化时改用新时间基，旧媒体随本次撤销记录保留。
     if cancel_ev.verify_clean:
         report(.85, "正在核对处理后的视频")
         state['verifying'] = True
-        if not filecmp.cmp(start_video, state['stats']['proxy'], shallow=False):
-            raise ValueError(_SCENE_TIME_WARNING)
+        state['same_clean'] = filecmp.cmp(start_video, state['stats']['proxy'], shallow=False)
         state['verifying'] = False
     report(.86, "测量模糊、运动与抖动")
     started = ui.time.monotonic()

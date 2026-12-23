@@ -160,11 +160,12 @@ class Pages:
         self.next_sweep = 0
         self.wake = threading.Event()
         self.stopping = False
+        self.switching = False
 
     @contextmanager
     def using(self, session, state, *, continuing=False):
         with self.lock:
-            if not session or not isinstance(session, str) or len(session) > 256 or session in self.retired:
+            if self.switching or not session or not isinstance(session, str) or len(session) > 256 or session in self.retired:
                 raise gr.Error('页面已失效，请刷新。', print_exception=False)
             if session not in self.pages:
                 self.pages[session] = Page(self.home, session)
@@ -228,7 +229,7 @@ class Pages:
             raise ValueError
         with self.lock:
             page = next((p for p in self.pages.values() if p.token == token and p.issued), None)
-            if not page or page.closing:
+            if self.switching or not page or page.closing:
                 raise ValueError
             page.seen = time.monotonic()
             page.disconnected = None

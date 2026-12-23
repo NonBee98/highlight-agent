@@ -496,6 +496,9 @@ def verify_packets(packets, anchors, length, cancel, min_last_pts, trace):
             check(cancel)
             fields = line.rstrip().split(b',')
             if fields[0] == b'stream':
+                # 有附加元数据时，ffprobe 的 CSV 可能给未请求的 side data 留一个空列。
+                if len(fields) == 5 and fields[-1] == b'':
+                    fields.pop()
                 if stream or fields[1:] != [b'h264', b'0', b'1/1000000']:
                     raise ValueError
                 stream = True

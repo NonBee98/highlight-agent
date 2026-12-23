@@ -214,7 +214,7 @@ def _pins(values, duration):
     return pins
 
 
-def _tracks(rows, active, duration, *, server=False, bridge=False):
+def _tracks(rows, active, duration, *, server=False, bridge=False, lengths=None, delta=None):
     tracks = []
     ids, names = set(), set()
     optional = {'sel', 'selSet', 'history_limit', 'frame_pins'}
@@ -231,12 +231,16 @@ def _tracks(rows, active, duration, *, server=False, bridge=False):
         _require(tid not in ids and name not in names and '|' not in name, "轨道名或标识无效")
         ids.add(tid)
         names.add(name)
-        clips = _clips(row['clips'], duration, server=server)
+        bound = (lengths or {}).get(tid, duration)
+        # 增删历史只回放变更行。旁轨的旧占位行可能来自已被裁剪的另一时间基。
+        if delta is not None and tid != delta and number:
+            bound = 10_000_000
+        clips = _clips(row['clips'], bound, server=server)
         _require(number or not clips, "源轨不能有切片")
         track = {'id': tid, 'name': name, 'kind': row['kind'], 'clips': clips,
                  **_selection(row, len(clips))}
         if 'frame_pins' in row:
-            track['frame_pins'] = _pins(row['frame_pins'], duration)
+            track['frame_pins'] = _pins(row['frame_pins'], bound)
         limit = _number(row.get('history_limit', 0), 0, _MAX_CLIPS, integer=True)
         if limit or len(clips) > 500:
             track['history_limit'] = max(limit, len(clips))
@@ -286,12 +290,44 @@ def _media_kind(row):
     return 'legacy' if '_scene_input' in row else 'source'
 
 
+def _timeline(data, saving, row):
+    _fields(data, {'duration', 'fps'}, {'kept_pts', 'scene_timing', 'global_description'}, server=saving)
+    length = _number(data['duration'], .000001, 10_000_000)
+    entry = dict(duration=length, fps=_number(data['fps'], .000001, 100_000),
+                 kept_pts=_points(data.get('kept_pts', []), length))
+    timing_key = '_scene_timing' if saving else 'scene_timing'
+    if timing_key in data:
+        entry['scene_timing'] = scene_timing(data[timing_key], length)
+    if 'global_description' in data:
+        entry['global_description'] = _text(data['global_description'], 300)
+    if saving:
+        original = _path(row.get('input_path', row.get('_scene_input') or row.get('video_path')))
+        _require(_path(data.get('_scene_input') if timing_key in data else data.get('video_path')) == original,
+                 '轨道不属于同一原片')
+    return entry
+
+
+def _timelines(row, saving, active, kind):
+    raw = row.get('_track_media' if saving else 'timelines', {})
+    _require(type(raw) is dict and len(raw) <= 4096 and (not raw or kind in ('source', 'clean')),
+             '轨道媒体表无效')
+    result = {}
+    for key, data in raw.items():
+        _require(key != active and _track_number(key) <= _MAX_SEQ, '轨道媒体归属错误')
+        result[key] = _timeline(data, saving, row)
+    return result
+
+
+def _lengths(task):
+    return {k:v['duration'] for k,v in task.get('timelines', {}).items()}
+
+
 def _tasks(data, saving):
     tasks = {}
     multi = saving or data['version'] == _VERSION
     required = _TASK | {'media_kind'} if multi and not saving else _TASK
     for row in _list(data['tasks'], 128):
-        _fields(row, required, {'track_seq', 'kept_pts', 'scene_timing', 'frame_pins'}, server=saving)
+        _fields(row, required, {'track_seq', 'kept_pts', 'scene_timing', 'frame_pins', 'global_description', 'timelines'}, server=saving)
         kind = _media_kind(row) if saving else row.get('media_kind')
         if multi:
             _require(kind in ('source', 'clean', 'proxy', 'legacy', 'empty'), "项目素材类型无效")
@@ -302,7 +338,9 @@ def _tasks(data, saving):
                     else _number(row['duration'], .000001, 10_000_000))
         fps = _number(row['fps'], .000001, 100_000)
         active = row['active_track']
-        tracks = _tracks(row['tracks'], active, duration, server=saving)
+        bank = _timelines(row, saving, active, kind)
+        tracks = _tracks(row['tracks'], active, duration, server=saving,
+                         lengths={key:info['duration'] for key,info in bank.items()})
         high = max(_track_number(t['id']) for t in tracks)
         seq = _number(row.get('track_seq', 0), 0, _MAX_SEQ, integer=True)
         _require(saving or (seq >= high and 'track_seq' in row and 'kept_pts' in row),
@@ -310,6 +348,13 @@ def _tasks(data, saving):
         tasks[tid] = {'id': tid, 'name': _name(row['name']), 'duration': duration, 'fps': fps,
                       'kept_pts': _points(row.get('kept_pts', []), duration), 'tracks': tracks,
                       'active_track': active, 'track_seq': max(seq, high)}
+        if bank:
+            _require(multi and all(_track_number(k) <= max(seq, high) for k in bank))
+            _require(all(t['id'] == active or t['id'] in bank for t in tracks), '缺少非活动轨的时间轴')
+            tasks[tid]['timelines'] = bank
+        if 'global_description' in row:
+            _require(kind != 'empty', '空白项目不能包含全局描述')
+            tasks[tid]['global_description'] = _text(row['global_description'], 300)
         if 'frame_pins' in row:
             _require(not any('frame_pins' in t for t in tracks), '图钉归属冲突')
             tasks[tid]['frame_pins'] = _pins(row['frame_pins'], duration)
@@ -338,7 +383,8 @@ def _unique_object(pairs):
     return obj
 
 
-def _track_action(snap, task, owner, stack, saving):
+def _track_action(snap, task, owner, stack, saving, bound):
+    lengths = {**_lengths(task), owner: bound}
     _fields(snap, {'kind', 'task_id', 'track_id', 'before', 'after'})
     for side in ('before', 'after'):
         target = snap[side]
@@ -346,7 +392,7 @@ def _track_action(snap, task, owner, stack, saving):
                 {'removed'} if saving else ())
         _require(target['task_id'] == task['id'], "轨道历史跨项目")
         target['tracks'] = _tracks(target['tracks'], target['active_track'], task['duration'],
-                                   bridge=saving)
+                                   bridge=saving, lengths=lengths, delta=target['changed_id'])
         _require(all(_track_number(t['id']) <= task['track_seq'] for t in target['tracks']),
                  "轨道历史编号越界")
     before, after = snap['before'], snap['after']
@@ -367,7 +413,7 @@ def _track_action(snap, task, owner, stack, saving):
     if 'removed' in missing:
         supplied = missing.pop('removed')
         _require(type(supplied) is dict and supplied.get('id') == changed, '轨道删除条件无效')
-        checked = _tracks([present['tracks'][0], supplied], changed, task['duration'], bridge=True)
+        checked = _tracks([present['tracks'][0], supplied], changed, task['duration'], bridge=True, lengths=lengths)
         row = next(t for t in present['tracks'] if t['id'] == changed)
         _require(checked[-1] == row, '轨道删除条件不一致')
     # 顶层 track_id 永远是 after 的激活轨。撤销后同一条记录会移到
@@ -377,25 +423,67 @@ def _track_action(snap, task, owner, stack, saving):
              and owner == (before if stack == 'undo' else after)['track_id'], "轨道历史归属无效")
 
 
-def _snapshot(text, task, owner, stack, saving):
+def _recut_key(tid, owner, token):
+    return f'recut_{tid}_{owner}_{token}'
+
+
+def _recut_snapshot(snap, task, owner, stack, live, media, offset):
+    saving = live is not None
+    fields = {'kind', 'task_id', 'track_id', 'token'}
+    if not saving:
+        fields.update(('timeline', 'track'))
+    _fields(snap, fields, {'t'})
+    token = snap['token']
+    _require(task.get('media_kind') in ('source', 'clean') and owner != 'source'
+             and snap['track_id'] == owner and type(token) is str and re.fullmatch('[0-9a-f]{32}', token),
+             '重切历史归属错误')
+    if saving:
+        # 只从同项目同轨服务端栈顶依次取回，浏览器不能指定路径、时间基或替换切片。
+        entries = live.get('_recuts', {}).get(owner, {}).get(stack, [])
+        _require(offset < len(entries) and entries[-1-offset]['token'] == token, '重切历史已变化')
+        entry = entries[-1-offset]
+        raw, row = entry['media'], entry['track']
+    else:
+        raw, row = snap.pop('timeline'), snap.pop('track')
+    timeline = _timeline(raw, saving, live)
+    duration = timeline['duration']
+    source = dict(id='source', kind='source', name='默认', clips=[])
+    track = _tracks([source, row], owner, duration, server=saving)[1]
+    if 't' in snap:
+        _number(snap['t'], 0, duration + .001)
+    if saving:
+        snap.update(timeline=timeline, track=track)
+        if 'scene_timing' in timeline:
+            media[_recut_key(task['id'], owner, token)] = _path(raw['video_path'])
+    else:
+        stacks = task.setdefault('_recuts', {}).setdefault(owner, dict(undo=[], redo=[]))
+        _require(sum(map(len, stacks.values())) < _MAX_STACK and all(
+            e['token'] != token for entries in stacks.values() for e in entries), '重切历史重复或超限')
+        stacks[stack].insert(0, dict(token=token, media=timeline, track=track))
+    return duration
+
+
+def _snapshot(text, task, owner, stack, saving, bound):
     try:
         snap = json.loads(text, object_pairs_hook=_unique_object)
     except (ValueError, RecursionError, OverflowError):
         raise ValueError("操作历史不是有效 JSON") from None
     _require(type(snap) is dict and snap.get('task_id') == task['id'], "操作历史跨项目")
+    if snap.get('kind') == 'recut':
+        return snap
     if snap.get('kind') == 'tracks':
-        _track_action(snap, task, owner, stack, saving)
+        _track_action(snap, task, owner, stack, saving, bound)
     elif snap.get('kind') == 'pin':
         _fields(snap, {'kind', 'task_id', 'track_id', 'at', 'index', 'added'})
         _require(snap['track_id'] == owner, "图钉历史跨轨道")
-        _require(_number(snap['at'], 0, task['duration']) < task['duration'], "图钉时间越界")
+        _require(_number(snap['at'], 0, bound) < bound, "图钉时间越界")
         _number(snap['index'], 0, _MAX_PINS - 1, integer=True)
         _require(type(snap['added']) is bool, "图钉操作无效")
     elif snap.get('kind') == 'pin_move':
         _fields(snap, {'kind', 'task_id', 'track_id', 'from_at', 'to_at'})
         _require(snap['track_id'] == owner, "图钉历史跨轨道")
         for key in ('from_at', 'to_at'):
-            _require(_number(snap[key], 0, task['duration']) < task['duration'], "图钉时间越界")
+            _require(_number(snap[key], 0, bound) < bound, "图钉时间越界")
         _require(snap['from_at'] != snap['to_at'], "图钉未移动")
     else:
         _fields(snap, {'task_id', 'track_id', 'edl', 'kf'}, {'sel', 'selSet', 'n', 'restore_kf'})
@@ -403,9 +491,9 @@ def _snapshot(text, task, owner, stack, saving):
         _require(snap['track_id'] == owner, "切片历史跨轨道")
         if 'n' in snap:
             _number(snap['n'], 1, 2**53 - 1, integer=True)
-        snap['edl'] = _clips(snap['edl'], task['duration'])
+        snap['edl'] = _clips(snap['edl'], bound)
         _require(owner != 'source' or not snap['edl'], "源轨历史不能有切片")
-        snap['kf'] = _points(snap['kf'], task['duration'])
+        snap['kf'] = _points(snap['kf'], bound)
         snap.update(_selection(snap, len(snap['edl'])))
     return snap
 
@@ -428,6 +516,8 @@ def _migrate_pins(task, mem):
         status = {}
         for side in ('undo', 'redo'):
             for snap in reversed(entry.get(side, [])):
+                if snap.get('kind') == 'recut':
+                    break
                 if snap.get('kind') == 'pin':
                     status.setdefault(snap['at'], snap['added'] == (side == 'undo'))
                 elif snap.get('kind') == 'pin_move':
@@ -448,7 +538,7 @@ def _migrate_pins(task, mem):
             tracks[owner].setdefault('frame_pins', []).append(at)
 
 
-def _memory(raw, tasks, saving):
+def _memory(raw, tasks, saving, sources, media):
     _require(type(raw) is dict, "操作历史无效")
     mem = {}
     remaining = _MAX_HISTORY
@@ -462,18 +552,27 @@ def _memory(raw, tasks, saving):
         # 已删除的轨道仍可能通过 before/after 恢复，按历史高水位而非当前轨道过滤。
         _require(_track_number(owner) <= task['track_seq'], "操作历史轨道越界")
         _fields(item, {'undo', 'redo'}, {'t'})
+        bound = _lengths(task).get(owner, task['duration'])
         history = {}
         if task.get('media_kind') == 'empty':
             _require(not item['undo'] and not item['redo'] and item.get('t', 0) == 0,
                      "空白项目不能包含操作历史")
         if 't' in item:
-            history['t'] = _number(item['t'], 0, task['duration'] + .001)
+            history['t'] = _number(item['t'], 0, bound + .001)
         for stack in ('undo', 'redo'):
             history[stack] = []
-            for text in _list(item[stack], _MAX_STACK):
+            # 从下一步往回走，跨过重切后，旧剪点、关键帧和图钉按旧媒体的时长校验。
+            duration = bound
+            offset = 0
+            for text in reversed(_list(item[stack], _MAX_STACK)):
                 remaining -= _history_size(text)
                 _require(remaining >= 0, "项目操作历史过大")
-                history[stack].append(_snapshot(text, task, owner, stack, saving))
+                snap = _snapshot(text, task, owner, stack, saving, duration)
+                if snap.get('kind') == 'recut':
+                    duration = _recut_snapshot(snap, task, owner, stack, sources.get(tid), media, offset)
+                    offset += 1
+                history[stack].append(snap)
+            history[stack].reverse()
         mem[key] = history
     # tl_sync 以 max(500, history_limit) 校验 EDL。手动删片后当前片数可能
     # 已低于原始片数；恢复已删除轨时也要能撤销它原来那份长 EDL。
@@ -496,7 +595,7 @@ def _memory(raw, tasks, saving):
     return mem
 
 
-def _view(raw, active, tasks, saving):
+def _view(raw, active, tasks, saving, sources=None, media=None):
     _fields(raw, _VIEW)
     _require(raw['task_id'] == active['id'] and raw['track_id'] == active['active_track'],
              "当前项目或轨道已切换")
@@ -513,7 +612,7 @@ def _view(raw, active, tasks, saving):
             't': _number(raw['t'], 0, active['duration'] + .001 if active['duration'] else 0),
             'zoom': _number(raw['zoom'], 1, 8), 'scroll': _number(raw['scroll'], 0, float_info.max),
             'rate': rate, 'loop': raw['loop'],
-            'mem': _memory(raw['mem'], tasks, saving)}
+            'mem': _memory(raw['mem'], tasks, saving, sources or {}, media)}
 
 
 def _encode_view(view, ids):
@@ -547,18 +646,38 @@ def pack(state, view) -> tuple[dict, dict]:
     _fields(state, {'tasks', 'active_task'}, server=True)
     tasks, seq = _tasks(state, saving=True)
     active = state['active_task']
-    validated = _view(view, tasks[active], tasks, saving=True)
     _require(type(state.get('_source', {})) is dict, "项目源无效")
     media = {}
+    sources = {row['id']: row for row in state['tasks']}
+    validated = _view(view, tasks[active], tasks, saving=True, sources=sources, media=media)
     for t in state['tasks']:
         tid = t['id']
         kind = tasks[tid]['media_kind']
         if kind != 'empty':
             media[tid] = _path(t.get('video_path'))
+        for track_id, entry in tasks[tid].get('timelines', {}).items():
+            if 'scene_timing' in entry:
+                media[f'track_{tid}_{track_id}'] = _path(t['_track_media'][track_id]['video_path'])
         if kind in ('clean', 'proxy'):
             media['original_' + tid] = _path(t.get('input_path', t.get('_scene_input')))
     return {'version': _VERSION, 'tasks': list(tasks.values()), 'task_seq': seq,
             'active_task': active, 'view': _encode_view(validated, {k: k for k in tasks})}, media
+
+
+def _unpark(entry, original, paths, key):
+    parked = dict(entry, video_path=original, thumbs=[], compilation=None, clips=[], run_dir=None)
+    if 'scene_timing' in parked:
+        parked['_scene_timing'] = parked.pop('scene_timing')
+        parked['_scene_input'] = original
+        parked['video_path'] = paths[key]
+    return parked
+
+
+def _revisions(task):
+    for owner, stacks in task.get('_recuts', {}).items():
+        for entries in stacks.values():
+            for entry in entries:
+                yield _recut_key(task['id'], owner, entry['token']), entry
 
 
 def unpack(document, media, new_task_id) -> tuple[dict, dict]:
@@ -572,6 +691,10 @@ def unpack(document, media, new_task_id) -> tuple[dict, dict]:
     required = {tid for tid, t in tasks.items() if t.get('media_kind') != 'empty'}
     required.update('original_' + tid for tid, t in tasks.items()
                     if 'scene_timing' in t or t.get('media_kind') == 'proxy')
+    required.update(f'track_{tid}_{track_id}' for tid,t in tasks.items()
+                    for track_id,entry in t.get('timelines', {}).items() if 'scene_timing' in entry)
+    required.update(key for t in tasks.values() for key, entry in _revisions(t)
+                    if 'scene_timing' in entry['media'])
     if document['version'] == 1:
         required.add('source')
     _fields(media, required)
@@ -601,6 +724,12 @@ def unpack(document, media, new_task_id) -> tuple[dict, dict]:
                     or video != paths['source']):
                 # 不能把旧工程共用的上传框作为成片页的原片。
                 task['_scene_input'] = None
+        for track_id, entry in task.pop('timelines', {}).items():
+            key = f'track_{old}_{track_id}'
+            task.setdefault('_track_media', {})[track_id] = _unpark(entry, original, paths, key)
+        for key, entry in _revisions(task):
+            entry['media'] = _unpark(entry['media'], original, paths, key)
+            entry['track']['undo_stack'] = []
         task.update(id=new, video_path=video, input_path=original, thumbs=[],
                     run_dir=None, compilation=None, clips=[])
         state['tasks'].append(task)

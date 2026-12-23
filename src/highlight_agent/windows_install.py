@@ -29,7 +29,8 @@ nle_base_styles nle_controls nle_files nle_inspector nle_menu nle_pins nle_playb
 nle_processing nle_settings nle_shortcuts nle_state nle_timeline nle_workspace_styles paths prep_actions
 prep_defaults processing_jobs project_actions project_folder project_ui provider_settings
 runtime_setup scene_actions scene_ui settings_hub source_actions timeline_state
-timeline_updates timeline_view ui_scale upload_cache weight_manager weight_panel_transfer weight_ui
+timeline_updates timeline_view ui_scale update_install update_restart update_service update_source update_ui
+upload_cache weight_manager weight_panel_transfer weight_ui
 weight_win win_media windows_install workspace_drafts workspace_sessions workspace_split
 workspace_store workspace_ui'''
 _AGENT = '''__init__ acceleration assessment_runtime clip_assessment config core device_ui event_focus

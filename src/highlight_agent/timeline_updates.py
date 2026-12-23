@@ -14,7 +14,9 @@ from .timeline_state import (
     _matches_track,
     _new_edit_track,
     _norm_clips,
+    _park_media,
     _replace_task,
+    _replay_recut,
     _set_selection,
     _source_track,
 )
@@ -24,7 +26,7 @@ from .timeline_view import _tracksel_upd
 def _tl_update(ui, edl, clips, src, run_dir=None, kept_pts=None,
                compilation=None, frames_dir=None, state=None,
                default_source="ai", target_task_id=None, target_track_id=None,
-               strict_target=False, scene_prep=None, overwrite_track=False):
+               strict_target=False, scene_prep=None, overwrite_track=False, global_description=None):
     duration, fps, kept_pts, thumbs = _timeline_media(ui,
         state, target_task_id, scene_prep, edl, src, run_dir, kept_pts, frames_dir)
     edl = _norm_clips(edl, default_source=default_source)
@@ -46,9 +48,14 @@ def _tl_update(ui, edl, clips, src, run_dir=None, kept_pts=None,
         if scene_prep is not None and (not task or task["active_track"] != target_track_id
                                        or not scene_ui.matches(task, _active(task), scene_prep)):
             raise ValueError(scene_ui.PREP_REQUIRED)
-        task = dict(task or _cur_task(state))
+        original_task = task or _cur_task(state)
+        task = dict(original_task)
         if "input_path" in task and (not src or src not in (task["video_path"], _input_path(task))):
             raise RuntimeError("项目素材已变化，未写入处理结果")
+        if global_description is not None:
+            task['global_description'] = global_description
+        elif task.get('video_path') != src:
+            task.pop('global_description', None)
         tracks = [dict(t) for t in task["tracks"]]
         if target_track_id in [t.get("id") for t in tracks]:
             task["active_track"] = target_track_id
@@ -56,7 +63,7 @@ def _tl_update(ui, edl, clips, src, run_dir=None, kept_pts=None,
         if edl and scene_prep is not None and overwrite_track is not True:
             before = dict(task)
             result_track = _new_edit_track(task, edl)
-            _set_selection(result_track, {"sel": 0, "selSet": [0]})
+            _set_selection(result_track, {} if global_description else {"sel": 0, "selSet": [0]})
             result_track["history_limit"] = len(edl)
             tracks.append(result_track)
             task.update(tracks=tracks, active_track=result_track["id"], compilation=None)
@@ -68,7 +75,7 @@ def _tl_update(ui, edl, clips, src, run_dir=None, kept_pts=None,
                 tracks.append(act)
             else:
                 act = dict(act, clips=edl)
-                _set_selection(act, {"sel": 0} if scene_prep and edl else {})
+                _set_selection(act, {"sel": 0} if scene_prep and edl and not global_description else {})
                 tracks = [act if t["id"] == act["id"] else t for t in tracks]
             task["active_track"] = act["id"]
             if previous["clips"] != edl or (task.get("kept_pts") or []) != kept_pts:
@@ -84,6 +91,8 @@ def _tl_update(ui, edl, clips, src, run_dir=None, kept_pts=None,
             task["compilation"] = compilation
         if clips is not None:
             task["clips"] = clips
+        if task['active_track'] != original_task['active_track'] or global_description is not None:
+            _park_media(original_task, task)
         state = _replace_task(state, task)
     else:
         state = dict(state or {})
@@ -169,6 +178,7 @@ def on_kf_edit(ui, text, state, assess_cursor=None):
     task = dict(task)
     _mark_track_write(request, assess_cursor)
     task["kept_pts"] = pts
+    _park_media(_cur_task(state), task)
     act = _active(task)
     if act["kind"] == "edit":
         tracks = [dict(t) for t in task["tracks"]]
@@ -220,6 +230,17 @@ def on_tl_sync(ui, text, state, assess_cursor=None):
         payload = json.loads(text)
         if not isinstance(payload, dict) or not _edit_matches(task, payload, assess_cursor):
             return {"tl_state": gr.update(), "tl_html": gr.update()}
+        if payload.get('kind') == 'recut':
+            rebuilt = _replay_recut(task, payload)
+            html, monitor = ui._render_task(rebuilt, state)
+            if (not monitor or _cur_task(state) is not task or ui._busy(task)
+                    or state.get('_source', {}).get('expired')):
+                raise ValueError('重切回放已过期')
+            info = ui._selected_info(rebuilt)
+            _mark_track_write(payload, assess_cursor)
+            state = _replace_task(ui._edit_state(state), rebuilt)
+            return {'tl_state': state, 'tl_html': html, 'monitor': monitor,
+                    'clip_info': info, **ui._btns_upd(state)}
         new_edl = _history_clips(payload["edl"], dur, max(500, act.get("history_limit", 0)))
         if type(payload.get('restore_kf', True)) is not bool:
             raise ValueError("非法关键帧操作")
@@ -232,6 +253,8 @@ def on_tl_sync(ui, text, state, assess_cursor=None):
                 "clip_info": gr.update(value="⚠️ 撤销数据无效，已忽略", visible=True)}
     state = ui._edit_state(state)
     task = dict(task, kept_pts=pts) if payload.get("restore_kf", True) else dict(task)
+    if payload.get("restore_kf", True):
+        _park_media(_cur_task(state), task)
     if act["kind"] == "edit":
         tracks = [dict(t) for t in task["tracks"]]
         for t in tracks:
@@ -299,6 +322,7 @@ def on_tl_edit(ui, text, state, assess_cursor=None):
         _mark_track_write(payload, assess_cursor)
         task.update({"tracks": tracks,
                      "active_track": tracks[-1]["id"]})
+        _park_media(_cur_task(state), task)
         state = _replace_task(state, task)
         tl_html, _ = ui._render_task(task, state)
         return {"tl_state": state, "tl_html": tl_html,
