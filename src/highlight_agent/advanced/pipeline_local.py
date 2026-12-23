@@ -23,9 +23,19 @@ _PREFIX = {QWEN: 'qwen', INTERNVL: 'internvl'}
 
 def _local(path):
     path = os.fspath(path)
-    if (not isinstance(path, str) or re.match(r'^\s*(?:[a-zA-Z][\w+.-]*:|[/\\]{2})', path)
-            or not Path(path).is_file()):
-        raise ValueError('需要可读的本地文件，不支持网址或播放清单')
+    error = '需要可读的本地文件，不支持网址或播放清单'
+    if not isinstance(path, str):
+        raise ValueError(error)
+    if os.name == 'nt' and re.match(r'^[A-Za-z]:[/\\](?![/\\])', path):
+        from ..win_media import StartupError, _local_path
+        try:
+            _local_path(Path(path))
+        except StartupError:
+            raise ValueError(error) from None
+    elif re.match(r'^\s*(?:[a-zA-Z][\w+.-]*:|[/\\]{2})', path):
+        raise ValueError(error)
+    if not Path(path).is_file():
+        raise ValueError(error)
     return os.path.abspath(path)
 
 

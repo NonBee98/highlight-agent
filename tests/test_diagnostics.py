@@ -81,6 +81,13 @@ class Diagnostics(unittest.TestCase):
             self.assertIsNone(agent.ctx['motion_path'])
             self.assertEqual(list(Path(agent.run_dir).iterdir()), [])
 
+    def test_local_video_path_rejects_network_and_scheme_before_file_io(self):
+        with patch.object(Path, 'is_file', side_effect=AssertionError('unexpected file access')):
+            for invalid in ('https://example.invalid/video.mp4', 'file:///video.mp4',
+                            '//host/share/video.mp4', r'\\host\share\video.mp4', 'x://video', 'C:video'):
+                with self.subTest(path=invalid), self.assertRaises(ValueError):
+                    pipeline_local._local(invalid)
+
     def test_local_scores_stay_in_memory_for_confirmation(self):
         source = self.root / 'input.mp4'
         source.touch()
