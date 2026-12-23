@@ -16,7 +16,7 @@ from starlette.datastructures import MutableHeaders
 
 from . import upload_cache
 from .editor_sessions import _local_editor
-from .timeline_state import _cur_task, _input_path
+from .timeline_state import _active, _cur_task, _input_path
 from .workspace_drafts import Draft, slot_name
 from .workspace_store import InUse, Tree, sweep
 
@@ -112,6 +112,35 @@ class Page:
     def live(self, ui):
         if self.state is not None:
             return self.state[ui.tl_state._id]
+
+    def snapshot_on_close(self, ui, command):
+        live = self.live(ui)
+        if self.draft.snapshot(ui, live, command):
+            return True
+        # pagehide 可能早于新轨挂载。只认同一项目内仍能核对剪点和关键帧的旧轨。
+        with ui._job_lock:
+            view = command['view']
+            task = _cur_task(live)
+            if (not task or self.live(ui) is not live or live.get('_source', {}).get('expired')
+                    or type(view) is not dict or view.get('task_id') != task['id']
+                    or live['active_task'] != task['id'] or view.get('track_id') == task['active_track']):
+                return False
+            old = next((row for row in task['tracks'] if row['id'] == view.get('track_id')), None)
+            if not old or old['clips'] != command['edl']:
+                return False
+            media = task.get('_track_media', {}).get(old['id'], task)
+            if (media.get('kept_pts') or []) != command['kf']:
+                return False
+            # 历史按项目和轨道分别校验。旧轨的选区、播放头和缩放不能套在新轨上。
+            current = _active(task)
+            fresh = dict(task_id=task['id'], track_id=current['id'], t=0, zoom=1, scroll=0,
+                         rate=1, loop=False, sel=current.get('sel', -1), selSet=current.get('selSet', []),
+                         kfSel=-1, mem=view.get('mem'))
+            if fresh.keys() != view.keys():
+                raise ValueError
+            retry = dict(n=command['n'], view=fresh, edl=current['clips'], kf=task.get('kept_pts') or [])
+        # 原序号、恢复票和实时状态仍由 Draft 在写盘前检查；不在任务锁内做 I/O。
+        return self.draft.snapshot(ui, live, retry)
 
     def cancel(self, ui):
         from . import model_fetch
@@ -245,7 +274,7 @@ class Pages:
                     page.closing = True
                 page.cancel(self.ui)
                 if command.get('snapshot') and page.draft:
-                    page.draft.snapshot(self.ui, page.live(self.ui), command['snapshot'])
+                    page.snapshot_on_close(self.ui, command['snapshot'])
                 return {}
             if not page.draft:
                 raise ValueError

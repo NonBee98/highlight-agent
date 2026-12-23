@@ -8,7 +8,7 @@ from urllib.parse import quote
 import gradio as gr
 from .workspace_sessions import current_page, runs_dir
 from .workspace_store import check_user_folder
-from .workspace_drafts import content_stamp
+from .workspace_drafts import content_stamp, save_with_baseline
 from .agent import config, device_ui
 from .editor_sessions import _local_editor
 from .export_actions import _download_snapshot
@@ -243,7 +243,7 @@ def _prepare_project_open(ui, cmd, state, stage, root, name, seq, reply, recover
     baseline = None
     if current_page() and not recovery:
         from .agent.project_state import pack
-        baseline = content_stamp(pack(ready['state'], view)[0])
+        baseline = content_stamp(*pack(ready['state'], view))
     ticket = uuid.uuid4().hex
     result = reply(view=view, saved=name, ticket=ticket,
                    duration=_cur_task(ready['state'])['duration'],
@@ -291,8 +291,11 @@ def _save_project_or_export(ui, cmd, state, stage, root, name, chosen, token, re
         if _active(task)['clips'] != cmd.get('edl'):
             return reply(error="最后一次剪辑仍在同步，请稍后重新保存。")
         document, sources = pack(state, cmd['view'])
-        saved = store.save_project(root, name, document, sources)
-        _clear_snapshot(seq, content_stamp(document))
+        saved, baseline = save_with_baseline(root, name, document, sources)
+        if baseline is not None:
+            _clear_snapshot(seq, baseline)
+        else:
+            gr.Warning('项目已保存，但素材发生变化，已保留临时副本。')
     elif action in ('edl', 'video'):
         data = {k: cmd[k] for k in ('task_id', 'track_id', 'bounds', 'n')}
         tid, path, clips, _ = _download_snapshot(json.dumps(data), state)

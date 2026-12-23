@@ -407,7 +407,7 @@ def list_projects(root: str) -> list[str]:
     return [name for _, name in sorted(found, reverse=True)]
 
 
-def save_project(root: str, name: str, document: dict, media: dict[str, str]) -> str:
+def save_project(root: str, name: str, document: dict, media: dict[str, str], *, digests=None) -> str:
     """Snapshot server-selected videos before publishing a new project version."""
     with _errors("项目保存失败，请检查文件和磁盘。"):
         filename = _filename(name, _PROJECT)
@@ -420,13 +420,22 @@ def save_project(root: str, name: str, document: dict, media: dict[str, str]) ->
                         if path not in cached:
                             cached[path] = _persist(directory, store, path, verified, rollback)
                         manifest[key] = cached[path]
-            return _publish_project(directory, filename, document, manifest, rollback)
+            saved = _publish_project(directory, filename, document, manifest, rollback)
+            if digests is not None:
+                digests.update((key, entry['sha256']) for key, entry in manifest.items())
+            return saved
 
 
-def save_revision(root: str, previous: str, name: str, document: dict) -> str:
+def save_revision(root: str, previous: str, name: str, document: dict, *, media_keys=None) -> str:
     """Reuse an unchanged internal media manifest; load_project still verifies every byte."""
     with _errors(_BAD_PROJECT), _directory(root, 'write') as directory:
         _, manifest = _read_project(directory, _filename(previous, _PROJECT))
+        if media_keys is not None:
+            # The internal slot map is bound to the previous verified digests.
+            if not all(old in manifest and manifest[old]['sha256'] == digest
+                       for old, digest in media_keys.values()):
+                raise _Invalid(_BAD_PROJECT)
+            manifest = {key: manifest[old] for key, (old, _) in media_keys.items()}
         _check_inputs(document, manifest)
         return _publish_project(directory, _filename(name, _PROJECT), document, manifest)
 
