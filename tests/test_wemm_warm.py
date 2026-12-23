@@ -25,7 +25,8 @@ def _fixture():
 
     cuda = SimpleNamespace(is_initialized=lambda: False, _is_in_bad_fork=lambda: False,
                            is_available=available, device_count=lambda: int(available()),
-                           get_device_name=lambda i: 'Test')
+                           get_device_name=lambda i: 'NVIDIA Next' if os.environ['CUDA_VISIBLE_DEVICES'].startswith('GPU-abcdef12-')
+                           else 'NVIDIA Test')
     torch = SimpleNamespace(cuda=cuda, _C=SimpleNamespace(_cuda_getDeviceCount=cuda.device_count),
                             __version__='fixture', bfloat16='torch.bfloat16', device=str,
                             set_num_threads=lambda n: None, set_num_interop_threads=lambda n: None)
@@ -197,7 +198,7 @@ class WarmTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name) / 'runtime'
         self.root.mkdir()
-        self.device = accel.Device('test', 'Test', 'cuda', 0, 'GPU-12345678-1234-1234-1234-123456789abc')
+        self.device = accel.Device('test', 'NVIDIA Test', 'cuda', 0, 'GPU-12345678-1234-1234-1234-123456789abc')
         self.pool = wp._Pool()
         # The editor and its fork worker can run different interpreters. Some
         # standalone editor builds omit fcntl seal constants required by the worker.
@@ -409,7 +410,7 @@ class WarmTests(unittest.TestCase):
     def test_device_change_drops_slot_and_cold_path_keeps_selection(self):
         rt.prefetch_wemm()
         slot = self.idle()
-        other = accel.Device('next', 'Next', 'cuda', 1, 'GPU-abcdef12-1234-1234-1234-123456789abc')
+        other = accel.Device('next', 'NVIDIA Next', 'cuda', 1, 'GPU-abcdef12-1234-1234-1234-123456789abc')
         event = threading.Event()
         with patch.object(accel, '_default', 'next'), patch.object(accel, 'candidates', return_value=(other,)):
             with rt.warm_session(self.root, event) as runtime:

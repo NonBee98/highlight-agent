@@ -81,7 +81,8 @@ def _fixture():
 
     cuda = NS(is_available=lambda: True, device_count=lambda: 1, get_device_properties=properties,
               is_bf16_supported=lambda including_emulation: not including_emulation,
-              get_device_name=lambda i: 'Fake NVIDIA', mem_get_info=memory,
+              get_device_name=lambda i: 'NVIDIA Fixture' if mask == _UUID else 'NVIDIA Other',
+              mem_get_info=memory,
               set_per_process_memory_fraction=lambda n, device: setattr(cuda, 'fraction', n),
               get_per_process_memory_fraction=lambda i: cuda.fraction,
               memory_reserved=lambda i: getattr(cuda, 'pool', 0), max_memory_reserved=lambda i: 7 << 30,
@@ -167,7 +168,7 @@ class WindowsPoolTests(unittest.TestCase):
         self.model.mkdir(parents=True)
         (self.model / 'SHA256SUMS').write_bytes(_SUMS)
         (self.model / _FILE).write_bytes(_DATA)
-        self.device = accel.Device('first', 'Fixture', 'cuda', 0, _UUID)
+        self.device = accel.Device('first', 'NVIDIA Fixture', 'cuda', 0, _UUID)
         self.pool = wp._Pool()
         self.enterContext(patch.dict(os.environ, HIGHLIGHT_WIN_WARM='1', HIGHLIGHT_TEST_MARKER='private'))
         self.enterContext(patch.multiple(rt, _ROOT=str(self.root), _CACHE=self.cache, _WORKER=Path(__file__).resolve(),
@@ -638,7 +639,7 @@ class WindowsPoolTests(unittest.TestCase):
         self.gone()
         rt.prefetch_wemm()
         slot = self.idle()
-        second = accel.Device('first', 'Other', 'cuda', 0, 'GPU-87654321-1234-1234-1234-123456789abc')
+        second = accel.Device('first', 'NVIDIA Other', 'cuda', 0, 'GPU-87654321-1234-1234-1234-123456789abc')
         self.devices.return_value = (second,)
         event = threading.Event()
         with rt.warm_session(self.root, event) as fresh:
