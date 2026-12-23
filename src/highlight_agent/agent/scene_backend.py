@@ -470,6 +470,8 @@ class _PairCallback:
     """与 ask 共用一个已进入的运行时；不重试比较，不把图片或原始响应写入日志。"""
 
     def __init__(self, client, panels, log):
+        from .scene_anchor import DecisionTrace
+        self.trace = DecisionTrace()
         self.client, self.panels, self.log = client, panels, log
         self.index = 0
         self.supplement = False
@@ -483,7 +485,7 @@ class _PairCallback:
         row = dict(index=self.index, phase=None, ids=[], source_pts=[],
                    question_sha=None, margin=None, stats={})
         try:
-            if type(phase) is not str or phase not in ('rank', 'supplement'):
+            if type(phase) is not str or phase not in ('rank', 'tiebreak', 'supplement'):
                 raise ValueError('片对比较阶段无效')
             row['phase'] = phase
             ids = [top_idx, bottom_idx]
@@ -494,7 +496,7 @@ class _PairCallback:
                     or '\x00' in prompt or _private_text(prompt)):
                 raise ValueError('片对比较提示词无效')
             row['question_sha'] = hashlib.sha256(prompt.encode('utf-8')).hexdigest()
-            if self.supplement and phase == 'rank':
+            if self.supplement and phase != 'supplement':
                 raise ValueError('已进入补片比较，禁止重新比选主片')
             self.supplement = phase == 'supplement'
             png, row['source_pts'] = self.panels.render(ids)
@@ -504,6 +506,8 @@ class _PairCallback:
                 raise ValueError('片对比较需要有限浮点差值')
             row['stats'] = _pair_stats(self.client)
             row['margin'] = margin
+            if phase in ('rank', 'tiebreak'):
+                self.trace.pairs.append((phase, top_idx, bottom_idx, margin))
         except BaseException as exc:
             row['error'] = type(exc).__name__
             raise
@@ -638,7 +642,7 @@ def _run_logged_scene(clips, by_id, video, root, client, compare, log, mode, wem
 
 
 def analyze(video, clips, *, mode, run_dir, seams=(), cancel_event=None, progress=None,
-            runtime=None, cloud=None, wemm_batch=True):
+            runtime=None, cloud=None, wemm_batch=True, on_verified=None):
     """同一 run_scene，单次任务独占一个运行时。注入的已进入运行时由调用方关闭。"""
     if mode not in ('wemm', 'cloud'):
         raise ValueError('场景选片模式必须是 wemm 或 cloud')
@@ -663,13 +667,28 @@ def analyze(video, clips, *, mode, run_dir, seams=(), cancel_event=None, progres
     options = dict(seams=seams, progress=progress, cancel_event=cancel_event)
     with (root / 'calls.jsonl').open('x', encoding='utf-8') as log, ExitStack() as stack:
         client, compare = _resolve_scene_client(stack, mode, runtime, cloud, video, ranges, root, cancel_event, run_scene)
+        evidence_bounds = ranges.copy()
+        evidence_clips = [dict(idx=c['idx'], start=c['start'], end=c['end'], physical=dict(c['physical']))
+                          for c in clips] if compare is not None else None
+        evidence_seams = tuple(seams)
         result = _run_logged_scene(clips, by_id, video, root, client, compare, log, mode, wemm_batch, options, run_scene)
     _check(cancel_event)
     with tempfile.TemporaryDirectory(dir=root) as tmp:
+        if mode == 'wemm' and compare is not None:
+            # 仅实际启用片对比较的本地会话需要决选证据；显式旧客户端没有比较器。
+            from .scene_anchor import receipt_for, validate_selection
+            validate_selection(result, evidence_bounds, evidence_seams)
+            compare.trace.verify(result)
+            if any(row['physical'] != {k: clip['physical'][k] for k in ('blur', 'motion', 'shake')}
+                   for row, clip in zip(result['reviews'], evidence_clips, strict=True)):
+                raise ValueError('分析结果与输入物理标签不一致')
+            verified = receipt_for(result, evidence_clips, evidence_seams)
         pending = Path(tmp) / output.name
         pending.write_text(json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2), encoding='utf-8')
         _check(cancel_event)
         if compare is not None:
             compare.panels.check()
         pending.replace(output)
+    if compare is not None and on_verified is not None:
+        on_verified(verified)
     return result

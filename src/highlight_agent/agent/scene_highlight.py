@@ -322,6 +322,7 @@ class _Session:
     def __init__(self, ask, progress, cancel_event):
         self.ask, self.progress, self.cancel = ask, progress, cancel_event
         self.warnings = []
+        self.trace = None
 
     def check(self):
         if self.cancel is not None and self.cancel.is_set():
@@ -568,6 +569,8 @@ def _pick(session, scene, rows, source, seams):
         for row in rows:
             row.update(decision='删除', reason=reason)
         return _VETOED
+    if session.trace is not None:
+        session.trace.audits.append((scene['scene_id'], rows[0]['idx'], tuple(ids)))
     selected = [row for row in rows if row['idx'] in ids]
     material = None
     if len(ids) > 1:
@@ -652,14 +655,21 @@ def _anchor_pick(session, scene, anchor, rows, source, seams):
 
 
 def _anchored(session, compare, source, seams, summary, scenes, reviews, groups):
-    from .scene_anchor import compare_groups
+    from .scene_anchor import DecisionTrace, compare_groups
+
+    trace = getattr(compare, 'trace', None)
+    if isinstance(trace, DecisionTrace):
+        session.trace = trace
 
     def contiguous(left, right):
         return _contiguous([source[left], source[right]], seams)
 
     candidates = [(s['scene_id'], [r['idx'] for r in groups[s['scene_id']]]) for s in scenes]
     remaining = len(reviews) + len(scenes)
-    anchors, done = compare_groups(session, compare, candidates, contiguous, remaining)
+    anchors, done = compare_groups(
+        session, compare, candidates, contiguous, remaining,
+        targets={s['scene_id']: s['description'] for s in scenes},
+        facts={r['idx']: r['description'] for r in reviews})
     total = done + remaining
     for p in range(0, len(reviews), 8):
         batch = reviews[p:p+8]
@@ -682,8 +692,11 @@ def _anchored(session, compare, source, seams, summary, scenes, reviews, groups)
     session.check()
     if not edl:
         session.warnings.append('没有可直接入选的主片，请复核，保留原轨道')
-    return dict(summary=summary, scene_count=len(scenes), scenes=scenes, reviews=reviews,
-                edl=edl, warnings=session.warnings, anchors=anchors)
+    result = dict(summary=summary, scene_count=len(scenes), scenes=scenes, reviews=reviews,
+                  edl=edl, warnings=session.warnings, anchors=anchors)
+    if session.trace is not None:
+        session.trace.seal(result)
+    return result
 
 
 def run_scene(clips, ask, *, seams=(), progress=None, cancel_event=None, compare=None, ask_batch=None):

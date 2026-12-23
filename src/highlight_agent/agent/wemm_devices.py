@@ -2,6 +2,7 @@
 import ctypes
 import math
 import os
+import re
 from pathlib import Path
 import time
 
@@ -294,3 +295,68 @@ def _stage_mps(torch, model):
     core.language_model.register_forward_pre_hook(prefill, with_kwargs=True)
     for layer in core.language_model.layers:
         layer.register_forward_pre_hook(prefill)
+
+# 同一投影供独立 worker、热槽和 UI 使用，不改握手或推理协议中的原始字段。
+_PUBLIC_NAME = re.compile(r'[A-Za-z0-9 .()+®™-]{1,128}')
+_PRIVATE_NAME = re.compile(
+    r'GPU-|MIG-|[0-9a-f]{8}-[0-9a-f]{4}-|[0-9a-f]{16}|'
+    r'\b(?:uuid|serial|token|secret|api[- ]?key|password|bearer)\b|\bsk-', re.I)
+_DIAGNOSTIC_TAGS = {
+    'device': ('cpu', 'cuda:0', 'mps:0'),
+    'dtype': ('torch.bfloat16', 'torch.float16', 'torch.float32'),
+    'mode': ('text', 'video', 'video_audio', 'image_pair', 'audio', 'images'),
+    'skip_reason': ('no_audio_stream', 'outside_audio_stream', 'digital_silence'),
+    'attention': ('sdpa',),
+    'task_protocol': ('win-cuda-v1', 'native-local-v1'),
+    'offline': ('seccomp:socket,execve,execveat', 'seatbelt:network,exec,fork+python-audit',
+                'win32:no-child+python-audit:socket,exec'),
+}
+_DIAGNOSTIC_METRICS = frozenset('''pid dependencies_pid snapshot_pid generation warm_generation
+    calls cache_size cache_hit model_cache_hit dependencies_cache_hit prefetched load_s queue_s
+    prefetch_wait_s activation_s torch_setup_s av_transformers_s processor_s model_setup_s snapshot_s
+    snapshot_wait_s prefetch_snapshot_s prefetch_import_s load_peak_reserved_mib total_mib budget_mib
+    free_before_mib free_after_mib peak_allocated_mib peak_reserved_mib reserved_before_mib peak_rss_mib
+    rss_limit_mib allocator_fraction mps_allocated_bytes mps_driver_bytes mps_limit_bytes start end
+    has_audio source_has_audio outside_audio_stream sampled_windows evidence_seconds media_s elapsed_s
+    audio_samples decoded_samples audio_rms audio_tokens audio_duration effective_audio_tokens
+    padding_audio_tokens audio_window_seconds window_count inferred_windows max_window_samples
+    max_window_audio_tokens input_tokens output_tokens batch_index batch_size media_reused'''.split())
+_DIAGNOSTIC_ARRAYS = ('grid', 'pts', 'pixel_range', 'media_windows', 'audio_window_samples',
+                      'audio_ranges', 'audio_valid_bits')
+
+
+def safe_model_name(value):
+    if type(value) is not str or not _PUBLIC_NAME.fullmatch(value) or _PRIVATE_NAME.search(value):
+        return ''
+    name = ' '.join(value.split())
+    # 先认枚举型号前缀，只接受末尾的产品类别 GPU，不让标点或空格拆开编号声明。
+    if not name.startswith(('NVIDIA ', 'GeForce ', 'Quadro ', 'Tesla ', 'Apple ')):
+        return ''
+    compact = ''.join(c for c in name.removesuffix(' GPU').casefold() if c.isalnum())
+    return '' if any(tag in compact for tag in ('gpu', 'uuid', 'cuda', 'mig')) else name
+
+
+def _metric(value):
+    return type(value) in (bool, int) or (type(value) is float and math.isfinite(value))
+
+
+def _metric_array(value, depth=2):
+    return (depth > 0 and type(value) in (list, tuple)
+            and all(_metric(item) or _metric_array(item, depth - 1) for item in value))
+
+
+def diagnostic_fields(data):
+    """只允许已知标量、数字数组及枚举。未知的嵌套字段不能透传到任务日志。"""
+    out = {}
+    for key, choices in _DIAGNOSTIC_TAGS.items():
+        value = data.get(key)
+        if type(value) is str and value in choices:
+            out[key] = value
+    # 独立进程没有应用侧枚举记录。只保留结构化后端、精度和统计；不从自由文本还原型号。
+    for key in _DIAGNOSTIC_METRICS:
+        if _metric(value := data.get(key)):
+            out[key] = value
+    for key in _DIAGNOSTIC_ARRAYS:
+        if _metric_array(value := data.get(key)):
+            out[key] = value
+    return out

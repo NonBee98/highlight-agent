@@ -4,6 +4,7 @@ Do not import Gradio on the CLI path. Hardware identity, inventory and event
 snapshots belong to acceleration; no model or encoder runs in the picker.
 """
 import html
+import re
 import threading
 
 from . import acceleration as accel
@@ -63,11 +64,85 @@ def add_report(result, cancel):
         result['devices'] = devices
 
 
-def usage(cancel):
+def _usage_line(parts):
+    return '实际设备 · ' + ' ｜ '.join(parts)
+
+
+def usage(cancel, *, omit_wemm=False):
     """Only successful stages, never the configured preference as a result."""
     report = accel.report(cancel)
+    if omit_wemm:
+        report.pop('wemm', None)
     parts = [f'{name}：{report[key]}' for key, name in _STAGES.items() if report.get(key)]
-    return '\n实际设备 · ' + ' ｜ '.join(parts) if parts else ''
+    return '\n' + _usage_line(parts) if parts else ''
+
+
+def wemm_choice(cancel):
+    # selected() 在无任务快照时回读当前偏好，不能用它还原本轮选择。
+    key = getattr(cancel, '_highlight_device_key', None)
+    if type(key) is not str:
+        return None
+    if re.fullmatch(r'gpu_[0-9a-f]{32}', key):
+        return '指定显卡'
+    return {'auto': '自动', 'cpu': 'CPU'}.get(key)
+
+
+_WEMM_REASONS = frozenset({
+    '可用显存不足，已切换', '显卡不支持原生 BF16，已切换', 'PyTorch 不支持 CUDA，已切换',
+    '显卡绑定失败，已切换', '显卡身份核验失败，已切换', '显卡加载失败，已切换',
+    'CUDA 不可用，已切换', 'MPS 统一内存不足，已回退', 'MPS 不可用，已回退',
+})
+
+
+def verified_model_name(device, info):
+    """名称只能取自本轮绑定的枚举记录，worker 文本仅用于确认一致。"""
+    from .wemm_devices import safe_model_name
+
+    if device is None or info.get('device') != f'{device.kind}:0':
+        return ''
+    if device.kind == 'cuda':
+        if not (accel._valid_uuid(device.uuid) and type(device.index) is int and 0 <= device.index < 10000):
+            return ''
+    elif device.kind != 'mps' or device.index != 0 or device.uuid:
+        return ''
+    name = safe_model_name(device.name)
+    return name if name and name == safe_model_name(info.get('gpu')) else ''
+
+
+def note_wemm(cancel, device, info, detail='', *, switch=''):
+    """在任务握手通过后才发事件。物理序号只能来自同名、已绑定的设备字段。"""
+    from .wemm_devices import diagnostic_fields
+
+    if cancel is None or not isinstance(info, dict):
+        return
+    fields = diagnostic_fields(info)
+    logical = fields.get('device')
+    if not logical or logical.partition(':')[0] != device.kind:
+        return
+    name = verified_model_name(device, info)
+    verified = device.kind == 'cuda' and bool(name)
+    parts = []
+    if verified:
+        parts.append(f'GPU {device.index}')
+    if name:
+        parts.append(name)
+    parts.append('CPU' if logical == 'cpu' else logical)
+    precision = {'torch.bfloat16': 'BF16', 'torch.float16': 'FP16', 'torch.float32': 'FP32'}
+    if dtype := fields.get('dtype'):
+        parts.append(precision[dtype])
+    label = ' · '.join(parts)
+    if type(switch) is str and switch in _WEMM_REASONS:
+        label += f'（{switch}）'
+    # CLI 和旧摘要同样不能在降级时把未核准的物理序号写回去。
+    if verified or device.kind == 'cpu':
+        safe_detail = detail if type(detail) is str and (detail == 'BF16' or detail in _WEMM_REASONS) else ''
+        accel.note(cancel, 'wemm', device, safe_detail)
+    else:
+        accel._record_usage(cancel, 'wemm', label)
+    events = getattr(cancel, 'wemm_events', None)
+    if events is not None:
+        line = _usage_line([f'{_STAGES["wemm"]} 推理：{label}'])
+        events.put(('wemm_device', ((device.key, logical), line)))
 
 
 def device_options(refresh=False):

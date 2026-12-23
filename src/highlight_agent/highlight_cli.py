@@ -275,17 +275,20 @@ def _select(stats, mode, root, cancel, settings):
     from .agent.scene_backend import analyze
     from . import scene_ui
     prepared = scene_ui.measure_final(stats, cancel)
+    receipts = []
     result = analyze(prepared['video'], copy.deepcopy(prepared['clips']), mode=mode,
+                     **({'on_verified': receipts.append} if mode == 'wemm' else {}),
                      run_dir=root / 'scene', seams=prepared['seams'], cancel_event=cancel,
                      **({'cloud_settings': settings} if settings is not None else {}))
     edl = scene_ui.checked_edl(result, prepared)
-    if mode == 'wemm' and edl:
-        approved = {r['scene_id']: r['idx'] for r in result['reviews'] if r['decision'] == '保留'}
-        mains = {r['scene_id']: r['main'] for r in result['anchors']}
-        if len(approved) != len(edl) or any(
-                c['seg_ids'] != [approved.get(r['scene_id'])] or c['seg_ids'] != [mains.get(r['scene_id'])]
-                for c, r in zip(edl, result['edl'], strict=True)):
-            raise CLIError('WeMM 主片校验失败，未生成视频。')
+    if mode == 'wemm':
+        from .agent.scene_anchor import require_receipt, validate_selection
+        bounds = {c['idx']: (c['start'], c['end']) for c in prepared['clips']}
+        try:
+            require_receipt(receipts, result, prepared['clips'], prepared['seams'])
+            validate_selection(result, bounds, prepared['seams'], checked=edl)
+        except ValueError as exc:
+            raise CLIError('WeMM 主片校验失败，未生成视频。') from exc
     return edl, len(result['scenes'])
 
 

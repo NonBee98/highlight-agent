@@ -10,9 +10,10 @@ from pathlib import Path
 import threading
 import time
 
-from . import acceleration as accel
+from . import acceleration as accel, device_ui
 from . import wemm_runtime as rt
 from . import wemm_worker as worker
+from .wemm_devices import diagnostic_fields
 from .wemm_native import open_local
 
 _IDLE = 45.
@@ -154,8 +155,12 @@ class _Client:
         self._record(self.info)
 
     def _record(self, data):
+        fields = diagnostic_fields(data)
+        device = getattr(getattr(self, '_slot', None), '_wemm_device', None)
+        if name := device_ui.verified_model_name(device, data):
+            fields['gpu'] = name
         with self._log.open('a', encoding='utf-8') as log:
-            print(json.dumps(data, ensure_ascii=False, allow_nan=False), file=log)
+            print(json.dumps(fields, ensure_ascii=False, allow_nan=False), file=log)
 
     def _call(self, method, *args, **kwargs):
         with self._lock:
@@ -403,7 +408,7 @@ class _Pool:
                     slot.close()  # 未提交任何媒体，才允许返回原设备选择和冷启动路径。
                 else:
                     client = _Client(slot, run_dir, queued, waiting, activating, stats)
-                    accel.note(event, 'wemm', device)
+                    device_ui.note_wemm(event, device, client.info)
             self._check(event, lease)
             owner = slot
             if client is None:

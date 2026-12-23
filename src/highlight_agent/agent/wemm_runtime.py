@@ -38,6 +38,18 @@ class _CudaUnavailable(RuntimeError):
     """仅表示 WeMM 已明确归因的 CUDA 启动故障，不用异常正文判断能否重试。"""
 
 
+def _cuda_switch_reason(exc):
+    # 已确认是 CUDA 启动失败。只翻译已知类别，不回显异常，也不据 CPU 结果猜显存不足。
+    message = str(exc)
+    for prefix, reason in (('可用显存不足：', '可用显存不足'), ('所选显卡不支持原生 BF16', '显卡不支持原生 BF16'),
+                           ('当前 PyTorch 不含 CUDA 支持', 'PyTorch 不支持 CUDA'),
+                           ('无法绑定所选显卡', '显卡绑定失败'), ('无法核对所选显卡身份', '显卡身份核验失败'),
+                           ('所选显卡加载失败', '显卡加载失败')):
+        if message.startswith(prefix):
+            return reason + '，已切换'
+    return 'CUDA 不可用，已切换'
+
+
 class _MpsUnavailable(RuntimeError):
     """只接受原生 MPS 进程发回的专用设备错误，不猜测日志或普通异常。"""
 
@@ -247,7 +259,7 @@ class WeMMRuntime:
                 raise
 
     def _start_wemm(self):
-        from . import acceleration as accel
+        from . import acceleration as accel, device_ui
         from .wemm_worker import _valid_mask
 
         if _NATIVE:
@@ -259,6 +271,7 @@ class WeMMRuntime:
         event = self._cancel if self._cancel is not None else threading.Event()
         choice = accel.bind(event)
         candidates = accel.candidates(event, model=True)
+        switch = ''
         for device in candidates:
             self._check()
             if device.kind not in ('cuda', 'mps', 'cpu') or (choice != 'auto' and device.key != choice):
@@ -286,17 +299,18 @@ class WeMMRuntime:
             except _CudaUnavailable as exc:
                 if choice != 'auto' or device.kind != 'cuda':
                     raise accel.DeviceError(f'本地 WeMM 所选显卡不可用：{exc}') from exc
+                switch = _cuda_switch_reason(exc)
                 # 此时尚未送入任何问题。先回收旧进程、租约和独立目录，再尝试下一设备。
                 self._stop_worker()
                 self._check()
                 continue
             self._check()
-            accel.note(event, 'wemm', device, 'BF16' if device.kind == 'mps' else '')
+            device_ui.note_wemm(event, device, self.info, 'BF16' if device.kind == 'mps' else '', switch=switch)
             return
         raise accel.DeviceError('本地 WeMM 没有可用的所选设备')
 
     def _fallback_mps(self, exc):
-        from . import acceleration as accel
+        from . import acceleration as accel, device_ui
 
         self._check()
         if self._mps_cpu is None:
@@ -313,7 +327,8 @@ class WeMMRuntime:
         self._check()
         self.info['fallback'] = f'MPS 转 CPU：{exc}'
         reason = 'MPS 统一内存不足' if isinstance(exc, _MpsMemoryError) else 'MPS 不可用'
-        accel.note(self._cancel, 'wemm', self._wemm_device, reason + '，已回退')
+        detail = reason + '，已回退'
+        device_ui.note_wemm(self._cancel, self._wemm_device, self.info, detail, switch=detail)
 
     def _start(self, mask):
         if mask == '' or _NATIVE:

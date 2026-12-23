@@ -526,6 +526,10 @@ def note(cancel, stage: str, device: Device, detail: str = '') -> None:
         return
     detail = _text(detail)
     text = device.label + (f' · {detail}' if detail else '')
+    _record_usage(cancel, stage, text)
+
+
+def _record_usage(cancel, stage, text):
     with _state_lock:
         if not hasattr(cancel, '_highlight_device_report'):
             cancel._highlight_device_report = {}

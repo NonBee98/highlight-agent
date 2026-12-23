@@ -1,4 +1,5 @@
 import copy
+import json
 import os
 import queue
 import gradio as gr
@@ -16,50 +17,45 @@ def _selection_summary(edl):
     return f"已选 {len(edl)} 段，共 {seconds:.2f} 秒"
 
 
-def _check_scene_anchors(result, edl, prepared):
-    """在 checked_edl 核过剪点、顺序和逐片编号后，只准同事件主片单独入轨。"""
-    from .agent.scene_anchor import validate_ranking
+def _scene_seams(measured, manual):
+    # 分析、限额前校验和最终提交共用同一套“手动原子片不可再拆”边界。
+    barriers = set(measured['seams'])
+    if manual and barriers:
+        for clip in measured['clips']:
+            inner = {s for s in barriers if clip['start'] < s < clip['end']}
+            if inner:
+                barriers.difference_update(inner)
+                barriers.update((clip['start'], clip['end']))
+    return tuple(sorted(barriers))
 
-    groups = {}
-    for scene in result["scenes"]:
-        sid = scene["scene_id"]
-        if type(sid) is not int or not 1 <= sid <= len(result["scenes"]) or sid in groups:
-            raise ValueError("事件编号无效")
-        groups[sid] = []
-    approved = {}
-    for row in result["reviews"]:
-        sid, idx = row["scene_id"], row["idx"]
-        if type(sid) is not int or (sid != 0 and sid not in groups):
-            raise ValueError("原片所属事件无效")
-        if row["decision"] == "保留":
-            approved[idx] = sid
-        clip = prepared["clips"][idx - 1]
-        if sid and not any(clip["start"] < t < clip["end"] for t in prepared["seams"]):
-            groups[sid].append(idx)
 
-    anchors = result["anchors"]
-    if not isinstance(anchors, list):
-        raise ValueError("主片记录无效")
-    mains = {}
-    for anchor in anchors:
-        sid, members, main = anchor["scene_id"], anchor["members"], anchor["main"]
-        if (type(sid) is not int or sid not in groups or not isinstance(members, list)
-                or any(type(i) is not int for i in members) or members != sorted(groups[sid])):
-            raise ValueError("主片候选与原事件不符")
-        validate_ranking(anchor)
-        del groups[sid]
-        if main is not None:
-            if type(main) is not int or main not in members:
-                raise ValueError("主片不在候选组内")
-            mains[sid] = main
-    if groups or len(approved) != len(edl):
-        raise ValueError("主片记录或最终审核不完整")
-    # 三方必须一致，不能从 supplements 补选或拼接。checked_edl 已确保成员不重复。
-    for raw, clip in zip(result["edl"], edl, strict=True):
-        sid = raw["scene_id"]
-        if (type(sid) is not int or clip["seg_ids"] != [mains.get(sid)]
-                or approved.get(clip["seg_ids"][0]) != sid):
-            raise ValueError("高光不是本事件的唯一主片")
+def _check_scene_anchors(result, edl, prepared, *, submitted=None):
+    from .agent.scene_anchor import validate_selection
+
+    bounds = {c['idx']: (c['start'], c['end']) for c in prepared['clips']}
+    seams = _scene_seams(prepared, prepared.get('manual') is True)
+    validate_selection(result, bounds, seams, checked=edl, submitted=submitted)
+
+
+def _selection_input(result, measured, folder):
+    from .agent.scene_anchor import fingerprint
+    clips = [(c['idx'], c['start'], c['end'], c['physical']) for c in measured['clips']]
+    return fingerprint((result, str(folder), str(measured['video']), clips, sorted(measured['seams']),
+                        measured.get('manual'), measured.get('selected'), measured.get('notes')))
+
+
+def _check_submission(value, binding):
+    from .agent.scene_anchor import fingerprint
+    result, submitted, folder, measured = value
+    if type(submitted) is not list or binding is None:
+        raise ValueError('没有本轮提交回执')
+    original, full, limits, approved = binding
+    if _selection_input(result, measured, folder) != original or fingerprint(submitted) != approved:
+        raise ValueError('审核结果或待写轨片段已改变')
+    # 从入队之前的独立快照按同一上限重算，仅执行原有纯筛选，不调用模型。
+    expected = scene_ui.limit_selection(json.loads(full), target_clips=limits[0], target_duration=limits[1])
+    if fingerprint(expected) != approved:
+        raise ValueError('片数、顺序或片段内容与本轮上限不符')
 
 
 def _scene_events(ui, key, local_model, prepared, state, tid, track_id, cancel, progress, *,
@@ -92,6 +88,8 @@ def _scene_events(ui, key, local_model, prepared, state, tid, track_id, cancel, 
               else '当前轨道切片') if manual else '预切片'
     logs.append(f"选片 · {name}")
     events = getattr(cancel, 'model_events', None) or queue.Queue()
+    if mode == 'wemm':
+        cancel.wemm_events = events
     stages = {1: "识别场景", 2: "分析切片", 3: "选片与复核" if mode == "wemm" else "比较相似片段"}
     completed = set()
 
@@ -103,7 +101,10 @@ def _scene_events(ui, key, local_model, prepared, state, tid, track_id, cancel, 
         milestone = stages[stage] if done == total and total > 0 else None
         events.put(("progress", (fraction, text, milestone)))
 
+    binding = None  # 私有回执不进入可变消息载荷。
+
     def analyze_scene_selection():
+        nonlocal binding
         error = "场景分析失败，未修改轨道。请检查模型配置和运行记录。"
         try:
 
@@ -130,19 +131,29 @@ def _scene_events(ui, key, local_model, prepared, state, tid, track_id, cancel, 
             folder = job_folder(cancel, getattr(cancel, 'runs_dir', ui.RUNS_DIR), "scene-")
             if mode == "wemm":
                 events.put(("record", f"运行记录：runs/{os.path.basename(folder)}/"))
+            receipts = []
             result = _analyze_scene_clips(ui, mode, folder, prepared, measured, manual, cancel, report,
-                                          current, wemm_batch, cloud)
+                                          current, wemm_batch, cloud, on_verified=receipts.append)
+            if mode == 'wemm':
+                from .agent.scene_anchor import require_receipt
+                error = 'WeMM 选片结果与原切片校验不符，未修改轨道。'
+                require_receipt(receipts, result, measured['clips'], _scene_seams(measured, manual))
             if not current():
                 raise InterruptedError
             error = "选片结果与原切片不符，未修改轨道。"
             edl = _annotate_selected_clips(result, measured, manual, cancel)
-            if mode == "wemm" and "anchors" in result:
+            if mode == "wemm":
                 error = "WeMM 选片结果与原切片校验不符，未修改轨道。"
             _record_scene_evidence(mode, result, edl, measured, events)
             # 先校验全部模型结果（含不会入选的片段），再按上限选取完整切片。
             from .scene_ui import limit_selection
             error = "选片上限无效，已保留原轨道。"
+            from .agent.scene_anchor import fingerprint
+            original = _selection_input(result, measured, folder)
+            full = json.dumps(edl, ensure_ascii=False, allow_nan=False)
+            limits = (target_clips, target_duration)
             edl = limit_selection(edl, target_clips=target_clips, target_duration=target_duration)
+            binding = (original, full, limits, fingerprint(edl))
             if result['edl'] and not edl:
                 reason = "时长上限内没有合适的完整片段" if target_duration is not None else "未选出合适的完整片段"
                 events.put(('error', f'{reason}，已保留原轨道。'))
@@ -156,31 +167,30 @@ def _scene_events(ui, key, local_model, prepared, state, tid, track_id, cancel, 
             events.put(("error", device_ui.device_message(exc) or error))
 
     start_worker(cancel, analyze_scene_selection)
-    yield {"agent_state": None, "agent_prog": _prog_html(0, "准备场景总览")}
+    initial = {"agent_state": None, "agent_prog": _prog_html(0, "准备场景总览")}
+    if mode == 'cloud':
+        initial['log'] = '\n'.join(logs)
+    yield initial
     value = yield from _drain_scene_progress(events, cancel, logs, progress, completed, failure)
     if value is not None:
         yield from _commit_scene_selection(ui, value, current, failure, mode, manual, origin, prepared, state,
-                                           tid, track_id, overwrite_track, logs, progress, cancel)
+                                           tid, track_id, overwrite_track, logs, progress, cancel, binding=binding)
         return
 
 
-def _analyze_scene_clips(ui, mode, folder, prepared, measured, manual, cancel, report, current, wemm_batch, cloud):
+def _analyze_scene_clips(ui, mode, folder, prepared, measured, manual, cancel, report, current, wemm_batch, cloud,
+                         *, on_verified=None):
     from .agent.scene_backend import BoundSceneCloud, analyze
 
     video = prepared["video"]
-    # 手动合并形成的单个原子片即使含净片接缝也可选，但不能再向其两端自动拼片。
-    barriers = set(prepared['seams'])
-    if manual and barriers:
-        for c in measured['clips']:
-            inner = {s for s in barriers if c['start'] < s < c['end']}
-            if inner:
-                barriers.difference_update(inner)
-                barriers.update((c['start'], c['end']))
+    barriers = _scene_seams(measured, manual)
     clips = copy.deepcopy(measured["clips"])
-    options = dict(mode=mode, run_dir=folder, seams=tuple(sorted(barriers)),
+    options = dict(mode=mode, run_dir=folder, seams=barriers,
                    cancel_event=cancel, progress=report)
     if mode == "wemm":
         options["wemm_batch"] = wemm_batch
+        if on_verified is not None:
+            options["on_verified"] = on_verified
     else:
         # 未带选择的旧调用也不能退回 HighlightAgent 的全局账号。
         options['cloud'] = cloud if cloud is not None else BoundSceneCloud(None, None)
@@ -227,6 +237,7 @@ def _annotate_selected_clips(result, measured, manual, cancel):
 
 
 def _drain_scene_progress(events, cancel, logs, progress, completed, failure):
+    last_device = None
     while True:
         try:
             kind, value = events.get(timeout=.25)
@@ -244,6 +255,15 @@ def _drain_scene_progress(events, cancel, logs, progress, completed, failure):
             return None
         if kind == 'model':
             yield _model_update(value, logs, progress)
+            continue
+        if kind == 'wemm_device':
+            identity, line = value
+            if identity != last_device:
+                if last_device is None and (choice := device_ui.wemm_choice(cancel)):
+                    logs.append(f'本轮设备选择：{choice}')
+                last_device = identity
+                logs.append(line)
+                yield {'log': '\n'.join(logs)}
             continue
         if kind in ("record", "ranking"):
             logs.append(value)
@@ -266,16 +286,23 @@ def _drain_scene_progress(events, cancel, logs, progress, completed, failure):
 
 
 def _commit_scene_selection(ui, value, current, failure, mode, manual, origin, prepared, state, tid, track_id,
-                            overwrite_track, logs, progress, cancel):
+                            overwrite_track, logs, progress, cancel, *, binding):
     result, edl, folder, measured = value
     if not current():
         yield failure("原项目或轨道已变化，未写入结果。")
+        return
+    try:
+        _check_submission(value, binding)
+        if mode == "wemm":
+            _check_scene_anchors(result, None, measured, submitted=edl)
+    except (ValueError, TypeError, KeyError, OverflowError):
+        yield failure("选片结果与本轮审核或上限校验不符，未修改轨道。")
         return
     if not edl:
         message = "未选出精彩片段，已保留原轨道。"
         if manual:
             message = f"未选出精彩片段，已保留{origin}。"
-        elif mode == "wemm" and "anchors" in result:
+        elif mode == "wemm":
             message = "WeMM 未选出合适的片段，已保留原轨道。"
         update = failure(message)
         # 仅已通过原版逐片校验的空结果能更新概述；不改变剪点、选区和操作栈。
@@ -309,18 +336,18 @@ def _commit_scene_selection(ui, value, current, failure, mode, manual, origin, p
     logs.extend(("", "── 高级处理统计 ──",
                  f"{len(prepared['clips'])} 个{origin} · 识别 {len(result['scenes'])} 个场景",
                  summary, f"场景概述：{result['summary']}"))
-    if mode == "wemm" and "anchors" in result:
+    if mode == "wemm":
         selected = "、".join(f"#{c['seg_ids'][0]}" for c in edl)
         logs.append(f"入选：{selected}")
     if progress is not None:
         progress(1., status)
-    yield {**updated, **ui._btns_upd(latest), "log": "\n".join(logs) + device_ui.usage(cancel),
+    yield {**updated, **ui._btns_upd(latest), "log": "\n".join(logs) + device_ui.usage(cancel, omit_wemm=True),
            "agent_prog": _prog_html(1, summary)}
     return
 
 
 def _record_scene_evidence(mode, result, edl, measured, events):
-    if mode == "wemm" and "anchors" in result:
+    if mode == "wemm":
         _check_scene_anchors(result, edl, measured)
         pairs = sum(a["pairs"] for a in result["anchors"])
         possible = sum(a["possible_pairs"] for a in result["anchors"])

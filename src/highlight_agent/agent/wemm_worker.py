@@ -652,6 +652,10 @@ def _win_reset(torch, model):
         torch.mps.empty_cache()
 
 
+def _diagnostic(data):
+    print(json.dumps(_devices.diagnostic_fields(data), ensure_ascii=False, allow_nan=False), file=sys.stderr)
+
+
 def _announce(send, torch, model, budget, snapshot, timings, started, warm):
     device = str(model.device)
     gpu = torch.cuda.get_device_name(0) if device == 'cuda:0' else budget.gpu if device == 'mps:0' else ''
@@ -667,7 +671,7 @@ def _announce(send, torch, model, budget, snapshot, timings, started, warm):
         if _win_guard is not None:
             _win_guard.budget = budget
         ready['task_protocol'] = 'win-cuda-v1' if device == 'cuda:0' else 'native-local-v1'
-    print(json.dumps(ready, ensure_ascii=False), file=sys.stderr)
+    _diagnostic(ready)
     send({'ready': ready})
     return device
 
@@ -792,7 +796,7 @@ def _serve(send, *, snapshot=None, timings=None):
             if 'skip_reason' in response['stats']:
                 response['stats'].update(budget.stats())  # 短路不做前向，仍核对在驻模型设备。
             response['stats'].update(device=str(model.device), dtype=str(model.dtype))
-            print(json.dumps(response['stats'], ensure_ascii=False), file=sys.stderr)
+            _diagnostic(response['stats'])
             send(response)
     except Exception as exc:
         return _report_error(send, stage, exc)
