@@ -79,10 +79,21 @@ class BackgroundSummary(unittest.TestCase):
 
         def run(*args):
             yield {ui.job_ticket: 'started'}
-            result = dict(summary=summary, edl=[], scenes=[], anchors=[])
+            from highlight_agent import scene_ui
+            from highlight_agent.agent import scene_anchor as anchor
+            measured = scene_ui.selected_snapshot(tasks[0], tasks[0]['tracks'][1])
+            measured['clips'][0]['physical'] = dict(blur='低', motion='低', shake='低')
+            measured['_measurement'] = scene_ui._measurement(measured)
+            anchors, _ = anchor.compare_groups(Mock(), Mock(), [(1, [])], Mock(), 0,
+                                                targets={1: '湖面'}, facts={1: '手写1'})
+            result = dict(summary=summary, edl=[], scene_count=1, anchors=anchors,
+                          scenes=[dict(scene_id=1, description='湖面')],
+                          reviews=[dict(idx=1, scene_id=0, description='手写1', decision='未入选')])
+            binding = (scene_actions._selection_input(result, measured, None),
+                       '[]', (None, None), anchor.fingerprint([]))
             update, = scene_actions._commit_scene_selection(
-                ui, (result, [], None, None), lambda: not stale, lambda msg: {'log': msg},
-                'wemm', False, '', {}, state, 'task1', 't1', False, [], None, ev)
+                ui, (result, [], None, measured), lambda: not stale, lambda msg: {'log': msg},
+                'wemm', True, '', measured, state, 'task1', 't1', False, [], None, ev, binding=binding)
             if 'tl_state' in update:
                 processing_jobs._commit_job(ui, state, update, 'tl_state', ev, 'task1', original)
             yield {ui.outs[k]: v for k, v in update.items()}

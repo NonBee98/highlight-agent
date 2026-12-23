@@ -372,8 +372,21 @@ class JobCancellation(unittest.TestCase):
         prior = copy.deepcopy(self.state['tasks'])
         clip = dict(start=0., end=4., source='scene', seg_ids=[1], description='选片',
                     physical=dict(blur='低', motion='低', shake='低'))
-        self.analyze.side_effect = lambda *a, **k: dict(edl=[dict(description='选片')], scenes=[{}],
-                                                       summary='仅一片', warnings=[])
+        def answer(video, clips, *, on_verified, seams, **options):
+            from unittest.mock import Mock
+            from highlight_agent.agent import scene_anchor as anchor
+            anchors, _ = anchor.compare_groups(Mock(), Mock(), [(1, [1])], Mock(), 0,
+                                                targets={1: '目标'}, facts={1: '观察'})
+            grades = {'完整性': '良好', '综合': '良好'}
+            row = dict(clip, scene_id=1, views=1, tags={'scene_type': '运动'}, grades=grades)
+            review = dict(idx=1, scene_id=1, decision='保留', description='观察',
+                          grades=grades, physical=clip['physical'])
+            result = dict(edl=[row], reviews=[review], anchors=anchors, scene_count=1,
+                          scenes=[dict(scene_id=1, description='目标')], summary='仅一片', warnings=[])
+            on_verified(anchor.receipt_for(result, clips, seams))
+            return result
+
+        self.analyze.side_effect = answer
         stream, ticket, ev = self.started('run_agent', advanced_overwrite_track=True)
         builder = ui._tl_update
 
@@ -382,8 +395,7 @@ class JobCancellation(unittest.TestCase):
             self.cancel(ticket, self.state, self.page)
             return result
 
-        with patch.object(ui.scene_ui, 'checked_edl', return_value=[clip]), \
-                patch.object(ui, '_tl_update', side_effect=cancel_after_candidate) as candidate:
+        with patch.object(ui, '_tl_update', side_effect=cancel_after_candidate) as candidate:
             updates = list(stream)
             candidate.assert_called_once()
         self.assertEqual(self.state['tasks'], prior)

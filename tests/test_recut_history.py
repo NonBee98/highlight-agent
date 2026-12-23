@@ -292,13 +292,17 @@ class RecutHistory(unittest.TestCase):
         ui._selected_info = partial(timeline_view._selected_info, ui)
         ui._clip_info_html = lambda clip, *args, **kwargs: clip['description']
         prepared = self.task['_scene_prep']
-        result = dict(summary=summary, scenes=[{}], edl=rows)
+        from highlight_agent.agent.scene_anchor import fingerprint
+        result = dict(summary=summary, scenes=[{}], edl=rows,
+                      reviews=[dict(idx=c['idx']) for c in prepared['clips']])
         value = result, rows, str(self.home), prepared
+        binding = (scene_actions._selection_input(result, prepared, str(self.home)),
+                   json.dumps(rows), (None, None), fingerprint(rows))
         before = copy.deepcopy(self.state)
         with patch.object(scene_actions.device_ui, 'usage', return_value=''):
             update, = scene_actions._commit_scene_selection(
                 ui, value, lambda: current, lambda msg: dict(log=msg), 'cloud', False, '预切片',
-                prepared, self.state, 'task1', 't1', overwrite, [], None, None)
+                prepared, self.state, 'task1', 't1', overwrite, [], None, None, binding=binding)
         self.assertEqual(before, self.state)
         return update
 
