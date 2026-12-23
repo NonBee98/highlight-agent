@@ -73,7 +73,8 @@ WORKSPACE_JS = r"""
       var nonce = /"nonce"\s*:\s*(\d+)/.exec(window.NLE.puNonce || '');
       return JSON.stringify([tabs, nonce && nonce[1], w.dataset.taskId, w.dataset.trackIds, w.dataset.trackId,
           w.dataset.mediaKey, w.dataset.summaryKey, q('.tl-data',w)?.textContent,
-          q('.tl-kfdata',w)?.textContent, pins, histories]);
+          q('.tl-kfdata',w)?.textContent, pins, histories,
+          q('#workspace_revision textarea, #workspace_revision input')?.value || '']);
     }
     function snapshot(w) {
       return {n:++bridgeSeq, view:takeView(w, true), edl:edlOf(w), kf:kfOf(w)};

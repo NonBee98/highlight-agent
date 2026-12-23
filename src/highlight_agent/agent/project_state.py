@@ -641,6 +641,44 @@ def _path(value):
     return str(value)
 
 
+def _prune_parked_tracks(tasks, mem, media):
+    # 仅裁剪已校验的保存副本。已删除轨自己的栈或播放位置不能让它重新出现；
+    # 但别轨的增删记录可能先恢复它，再从它的双栈恢复下一条轨。
+    for tid, task in tasks.items():
+        bank = task.get('timelines')
+        if not bank:
+            continue
+        keep = {row['id'] for row in task['tracks']}
+        # 无独立时间轴的旧栈不在本次裁剪范围，不能断开它所引用的媒体。
+        for key in mem:
+            project, owner = key.split('|')
+            if project == tid and owner not in bank:
+                keep.add(owner)
+        pending = list(keep)
+        while pending:
+            owner = pending.pop()
+            history = mem.get(f'{tid}|{owner}', {})
+            for stack in ('undo', 'redo'):
+                for snap in history.get(stack, ()):
+                    if snap.get('kind') != 'tracks':
+                        continue
+                    # 兼容旧的整表快照，保守保留两侧提到的全部轨道。
+                    for side in ('before', 'after'):
+                        for row in snap[side]['tracks']:
+                            if row['id'] not in keep:
+                                keep.add(row['id'])
+                                pending.append(row['id'])
+        for owner in bank.keys() - keep:
+            del bank[owner]
+            orphan = mem.pop(f'{tid}|{owner}', {})
+            for stack in ('undo', 'redo'):
+                for snap in orphan.get(stack, ()):
+                    if snap.get('kind') == 'recut':
+                        media.pop(_recut_key(tid, owner, snap['token']), None)
+        if not bank:
+            del task['timelines']
+
+
 def pack(state, view) -> tuple[dict, dict]:
     """从服务端 tl_state 分离媒体路径；浏览器只提供视图和操作历史。"""
     _fields(state, {'tasks', 'active_task'}, server=True)
@@ -650,6 +688,7 @@ def pack(state, view) -> tuple[dict, dict]:
     media = {}
     sources = {row['id']: row for row in state['tasks']}
     validated = _view(view, tasks[active], tasks, saving=True, sources=sources, media=media)
+    _prune_parked_tracks(tasks, validated['mem'], media)
     for t in state['tasks']:
         tid = t['id']
         kind = tasks[tid]['media_kind']

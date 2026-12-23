@@ -82,15 +82,17 @@ class SparseUITest(unittest.TestCase):
 
     def events(self):
         from highlight_agent.agent import scene_backend
+        from highlight_agent.timeline_state import Task, Track, _source_track
 
         ui = self.ui
         root = self.enterContext(tempfile.TemporaryDirectory())
         path = Path(root, 'source.mp4')
         path.touch()
         self.prepared.update(video=str(path), stamp=ui.scene_ui._stamp(path))
-        track = dict(id='t2', kind='edit', clips=ui.scene_ui.prep_edl(self.prepared))
-        task = dict(id='task1', video_path=str(path), duration=6, active_track='t2',
-                    tracks=[track], _scene_prep=self.prepared)
+        track = Track('t2', '剪辑2', 'edit', clips=ui.scene_ui.prep_edl(self.prepared))
+        task = Task('task1', '项目1', str(path), tracks=[_source_track(), track],
+                    duration=6, active_track='t2', track_seq=2).to_dict()
+        task['_scene_prep'] = self.prepared
         state = dict(tasks=[task], active_task='task1', _source={'video': str(path)})
         cancel = threading.Event()
         cancel.source = state['_source']
@@ -150,6 +152,12 @@ class SparseUITest(unittest.TestCase):
         self.assertIn('主片比较：7/7 对（不含补片）', events[-1]['log'])
         self.assertIn('需人工复核', events[-1]['log'])
         self.assertIn('已保留原轨道', events[-1]['log'])
+        task, = events[-1]['tl_state']['tasks']
+        self.assertEqual(task['active_track'], 't2')
+        self.assertEqual(task['tracks'][1]['clips'], self.ui.scene_ui.prep_edl(self.prepared))
+        self.assertEqual(task['global_description'], self.result['summary'])
+        self.assertIn('全局描述', events[-1]['clip_info']['value'])
+        self.assertNotIn('undo_push', events[-1])
 
     def test_no_ranking_tutorial_in_route_settings(self):
         with patch.object(self.ui, 'SCENE_LAB', True):

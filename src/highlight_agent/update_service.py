@@ -260,11 +260,18 @@ class Updates:
         if not self.lease:
             return uvicorn.run(app, **options)
         self.server = uvicorn.Server(uvicorn.Config(app, **options, timeout_graceful_shutdown=10))
+        returned = False
         try:
             self.server.run()
+            returned = True
+        except KeyboardInterrupt:
+            # Like uvicorn.run(), treat a re-raised Ctrl+C as a normal editor exit.
+            pass
         finally:
             with self.lock:
                 self.closed = True
+                if not returned and self.phase == 'restarting':
+                    self.phase, self.ticket, self.message = 'failed', '', '编辑器已退出，未执行更新。'
                 if self.phase != 'restarting' and self.prepared:
                     with suppress(Exception):
                         self.prepared.discard()

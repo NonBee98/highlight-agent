@@ -1,5 +1,7 @@
+from contextlib import closing
 import functools
 import json
+import uuid
 import gradio as gr
 from .editor_preferences import _persist, _scene_callbacks
 from .nle_shortcuts import save_shortcuts
@@ -179,6 +181,30 @@ def connect_route_selection(ui):
     ui.p_strategy.input(ui._select_prep_strategy, [ui.p_strategy], ui.prep_groups, **ui.preference_event)
 
 
+def _watch_background_summary(ui, handler, state_index, revision):
+    # 后台空结果不重绘前台，也不入撤销栈。仅在已提交的概述确实改变时通知暂存。
+    @functools.wraps(handler)
+    def stream(*args):
+        state = args[state_index] or {}
+        owner = state.get('active_task')
+
+        def summary(workspace):
+            return next((t.get('global_description') for t in workspace.get('tasks', []) if t['id'] == owner), None)
+
+        previous = summary(state)
+        with closing(handler(*args)) as updates:
+            for update in updates:
+                latest = update.get(ui.tl_state)
+                if (isinstance(latest, dict) and owner and latest.get('active_task') != owner
+                        and ui.undo_push not in update and ui.tl_html not in update):
+                    current = summary(latest)
+                    if current and current != previous:
+                        update[revision] = uuid.uuid4().hex
+                        previous = current
+                yield update
+    return stream
+
+
 def connect_advanced_processing(ui):
     ui.cloud_inputs = [ui.provider, ui.route, ui.cloud_shown]
     ui.key_submit = dict(queue=False, show_progress="hidden", api_visibility="private")
@@ -191,11 +217,17 @@ def connect_advanced_processing(ui):
                    **ui.preference_event)
     ui.model_refresh.click(ui.fetch_models, ui.cloud_inputs, [ui.model_sel], api_visibility="private")
     ui.model_sel.input(ui.wrap(ui.select_model), [ui.model_sel, *ui.cloud_inputs], [ui.log_all])
-    ui.start_btn.click(ui.wrap(ui.start_handler),
-                    [ui.video, ui.route, ui.interval, ui.target_clips, ui.target_duration,
-                     *ui.legacy_controls, ui.prep_state, ui.tl_state, ui.local_model, ui.auto_clips, ui.auto_duration,
-                     *([ui.provider, ui.model_sel, ui.advanced_overwrite_track, ui.wemm_batch] if ui.SCENE_LAB else [])],
-                    [*dict.fromkeys(ui.outs.values()), ui.job_ticket],
+    inputs = [ui.video, ui.route, ui.interval, ui.target_clips, ui.target_duration,
+              *ui.legacy_controls, ui.prep_state, ui.tl_state, ui.local_model, ui.auto_clips, ui.auto_duration]
+    outputs = [*dict.fromkeys(ui.outs.values()), ui.job_ticket]
+    handler = ui.wrap(ui.start_handler)
+    if ui.SCENE_LAB:
+        inputs.extend([ui.provider, ui.model_sel, ui.advanced_overwrite_track, ui.wemm_batch])
+        revision = gr.Textbox(elem_id='workspace_revision', elem_classes=['tl-hidden'],
+                              container=False, show_label=False, interactive=False)
+        outputs.append(revision)
+        handler = _watch_background_summary(ui, handler, inputs.index(ui.tl_state), revision)
+    ui.start_btn.click(handler, inputs, outputs,
                     concurrency_limit=None,
                     js="""(...args) => {
                         const q = globalThis.__nleRouteMode;
