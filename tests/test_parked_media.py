@@ -123,6 +123,88 @@ class ParkedMedia(unittest.TestCase):
         self.assertEqual(self.task['global_description'], self.note)
         self.assertEqual(self.task['duration'], 4.)
 
+    def _placeholder(self):
+        tl._active(self.task)['clips'][0]['description'] = '仅删除轨可见的手写内容'
+        self.history('t1', [dict(task_id='task1', track_id='t1', edl=[], kf=[])])
+        actions.on_track_sel(self.ui, '默认', self.live)
+        added = actions.on_add_track(self.ui, self.live)
+        step = json.loads(added['undo_push'])['snap']
+        for side in ('before', 'after'):
+            self.assertEqual(step[side]['changed_id'], 't2')
+            self.assertIn('t1', [t['id'] for t in step[side]['tracks']])
+        self.history('t2', [step])
+        actions.on_track_sel(self.ui, '剪辑1', self.live)
+        self.history('source', [self.delete('t1')])
+
+    def test_creation_placeholder_does_not_restore_deleted_sibling_or_export_its_media(self):
+        self._placeholder()
+        draft = workspace_drafts.Draft(self.home, 'draft-' + secrets.token_hex(16))
+        self.addCleanup(draft.close)
+        for n in (1, 2):
+            if n == 2:
+                # At limit one, a source pin replaces the only undo of the deletion.
+                tl._active(self.task)['frame_pins'] = [1.]
+                self.history('source', [dict(kind='pin', task_id='task1', track_id='source',
+                                             at=1., index=0, added=True)])
+            cmd = dict(n=n, view=self.view(), edl=[], kf=[])
+            self.assertTrue(draft.snapshot(self.ui, self.live, cmd))
+            name, _ = draft.tree.latest()
+            doc, media = store.load_project(draft.tree.path, name)
+            self.assertEqual('track_task1_t1' in media, n == 1)
+        saved, files = self.save()
+        self.assertEqual((doc, set(media)), (saved, set(files)))
+        self.assertNotIn(self.note, json.dumps(saved, ensure_ascii=False))
+        self.assertNotIn('t1', saved['tasks'][0]['timelines'])
+        self.assertNotIn('task1|t1', saved['view']['mem'])
+        self.assertNotIn('仅删除轨可见的手写内容', json.dumps(saved, ensure_ascii=False))
+        self.reopen(saved, files)
+        actions.on_track_sel(self.ui, '剪辑2', self.live)
+        step = json.loads(self.mem['task2|t2']['undo'][0])
+        self.assertEqual([t['id'] for t in step['before']['tracks']], ['source', 't1'])
+        for side in ('before', 'after'):
+            self.assertFalse(step[side]['tracks'][1]['clips'])
+            self.assertNotIn('frame_pins', step[side]['tracks'][1])
+        undo = dict(step['before'], removed=step['after']['tracks'][-1], destination='source', n=1)
+        reply = actions.on_tl_tracks_sync(self.ui, json.dumps(undo), self.live)
+        self.assertIn('tasks', reply['tl_state'])
+        self.assertEqual([t['id'] for t in self.task['tracks']], ['source'])
+        self.mem = {'task2|source': dict(undo=[], redo=[json.dumps(step)])}
+        doc, media = state.pack(self.live, self.view())
+        self.assertNotIn('t1', doc['tasks'][0]['timelines'])
+        self.assertIn('t2', doc['tasks'][0]['timelines'])
+        reply = actions.on_tl_tracks_sync(self.ui, json.dumps(dict(step['after'], n=2)), self.live)
+        self.assertIn('tasks', reply['tl_state'])
+        self.assertEqual([t['id'] for t in self.task['tracks']], ['source', 't2'])
+        self.assertNotIn('t1', self.task['_track_media'])
+
+    def test_creation_placeholder_with_real_source_undo_keeps_deleted_sibling(self):
+        self._placeholder()
+        self.reopen(*self.save())
+        self.replay('source')
+        self.assertEqual([t['id'] for t in self.task['tracks']], ['source', 't1', 't2'])
+        self.assertEqual(tl._active(self.task)['clips'][0]['description'], '仅删除轨可见的手写内容')
+        self.assertIn('task2|t1', self.mem)
+        self.assertEqual(self.task['global_description'], self.note)
+        self.assertEqual(Path(self.task['video_path']).read_bytes(), Path(self.clean).read_bytes())
+
+    def test_undo_deletion_then_redo_child_creation_keeps_both_parked_timelines(self):
+        added = actions.on_add_track(self.ui, self.live)
+        step = json.loads(added['undo_push'])['snap']
+        undo = dict(step['before'], removed=step['after']['tracks'][-1], destination='t1', n=1)
+        reply = actions.on_tl_tracks_sync(self.ui, json.dumps(undo), self.live)
+        self.assertIn('tasks', reply['tl_state'])
+        self.history('t1', redo=[step])
+        self.history('source', [self.delete('t1')])
+        doc, media = self.save()
+        self.assertEqual(set(media), {'task1', 'track_task1_t1', 'track_task1_t2'})
+        self.reopen(doc, media)
+        self.replay('source')
+        self.assertEqual(self.task['active_track'], 't1')
+        self.replay('t1', 'redo')
+        self.assertEqual(self.task['active_track'], 't2')
+        self.assertEqual(self.task['duration'], 4.)
+        self.assertEqual(Path(self.task['video_path']).read_bytes(), Path(self.clean).read_bytes())
+
     def test_nested_undo_through_another_deleted_owner(self):
         self.add_second(self.video('second'))
         self.history('t2', [self.delete('t1')])

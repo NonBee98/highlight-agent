@@ -655,6 +655,7 @@ def _prune_parked_tracks(tasks, mem, media):
             if project == tid and owner not in bank:
                 keep.add(owner)
         pending = list(keep)
+        actions = []
         while pending:
             owner = pending.pop()
             history = mem.get(f'{tid}|{owner}', {})
@@ -662,13 +663,26 @@ def _prune_parked_tracks(tasks, mem, media):
                 for snap in history.get(stack, ()):
                     if snap.get('kind') != 'tracks':
                         continue
-                    # 兼容旧的整表快照，保守保留两侧提到的全部轨道。
-                    for side in ('before', 'after'):
-                        for row in snap[side]['tracks']:
-                            if row['id'] not in keep:
-                                keep.add(row['id'])
-                                pending.append(row['id'])
-        for owner in bank.keys() - keep:
+                    # 回放只增删 changed_id。两侧共有的占位行不会被恢复。
+                    actions.append(snap)
+                    target = snap['before' if stack == 'undo' else 'after']
+                    changed = target['changed_id']
+                    if changed not in keep and any(row['id'] == changed for row in target['tracks']):
+                        keep.add(changed)
+                        pending.append(changed)
+        unreachable = bank.keys() - keep
+        if not unreachable:
+            continue
+        # 保留原顺序和身份：建轨撤销仍要校验旧活动轨并在它缺失时回到源轨。
+        # 占位行不参与内容恢复，不携带已删除轨的剪点、手写标注或图钉。
+        for snap in actions:
+            for side in ('before', 'after'):
+                for row in snap[side]['tracks']:
+                    if row['id'] in unreachable and row['id'] != snap[side]['changed_id']:
+                        row.update(clips=[], sel=-1, selSet=[])
+                        row.pop('frame_pins', None)
+                        row.pop('history_limit', None)
+        for owner in unreachable:
             del bank[owner]
             orphan = mem.pop(f'{tid}|{owner}', {})
             for stack in ('undo', 'redo'):
