@@ -18,8 +18,11 @@ class StableUpdates(unittest.TestCase):
                  if p.is_file() and '__pycache__' not in p.parts and p.suffix in ('.py', '.svg', '.bin', '.onnx')}
         files.add('highlight_agent/requirements-wemm.txt')
         self.assertEqual(install._inventory(), files)
-        for module in ('install', 'restart', 'service', 'source', 'ui'):
+        for module in ('install', 'restart', 'service', 'source'):
             self.assertIn(f'highlight_agent/update_{module}.py', files)
+        self.assertIn('highlight_agent/frontend/update_ui.py', files)
+        for package in ('frontend', 'preprocessing', 'advanced'):
+            self.assertIn(f'highlight_agent/{package}/__init__.py', files)
 
     def test_stable_settings_version_to_future_main(self):
         from highlight_agent.update_service import Updates
