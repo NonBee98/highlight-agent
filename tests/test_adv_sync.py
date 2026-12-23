@@ -193,7 +193,11 @@ class AdvancedSelection(unittest.TestCase):
         task, = state['tasks']
         track = ui._active(task)
         self.assertEqual(len(task['tracks']), 3)
-        self.assertEqual(task['tracks'][1], self.state['tasks'][0]['tracks'][1])
+        original = self.state['tasks'][0]['tracks'][1]
+        from highlight_agent.clip_notes import _line_id
+        observed = [dict(c, description='动作', reason='', auto_lines=[_line_id('动作')]) for c in original['clips']]
+        self.assertEqual(task['tracks'][1], dict(original, clips=observed))
+        self.assertEqual([c['description'] for c in original['clips']], ['', ''])
         self.assertIsNone(task['compilation'])
         self.assertEqual(task['video_path'], self.video)
         self.assertEqual([(c['start'], c['end']) for c in track['clips']], [(12, 25)])

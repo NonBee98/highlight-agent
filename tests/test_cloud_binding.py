@@ -87,8 +87,10 @@ class CloudBinding(unittest.TestCase):
         video = str(path)
         clip = dict(idx=1, start=0, end=2, physical=dict(blur='低', motion='中', shake='低'))
         prep = dict(video=video, stamp=ui.scene_ui._stamp(video), task_id=tid, track_id='t2', seams=(), clips=[clip])
-        track = dict(id='t2', kind='edit', clips=ui.scene_ui.prep_edl(prep))
-        task = dict(id=tid, video_path=video, duration=2, active_track='t2', tracks=[track], _scene_prep=prep)
+        track = ui.Track('t2', '剪辑1', 'edit', ui.scene_ui.prep_edl(prep))
+        task = ui.Task(tid, '项目', video, duration=2, active_track='t2',
+                       tracks=[ui._source_track(), track], track_seq=2).to_dict()
+        task['_scene_prep'] = prep
         state = dict(active_task=tid, tasks=[task], _source={'video': video})
         values = {ui.video: video, ui.tl_state: state, ui.route: route,
                   ui.provider: label, ui.model_sel: model}
