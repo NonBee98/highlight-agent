@@ -623,7 +623,9 @@ class LocalCLI(Media):
 
     def test_no_network_for_offline_nonlocal_or_validation_only(self):
         if sys.platform == 'linux':
-            from highlight_agent.agent import wemm_runtime
+            from importlib import import_module
+            # Gradio import isolation can leave a stale object on the parent package.
+            wemm_runtime = import_module('highlight_agent.agent.wemm_runtime')
             # _select is mocked; an offline CLI still checks that the interpreter exists.
             self.enterContext(patch.object(wemm_runtime, '_PYTHON', Path(sys.executable)))
             with patch.object(wemm_runtime, '_PYTHON', self.root / 'missing'), \
