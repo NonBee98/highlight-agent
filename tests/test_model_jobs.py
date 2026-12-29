@@ -622,6 +622,13 @@ class LocalCLI(Media):
         self.assertTrue(all(c.args[1] is self.select.call_args.args[3] for c in self.ensure.call_args_list))
 
     def test_no_network_for_offline_nonlocal_or_validation_only(self):
+        if sys.platform == 'linux':
+            from highlight_agent.agent import wemm_runtime
+            # _select is mocked; an offline CLI still checks that the interpreter exists.
+            self.enterContext(patch.object(wemm_runtime, '_PYTHON', Path(sys.executable)))
+            with patch.object(wemm_runtime, '_PYTHON', self.root / 'missing'), \
+                    patch.dict(os.environ, HIGHLIGHT_OFFLINE='1'):
+                self.assertIn('独立运行环境', self.command('--wemm', success=False)['error'])
         for key in ('HF_HUB_OFFLINE', 'HIGHLIGHT_OFFLINE'):
             with patch.dict(os.environ, {key: '1'}):
                 self.command('--wemm')

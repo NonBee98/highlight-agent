@@ -129,6 +129,9 @@ class ModelPanel(unittest.TestCase):
         marker = 'private-location-42'
         root = Path(tempfile.gettempdir()).resolve() / marker
         self.enterContext(patch.dict(os.environ, HIGHLIGHT_HOME=str(root), HIGHLIGHT_RUNTIME_ROOT=str(root)))
+        # Linux freezes its two weight roots at import; exercise the same marker there as on Windows.
+        self.enterContext(patch.dict(self.ui.model_guide.wm._ROOTS, viclip=root / 'viclip',
+                                     wemm=root / 'models/WeMM-Video-2B'))
         renderer = self.enterContext(patch.object(self.ui.model_guide, 'location', wraps=self.ui.model_guide.location))
         fn = self.panel()
         location = self.components['weight_location']
