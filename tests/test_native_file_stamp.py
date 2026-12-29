@@ -13,7 +13,8 @@ _FIELDS = ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns')
 
 
 def _load(name):
-    spec = importlib.util.spec_from_file_location(name, _AGENT / f'{name}.py')
+    folder = _AGENT.parent / 'advanced' if name == 'scene_pairs' else _AGENT
+    spec = importlib.util.spec_from_file_location(name, folder / f'{name}.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module

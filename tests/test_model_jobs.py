@@ -91,7 +91,7 @@ class MergeJobs(Media):
             for target in (0, 1):
                 _, clips, merge, note = self.merge(None, target=target)
                 self.assertEqual((len(clips), merge['fallback_stage']), (2, 'mobile'))
-                self.assertIn('MobileNet', note)
+                self.assertIn('CPUBone-Nano', note)
                 self.assertIn('仅校正片长', note)
                 self.assertNotIn('ViCLIP', note)
                 self.assertNotIn('private-path', note)
@@ -167,9 +167,11 @@ class EditorJobs(Media):
         self.raw = dict(active_task='task2', tasks=[source], _source={'video': self.video})
         self.measure = enter(patch.object(ui.scene_ui, 'measure_final', return_value={}))
         self.commit = enter(patch.object(ui, 'send_to_editing', return_value={ui.tl_state: self.raw}))
+        self.analyze_real = scene_backend.analyze
         self.analyze = enter(patch.object(scene_backend, 'analyze', return_value=dict(
             edl=[dict(description='事件')], warnings=[], scenes=[{}], summary='场景')))
-        enter(patch.object(ui.scene_ui, 'checked_edl', return_value=[dict(start=0., end=2., seg_ids=[1])]))
+        self.checked_real = ui.scene_ui.checked_edl
+        self.checked = enter(patch.object(ui.scene_ui, 'checked_edl', return_value=[dict(start=0., end=2., seg_ids=[1])]))
         self.update = enter(patch.object(ui, '_tl_update', return_value={'tl_state': self.state}))
         self.assess = enter(patch.object(clip_assessment, 'assess_clip', return_value={}))
         enter(patch.object(ui, '_assessed_clip', side_effect=lambda clip, _: clip))
@@ -421,6 +423,18 @@ class EditorJobs(Media):
         self.analyze.assert_not_called()
 
     def test_preparation_precedes_native_check_and_same_job_resumes(self):
+        # A successful track update requires an authenticated scene receipt. Only replace model answers.
+        from test_batch_scene import _PairClient, _video
+        _video(Path(self.video))
+        pre = self.task['_scene_prep']
+        pre['stamp'] = self.ui.scene_ui._stamp(self.video)
+        self.track = self.ui.Track('t2', '剪辑', 'edit', self.ui.scene_ui.prep_edl(pre)).to_dict()
+        self.task = self.ui.Task('task1', '项目1', self.video, duration=4., active_track='t2',
+                                 tracks=[self.ui._source_track(), self.track]).to_dict()
+        self.task['_scene_prep'] = pre
+        self.state['tasks'] = [self.task]
+        self.analyze.side_effect = lambda *a, **kw: self.analyze_real(*a, runtime=_PairClient(), **kw)
+        self.checked.side_effect = self.checked_real
         order = []
         self.ensure.side_effect = lambda *a, **kw: (order.append(a[0]), download(*a, **kw))[1]
         self.issue.side_effect = lambda key: order.append('check ' + key)
@@ -433,6 +447,8 @@ class EditorJobs(Media):
                 target.assert_called_once()
                 self.assertIs(self.ensure.call_args.args[1], target.call_args.kwargs['cancel_event'])
         self.assertFalse(self.analyze.call_args.kwargs['wemm_batch'])
+        self.checked.assert_called_once()
+        self.update.assert_called_once()
         self.assertTrue(self.update.call_args.kwargs['overwrite_track'])
         self.assertEqual(self.assess.call_args.args, (self.video, 0., 2.))
 
@@ -639,7 +655,7 @@ class LocalCLI(Media):
         self.assertIn('取消', self.command(op='preprocess', success=False)['error'])
         self.ensure.side_effect = OSError('private-path')
         result = self.command('--merge-encoder', 'viclip', op='preprocess')
-        self.assertIn('MobileNet', result['merge_note'])
+        self.assertIn('CPUBone-Nano', result['merge_note'])
         self.assertNotIn('ViCLIP', result['merge_note'])
         self.assertNotIn('private-path', str(result))
 
