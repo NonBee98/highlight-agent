@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import platform
 import select
+import stat
 import subprocess
 import sys
 import tempfile
@@ -187,6 +188,31 @@ def _environment(home):
             raise RuntimeError('无法确定 Windows 系统目录')
         env.update(system, USERPROFILE=home, APPDATA=home, LOCALAPPDATA=home)
     return env
+
+
+def _dispose_job(tmp):
+    if not _WINDOWS:
+        tmp.cleanup()
+        return
+    path = Path(tmp.name)
+    before = path.lstat()
+    if (path.parent != _CACHE or not path.name.startswith('job-') or not stat.S_ISDIR(before.st_mode)
+            or getattr(before, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise RuntimeError('本地推理工作目录已变化，未清理。')
+    # Windows may still be releasing a worker's cwd after both process handles are signalled.
+    # Retry sharing violations only, without transferring ownership or following a replacement.
+    for delay in (.025, .05, .1, .2, .4, .5, None):
+        try:
+            tmp.cleanup()
+            return
+        except OSError as exc:
+            if delay is None or getattr(exc, 'winerror', None) not in (32, 33):
+                raise
+            time.sleep(delay)
+            now = path.lstat()
+            if (not os.path.samestat(before, now) or not stat.S_ISDIR(now.st_mode)
+                    or getattr(now, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise RuntimeError('本地推理工作目录已变化，未清理。') from None
 
 
 class WeMMRuntime:
@@ -765,7 +791,7 @@ class WeMMRuntime:
                 self._lease.close()
                 self._lease = None
             if self._tmp is not None:
-                self._tmp.cleanup()
+                _dispose_job(self._tmp)
                 self._tmp = None
 
     def close(self):
