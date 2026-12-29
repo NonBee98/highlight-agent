@@ -115,6 +115,14 @@ class TestPairCache(unittest.TestCase):
         self.assertFalse(self.visit()[0])
         self.assertFalse(hasattr(self.core, '_pair_pool'))
 
+    def test_uncacheable_call_evicts_the_last_image(self):
+        self.visit()
+        self.data['pixel_values'].size = 3_000_001
+        self.assertFalse(self.visit()[0])
+        self.data['pixel_values'].size = 3
+        self.assertFalse(self.visit()[0])
+        self.assertEqual(self.core.calls, 3)
+
     def test_size_limit_and_unrecognized_hook_bypass(self):
         self.data['pixel_values'].size = 3_000_001
         self.assertFalse(self.visit()[0])

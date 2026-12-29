@@ -25,6 +25,7 @@ def _job_register(ui, task_id, source=None):
             return None
         ev = threading.Event()
         accel.bind(ev)
+        ev._highlight_lora = vars(ui).get("_wemm_lora")
         ev.source = source
         if task_id is None:
             # 兼容旧调用：仅取设备快照，不代表一项可执行的编辑器任务。

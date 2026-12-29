@@ -85,7 +85,11 @@ def _prefetch_wemm(ui, label, model, path):
                 return
             try:
                 if None not in model_fetch.active.values() and runtime_setup.snapshot()[0] == phase:
-                    prefetch_wemm()
+                    lora = vars(ui).get('_wemm_lora')
+                    if lora is None:
+                        prefetch_wemm()
+                    else:
+                        prefetch_wemm(lora)
             finally:
                 model_fetch.guard.release()
         except Exception:

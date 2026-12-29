@@ -19,12 +19,22 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 [System.Windows.Forms.Application]::EnableVisualStyles()
 $start = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::ReadLine()))
-$d = New-Object System.Windows.Forms.FolderBrowserDialog
-try {
+$file = $start -eq ''
+if ($file) {
+  $d = New-Object System.Windows.Forms.OpenFileDialog
+  $d.Title = '选择 WeMM LoRA 文件'
+  $d.Filter = 'LoRA (*.safetensors)|*.safetensors'
+  $d.Multiselect = $false
+  $d.DereferenceLinks = $false
+  $d.RestoreDirectory = $true
+} else {
+  $d = New-Object System.Windows.Forms.FolderBrowserDialog
   $d.RootFolder = [Environment+SpecialFolder]::Desktop
   $d.SelectedPath = $start
   $d.ShowNewFolderButton = $true
   $d.Description = '选择视频、剪辑表或项目所在的文件夹'
+}
+try {
   # A transparent, active owner keeps only this picker above ordinary windows.
   $owner = New-Object System.Windows.Forms.Form
   try {
@@ -40,7 +50,8 @@ try {
     $result = $d.ShowDialog($owner)
   } finally { $owner.Dispose() }
   if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
-    [Console]::WriteLine([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($d.SelectedPath)))
+    $selected = if ($file) { $d.FileName } else { $d.SelectedPath }
+    [Console]::WriteLine([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($selected)))
   } else { [Console]::WriteLine('CANCEL') }
 } finally { $d.Dispose() }
 """
@@ -57,6 +68,17 @@ end try
 """
 
 
+_MAC_LORA = """
+try
+    activate
+    set selectedFile to choose file with prompt "选择 WeMM LoRA 文件"
+    return "OK:" & (POSIX path of selectedFile)
+on error number -128
+    return "CANCEL"
+end try
+"""
+
+
 class _SelectedRoot(str):
     """Bind the server-side grant to the directory opened by project_store."""
 
@@ -67,13 +89,32 @@ def display(root):
     return root
 
 
-def _select(initial):
+def _linux_lora():
+    if os.path.isfile('/usr/bin/zenity'):
+        cmd = ['/usr/bin/zenity', '--file-selection', '--title=选择 WeMM LoRA 文件',
+               '--file-filter=LoRA | *.safetensors']
+    else:
+        cmd = ['/usr/bin/kdialog', '--getopenfilename', '.', '*.safetensors|LoRA', '--title', '选择 WeMM LoRA 文件']
+    keys = ('HOME', 'USER', 'LANG', 'LC_CTYPE', 'DISPLAY', 'XAUTHORITY', 'WAYLAND_DISPLAY',
+            'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR', 'XDG_CURRENT_DESKTOP', 'TMPDIR')
+    env = {k: os.environ[k] for k in keys if k in os.environ}
+    result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, timeout=240, env=env)
+    if result.returncode == 1 and not result.stdout:
+        return None
+    result.check_returncode()
+    return result.stdout.removesuffix(b'\n').decode('utf-8')
+
+
+def _select(initial, *, lora=False):
     if not _dialog_lock.acquire(blocking=False):
-        raise ValueError('请先完成已有的文件夹选择。')
+        raise ValueError('请先完成已有的文件选择。')
     try:
+        if lora and sys.platform == 'linux' and not os.path.isfile(_PICKER):
+            return _linux_lora()
         if sys.platform == 'darwin':
             env = {k: os.environ[k] for k in ('HOME', 'TMPDIR', 'USER', 'LANG', 'LC_CTYPE') if k in os.environ}
-            output = subprocess.run(['/usr/bin/osascript', '-e', _MAC_SCRIPT],
+            output = subprocess.run(['/usr/bin/osascript', '-e', _MAC_LORA if lora else _MAC_SCRIPT],
                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.DEVNULL, check=True, timeout=240, env=env).stdout
             data = output.removesuffix(b'\n')
@@ -92,7 +133,10 @@ def _select(initial):
             keys = ('PATH', 'WSL_INTEROP', 'WSL_DISTRO_NAME', 'LANG')
         command = [picker, '-NoProfile', '-NonInteractive', '-STA', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded]
         env = {k: os.environ[k] for k in keys if k in os.environ}
-        data = subprocess.run(command, input=base64.b64encode(display(initial).encode()) + b'\n',
+        start = b'' if lora else display(initial).encode()
+        if not lora and not start:
+            raise ValueError
+        data = subprocess.run(command, input=base64.b64encode(start) + b'\n',
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
                               timeout=240, env=env).stdout.strip()
         if data == b'CANCEL':
@@ -101,7 +145,7 @@ def _select(initial):
             raise ValueError
         return base64.b64decode(data, validate=True).decode('utf-8')
     except (OSError, KeyError, ValueError, subprocess.SubprocessError):
-        raise ValueError('无法打开系统文件夹窗口，请在本机重试。') from None
+        raise ValueError('无法打开系统文件选择窗口，请在本机重试。') from None
     finally:
         _dialog_lock.release()
 
@@ -133,6 +177,13 @@ def _identity(root):
             return _directory_identity(fd)
     except (OSError, ValueError):
         raise ValueError('文件夹无效或不可用，请重新选择。') from None
+
+
+def choose_lora():
+    path = _select(None, lora=True)
+    if path is None or (sys.platform == 'linux' and path.startswith('/')):
+        return path
+    return _local(path)
 
 
 def choose(initial):

@@ -320,7 +320,8 @@ _DIAGNOSTIC_METRICS = frozenset('''pid dependencies_pid snapshot_pid generation 
     has_audio source_has_audio outside_audio_stream sampled_windows evidence_seconds media_s elapsed_s
     audio_samples decoded_samples audio_rms audio_tokens audio_duration effective_audio_tokens
     padding_audio_tokens audio_window_seconds window_count inferred_windows max_window_samples
-    max_window_audio_tokens input_tokens output_tokens batch_index batch_size media_reused'''.split())
+    max_window_audio_tokens input_tokens output_tokens batch_index batch_size media_reused
+    lora_layers lora_merge_s vision_hit'''.split())
 _DIAGNOSTIC_ARRAYS = ('grid', 'pts', 'pixel_range', 'media_windows', 'audio_window_samples',
                       'audio_ranges', 'audio_valid_bits')
 

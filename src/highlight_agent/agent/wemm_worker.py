@@ -29,7 +29,7 @@ _MODEL = (Path(_ROOT) if _ROOT is not None else Path('/mnt/e')) / 'models/WeMM-V
 _MANIFEST = 'af4bcbd6e1de34f54fbaf76c24f406e0c556424c082b8c34ea253d0156eba6a6'
 
 
-# -IB 脚本不扩充 sys.path，也不导入应用包。三个同目录模块均只依赖标准库。
+# -IB 脚本不扩充 sys.path，也不导入应用包。同目录模块在加载运行库前只依赖标准库。
 if __package__:
     from . import wemm_devices as _devices
     from . import wemm_inputs as _inputs
@@ -40,6 +40,9 @@ else:
     _devices = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name('wemm_devices.py'))))
     _inputs = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name('wemm_inputs.py'))))
     _snapshots = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name('wemm_snapshot.py'))))
+
+# Only a real, isolated model launcher receives a one-use digest, never a user path.
+_LORA_PIN = os.environ.pop('HIGHLIGHT_WEMM_LORA_SHA256', None) if __name__ == '__main__' else None
 
 # 客户端、独立自检和其他模型进程共用此入口的预算与校验接口。
 _GIB = _devices._GIB
@@ -261,7 +264,21 @@ def _cuda_budget(torch):
     return _Budget(cuda)
 
 
-def _load_model(torch, factory, path, device, budget, local):
+class _MergeFailure(RuntimeError):
+    pass
+
+
+def _merge_lora(torch, model, timings):
+    if timings is None:
+        raise _MergeFailure
+    try:
+        merge = runpy.run_path(str(Path(__file__).with_name('wemm_lora.py')))['merge_staged']
+        timings.update(merge(torch, model, _LORA_PIN))
+    except Exception:
+        raise _MergeFailure from None
+
+
+def _load_model(torch, factory, path, device, budget, local, *, timings=None):
     try:
         budget.begin()
     except RuntimeError as exc:
@@ -276,6 +293,8 @@ def _load_model(torch, factory, path, device, budget, local):
                 str(path), **local, dtype=torch.bfloat16, device_map={'': 'cpu' if device == 'mps:0' else device},
                 attn_implementation='sdpa', use_safetensors=True,
             ).eval()
+            if _LORA_PIN is not None:
+                _merge_lora(torch, model, timings)
             if device == 'mps:0':
                 _stage_mps(torch, model)
     except RuntimeError as exc:
@@ -317,7 +336,7 @@ def _load(*, timings=None, snapshot=None, stamps=None):
         local = dict(trust_remote_code=True, local_files_only=True, token=False)
         processor = AutoProcessor.from_pretrained(str(path), **local)
         processor_ready = time.monotonic()
-        model = _load_model(torch, AutoModelForImageTextToText, path, device, budget, local)
+        model = _load_model(torch, AutoModelForImageTextToText, path, device, budget, local, timings=timings)
         if timings is not None:
             timings.update(processor_s=round(processor_ready - verified, 3),
                            model_setup_s=round(time.monotonic() - processor_ready, 3))
@@ -501,47 +520,53 @@ def _batch_answer(torch, processor, model, budget, req, media_cache):
 
 @contextmanager
 def _reuse_pair_features(torch, model, data, grid):
-    """Only a single independent eval call. Rely on the exact processed grid, shape, dtype and pixel tensor."""
-    if (str(model.device)!='mps:0' or model.training or not torch.is_inference_mode_enabled()
-            or 'pixel_values' not in data or 'image_grid_thw' not in data):
-        yield False
-        return
-    core=model.model
-    original=core.get_image_features
-    if 'get_image_features'in vars(core):
+    """Cache one exact processed image on MPS, never the prompt, logits or language state."""
+    if str(model.device) != 'mps:0':
         yield False
         return
     from types import SimpleNamespace
-    value=data['pixel_values']
-    if value.device.type!='cpu' or value.numel()>3_000_000:
+
+    core = model.model
+    previous = vars(core).pop('_pair_pool', None)
+    if (model.training or not torch.is_inference_mode_enabled() or 'get_image_features' in vars(core)
+            or 'pixel_values' not in data or 'image_grid_thw' not in data):
         yield False
         return
-    signature=(tuple(tuple(row) for row in grid),tuple(value.shape),value.dtype,model.dtype,model.device)
-    previous=getattr(core,'_pair_pool',None)
-    match=(previous is not None and previous[0]==signature and torch.equal(previous[1],value))
-    reference=value.contiguous().clone() if not match else None
-    core._pair_pool=None
-    hits=[]
-    def once(pixels,positions,**kwargs):
-        if (len(hits) or kwargs!={'return_dict':True} or str(pixels.device)!='mps:0'
-                or pixels.dtype!=model.dtype or tuple(pixels.shape)!=signature[1]):
+    value = data['pixel_values']
+    if value.device.type != 'cpu' or value.numel() > 3_000_000:
+        yield False
+        return
+    signature = (tuple(tuple(row) for row in grid), tuple(value.shape), value.dtype, model.dtype, model.device)
+    match = previous is not None and previous[0] == signature and torch.equal(previous[1], value)
+    if not match:
+        previous = None
+    reference = None if match else value.contiguous().clone()
+    original = core.get_image_features
+    called = False
+
+    def once(pixels, positions, **kwargs):
+        nonlocal called
+        if (called or kwargs != {'return_dict': True} or str(pixels.device) != 'mps:0'
+                or pixels.dtype != model.dtype or tuple(pixels.shape) != signature[1]):
             raise RuntimeError('unexpected invocation of pair-vision feature hook')
-        hits.append(True)
+        called = True
         if match:
-            core._pair_pool=previous
+            core._pair_pool = previous
             return SimpleNamespace(pooler_output=previous[2])
-        obj=original(pixels,positions,**kwargs)
-        pooled=obj.pooler_output
-        if (type(pooled) is tuple and len(pooled)==1 and pooled[0].numel()<=2_000_000
-                and pooled[0].device==model.device and pooled[0].dtype==model.dtype):
-            core._pair_pool=(signature,reference,tuple(t.detach().clone() for t in pooled))
+        obj = original(pixels, positions, **kwargs)
+        pooled = obj.pooler_output
+        if (type(pooled) is tuple and len(pooled) == 1 and pooled[0].numel() <= 2_000_000
+                and pooled[0].device == model.device and pooled[0].dtype == model.dtype):
+            core._pair_pool = (signature, reference, (pooled[0].detach().clone(),))
         return obj
-    core.get_image_features=once
+
+    core.get_image_features = once
     try:
         yield match
-        if len(hits)!=1:raise RuntimeError('unexpected image path')
+        if not called:
+            raise RuntimeError('unexpected image path')
     except BaseException:
-        core._pair_pool=None
+        core._pair_pool = None
         raise
     finally:
         del core.get_image_features
@@ -760,6 +785,9 @@ def _check_request_budget(device, torch, budget):
 
 def _report_error(send, stage, exc):
     # 图片解码器和处理器的异常可能包含请求原文，不回传或写入任务日志。
+    if isinstance(exc, _MergeFailure):
+        send({'error': 'wemm_lora'})
+        return 1
     if stage == '批量生成':
         send({'error': f'本地 WeMM 批量生成失败：{type(exc).__name__}'})
         return 1

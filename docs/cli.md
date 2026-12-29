@@ -130,6 +130,14 @@ highlight auto input.mp4 --merge-encoder mobilenet -o local.mp4
 
 成功时只保存 `local.mp4`，不另存净片或剪辑表。`segments` 是预处理段数，`scenes` 是识别出的事件数，`clips` 是成片段数。`--target-clips` 只能调第一项。要先挑候选、限定成片段数或总时长，再逐段精剪，用[时间轴编辑器](editing.md)。
 
+只在本次调用使用 LoRA：
+
+```sh
+highlight auto input.mp4 --lora "./models/adapter_model.safetensors" -o custom.mp4
+```
+
+配置文件 `adapter_config.json` 和权重放在同一目录。命令行不读取编辑器的适配器设置；省略 `--lora` 使用原始权重。不能和 `--allow-cloud` 同时使用。支持范围见[本地 LoRA](editing.md#使用本地-lora)。
+
 ### 云端处理
 
 **只有素材允许发给服务商时才用 `--allow-cloud`。** 云端选片发送采样画面和文字，不发原声音频，可能收费。云端命令不会自动下载预处理模型。下面关闭相邻合并，使用环境变量 `KIMI_API_KEY` 中的密钥：

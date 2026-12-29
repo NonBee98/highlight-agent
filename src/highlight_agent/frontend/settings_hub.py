@@ -14,6 +14,7 @@ HUB_JS = r"""
         ['#accel_row', 'chip', '加速设备', '自动、GPU 或 CPU', '显卡 硬件 重新检测'],
         ['.detail-keyboard .label-wrap', 'keyboard', '快捷键', '项目、时间轴与播放', '键盘 按键 快捷键设置 打开项目 导入视频 保存 撤销 重做 全选 删除 空格 倍速 逐秒 逐帧 步进 图钉'],
         ['#editor_update', 'update', '检测更新', '从 GitHub 获取新版本', '升级 版本 软件 后台 重启 main'],
+        ['#wemm_lora_select', 'lora', 'WeMM LoRA', '选择、替换或卸载', '本地模型 适配器 文件 权重 safetensors'],
         ['#weight_model', 'download', '本地模型', '下载与状态检查', '安装 权重 WeMM ViCLIP CPUBone-Nano'],
         ['#model_system_proxy', 'network', '系统代理', '模型下载代理', '网络']
       ]],
@@ -33,6 +34,7 @@ HUB_JS = r"""
       scan:'M8 3H4a1 1 0 0 0-1 1v4m13-5h4a1 1 0 0 1 1 1v4M3 16v4a1 1 0 0 0 1 1h4m8 0h4a1 1 0 0 0 1-1v-4M10 8l6 4-6 4z',
       undo:'M3 10l5-5m-5 5 5 5m-5-5h12a6 6 0 0 1 0 12h-4',
       keyboard:'M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15h8',
+      lora:'M12 3 2 8l10 5 10-5-10-5ZM2 12l10 5 10-5M2 16l10 5 10-5',
       chip:'M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3',
       update:'M20 8a9 9 0 1 0 1 6M20 3v6h-6M12 17V8m-4 4 4-4 4 4',
       download:'M12 3v12m-5-5 5 5 5-5M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4',

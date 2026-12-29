@@ -241,7 +241,7 @@ class _Pool:
                     if time.monotonic() >= deadline:
                         raise RuntimeError('本地 WeMM 预读排队超时')
                     slot = self.slot
-                    if accel.selected(event) == 'cpu':
+                    if accel.selected(event) == 'cpu' or client._lora is not None:
                         slot._closed.set()
                         self.cv.notify_all()
                     if slot.ready and time.monotonic() >= slot.expires:

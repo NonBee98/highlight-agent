@@ -30,10 +30,10 @@ _AGENT = '''__init__ acceleration assessment_runtime config core device_ui hardw
 internvl_runtime internvl_worker local_models local_visual memory model_devices
 native_runtime project_state project_store project_store_windows qwen_runtime qwen_worker
 routes seccomp_loader tools trace track_video viclip_runtime viclip_worker wemm_batch
-wemm_decisions wemm_devices wemm_inputs wemm_native wemm_pool wemm_runtime wemm_segments
+wemm_decisions wemm_devices wemm_inputs wemm_lora wemm_native wemm_pool wemm_runtime wemm_segments
 wemm_snapshot wemm_windows_pool wemm_worker'''
 _FRONTEND = '''__init__ clip_details clip_gallery clip_review desktop_layout editor_dialog editor_events
-editor_layout editor_preferences editor_sessions export_actions frame_actions frame_tools
+editor_layout editor_preferences editor_sessions export_actions frame_actions frame_tools lora_ui
 nle_assets nle_base_styles nle_controls nle_files nle_inspector nle_menu nle_pins
 nle_playback nle_processing nle_settings nle_shortcuts nle_state nle_timeline
 nle_workspace_styles project_actions project_ui provider_settings settings_hub source_actions

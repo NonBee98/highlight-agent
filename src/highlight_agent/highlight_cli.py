@@ -103,6 +103,7 @@ def _parser():
             mode = cmd.add_mutually_exclusive_group()
             mode.add_argument('--allow-cloud', action='store_true', help='明确同意把采样画面和文本发送给所选云服务商，可能产生费用')
             mode.add_argument('--wemm', action='store_true', help='仅使用本地 WeMM（默认），按需补齐权重，不回退云端')
+            cmd.add_argument('--lora', metavar='FILE.safetensors', help='本地 WeMM：使用同目录 adapter_config.json，加载时合并')
             cmd.add_argument('--provider', metavar='NAME', help='volcengine（默认）、kimi、dashscope、zhipu、openrouter，使用对应的服务商大写名_API_KEY 环境变量')
             cmd.add_argument('--key-stdin', action='store_true', help='改从标准输入管道读取一行密钥，不接受命令行明文')
     return p
@@ -128,6 +129,8 @@ def _route(args, *, defer_local=False):
     if args.command != 'auto':
         yield None, None
         return
+    if args.allow_cloud and getattr(args, 'lora', None) is not None:
+        raise CLIError('--lora 仅适用于本地 WeMM，不能与 --allow-cloud 一起使用。')
     if not args.allow_cloud:
         if args.provider is not None or args.key_stdin:
             if args.wemm:
@@ -332,6 +335,14 @@ def _process(args, video, info, output, sidecar, mode, root, settings, *, sessio
     from .agent import device_ui
     from .agent.track_video import render_track
     cancel = threading.Event()
+    if getattr(args, 'lora', None) is not None:
+        from .agent import wemm_lora
+        if mode != 'wemm':
+            raise CLIError('--lora 仅适用于本地 WeMM。')
+        try:
+            cancel._highlight_lora = wemm_lora.select(Path(args.lora).absolute())
+        except wemm_lora.LoRAError as exc:
+            raise CLIError(str(exc)) from None
     viclip = getattr(args, 'merge_encoder', None) == 'viclip'
     try:
         # Explicit even for the default: never inherit or mutate a GUI preference.
@@ -459,7 +470,7 @@ def _run(args):
         if args.device not in kinds:
             raise CLIError(device_ui.CLI_NOT_READY)
     # Windows 的 UNC 路径仅做 stat 就可能触发网络登录，必须先于文件操作拒绝。
-    for name in (args.video, getattr(args, 'edl', None), getattr(args, 'output', None)):
+    for name in (args.video, getattr(args, 'edl', None), getattr(args, 'output', None), getattr(args, 'lora', None)):
         if name and ('://' in name or name.replace('\\', '/').startswith('//')):
             raise CLIError('仅接受本地文件路径。')
     video = Path(args.video).absolute()

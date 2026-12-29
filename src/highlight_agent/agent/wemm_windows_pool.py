@@ -224,15 +224,16 @@ class _Pool:
             self.active = self.cold = None
             self.cv.notify_all()
 
-    def _start(self, device=None):
+    def _start(self, device=None, lora=None):
         self.slot = _Slot(self, device)
+        self.slot._lora = lora
         self.thread = threading.Thread(target=self._own, args=(self.slot,), name='wemm-win-slot', daemon=True)
         try:
             self.thread.start()
         except RuntimeError:
             self.thread = self.slot = None
 
-    def prefetch(self):
+    def prefetch(self, lora=None):
         # UI 回调只登记意图，设备枚举、磁盘访问、管道 I/O 和回收均在锁外。
         with self.cv:
             choice = accel.preference()
@@ -240,17 +241,17 @@ class _Pool:
                 self.discard()
                 return
             if choice == 'cpu' or not rt._WINDOWS:
-                if self.slot is not None and self.slot.choice != choice:
+                if self.slot is not None and (self.slot.choice != choice or self.slot._lora != lora):
                     self.discard()
                 return
             if self.stopping or self.failed or self.handoffs or self.active is not None:
                 return
             slot = self.slot
             if slot is None:
-                self._start()
-            elif slot._closed.is_set() or slot.choice != choice:
+                self._start(lora=lora)
+            elif slot._closed.is_set() or slot.choice != choice or slot._lora != lora:
                 self.discard()
-                self.again = True
+                self.again = (lora,)
             elif slot.ready:
                 slot.expires = time.monotonic() + _IDLE
 
@@ -333,8 +334,8 @@ class _Pool:
                     if slot.lease is not None:
                         self._release(slot.lease)
                     if self.again:
-                        self.again = False
-                        self.prefetch()
+                        pending, self.again = self.again, False
+                        self.prefetch(*pending)
                     self.cv.notify_all()
 
     def session(self, run_dir, cancel_event=None):
@@ -361,17 +362,25 @@ class _Pool:
             raise RuntimeError('本地 WeMM 运行时已关闭')
 
     def _take(self, event, device, deadline):
+        lora = rt.wemm_lora.selected(event)
+        if lora is not None:
+            # Verify outside the pool lock, including a cache hit after a file was moved or overwritten.
+            try:
+                rt.wemm_lora.verified(lora)
+            except rt.wemm_lora.LoRAError:
+                self.discard()
+                raise
         with self.cv:
             self._check(event)
             if self.slot is None and not self.handoffs and _enabled() and accel.selected(event) == accel.preference():
-                self._start(device)
+                self._start(device, lora)
             slot = self.slot
             while slot is not None and slot is self.slot and not slot._closed.is_set():
                 if event.is_set() or time.monotonic() >= deadline or self.stopping:
                     self.discard()
                     self._check(event)
                     raise RuntimeError('本地 WeMM 预读排队超时')
-                if (not _enabled() or slot.choice != accel.selected(event)
+                if (not _enabled() or slot.choice != accel.selected(event) or slot._lora != lora
                         or slot.ready and (time.monotonic() >= slot.expires or slot._wemm_device.key != device.key
                                            or slot._wemm_device.kind != device.kind
                                            or slot._wemm_device.uuid.lower() != device.uuid.lower())):

@@ -17,6 +17,7 @@ import time
 
 from ..paths import wemm_python
 from .trace import diagnostics_enabled
+from . import wemm_lora
 
 
 _PYTHON = wemm_python()
@@ -196,11 +197,17 @@ class WeMMRuntime:
     _send_lease_fd = False
     _win_warm = False  # 仅 Windows UI 的专用槽设置，不透传父环境开关给普通任务。
 
-    def __init__(self, run_dir, cancel_event=None):
+    def __init__(self, run_dir, cancel_event=None, *, lora=None):
         self.run_dir = Path(run_dir)
         self._worker = _WORKER
         self.pid = self.returncode = None
         self._cancel = cancel_event
+        self._lora = None
+        if self._name == 'WeMM':
+            bound = wemm_lora.selected(cancel_event)
+            if lora is not None and bound is not None and lora != bound:
+                raise wemm_lora.LoRAError('任务与模型的 LoRA 选择不一致。')
+            self._lora = lora if lora is not None else bound
         self._lock = threading.RLock()
         self._closed = threading.Event()
         self._lease = self._tmp = self._proc = None
@@ -351,6 +358,9 @@ class WeMMRuntime:
             self._tmp = tempfile.TemporaryDirectory(dir=_CACHE, prefix='job-', **options)
         home = self._tmp.name
         env = _environment(home)
+        if self._lora is not None:
+            wemm_lora.stage(self._lora, home, env)
+            self._check()
         cmd = [str(_PYTHON), '-IBu']
         if _NATIVE:
             cmd.extend(['-X', 'utf8'])
@@ -397,6 +407,10 @@ class WeMMRuntime:
         timeout = _LOAD_TIMEOUT + queue if mask or mps else _CPU_LOAD_TIMEOUT
         ready = self._exchange(None, timeout)['ready']
         self._accept_ready(ready, mask)
+        if self._lora is not None:
+            # No adapter files are needed once the worker returns a verified merge receipt.
+            for name in wemm_lora._FILES:
+                (Path(home) / name).unlink()
 
     def _cuda_window(self, stats):
         previous = getattr(self, '_cuda_limits', None)
@@ -407,6 +421,7 @@ class WeMMRuntime:
         self._cuda_limits = total, limit
 
     def _accept_ready(self, ready, mask):
+        wemm_lora.confirm(self._lora, ready)
         if self._wemm_device is not None:
             _device_stats(ready, self._wemm_device.kind)
             if self._wemm_device.kind == 'cuda':
@@ -471,6 +486,8 @@ class WeMMRuntime:
         if not isinstance(reply, dict):
             raise RuntimeError(f'本地 {self._name} 响应格式无效')
         if 'error' in reply:
+            if request is None and reply == {'error': 'wemm_lora'} and self._lora is not None:
+                raise wemm_lora.LoRAError(wemm_lora._FAILED)
             if (self._wemm_device is not None and set(reply) == {'error', 'device_error'}
                     and reply['device_error'] == self._wemm_device.kind and type(reply['error']) is str
                     and reply['error'].strip()):
@@ -768,9 +785,14 @@ def _ui_pool():
     return pool
 
 
-def prefetch_wemm():
-    """显式、异步预读；不接收任何任务参数或素材。"""
-    _ui_pool().prefetch()
+def prefetch_wemm(lora=None):
+    """显式、异步预读；不接收任务素材。Linux 的预读快照只服务原版。"""
+    if lora is None:
+        _ui_pool().prefetch()
+    elif _NATIVE:
+        _ui_pool().prefetch(lora)
+    else:
+        _ui_pool().discard()
 
 
 def discard_wemm():

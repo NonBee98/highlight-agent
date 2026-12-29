@@ -42,7 +42,11 @@ class MpsMemoryError(accel.DeviceError):
 def device_message(exc):
     # Some existing workers deliberately wrap errors with `raise ... from None`.
     # Inspect types only; never forward a command, path or device ID.
+    from .wemm_lora import LoRAError
+
     for _ in range(8):
+        if isinstance(exc, LoRAError):
+            return 'WeMM：LoRA 不可用，请在「设置 → 通用」重新选择或卸载。'
         if isinstance(exc, MpsMemoryError):
             return 'WeMM：Apple GPU 统一内存不足或超出预算。请关闭其他应用后重试，或在「设置 → 通用 → 加速设备」选 CPU。'
         if isinstance(exc, accel.DeviceError):
@@ -130,6 +134,8 @@ def note_wemm(cancel, device, info, detail='', *, switch=''):
     precision = {'torch.bfloat16': 'BF16', 'torch.float16': 'FP16', 'torch.float32': 'FP32'}
     if dtype := fields.get('dtype'):
         parts.append(precision[dtype])
+    if type(fields.get('lora_layers')) is int and fields['lora_layers'] > 0:
+        parts.append('LoRA 已合并')
     label = ' · '.join(parts)
     if type(switch) is str and switch in _WEMM_REASONS:
         label += f'（{switch}）'

@@ -1,5 +1,5 @@
 import gradio as gr
-from . import update_ui, weight_ui
+from . import lora_ui, update_ui, weight_ui
 from ..agent import config, device_ui
 from .clip_gallery import GALLERY_HTML
 from .editor_preferences import (
@@ -166,6 +166,8 @@ def build_general_settings(ui):
         with gr.Column(min_width=0, elem_classes=["detail-card", "detail-download"]):
             weight_ui.panel(_local_editor)
             ui._model_proxy_panel(ui.app)
+        if not config.PORTABLE:
+            lora_ui.panel(ui)
         with gr.Column(min_width=0, elem_classes=["detail-card", "detail-download"]):
             gr.HTML(update_ui.PANEL, elem_id="editor_update", min_width=0)
 
