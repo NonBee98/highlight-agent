@@ -499,6 +499,54 @@ def _batch_answer(torch, processor, model, budget, req, media_cache):
     return {'rows': rows}
 
 
+@contextmanager
+def _reuse_pair_features(torch, model, data, grid):
+    """Only a single independent eval call. Rely on the exact processed grid, shape, dtype and pixel tensor."""
+    if (str(model.device)!='mps:0' or model.training or not torch.is_inference_mode_enabled()
+            or 'pixel_values' not in data or 'image_grid_thw' not in data):
+        yield False
+        return
+    core=model.model
+    original=core.get_image_features
+    if 'get_image_features'in vars(core):
+        yield False
+        return
+    from types import SimpleNamespace
+    value=data['pixel_values']
+    if value.device.type!='cpu' or value.numel()>3_000_000:
+        yield False
+        return
+    signature=(tuple(tuple(row) for row in grid),tuple(value.shape),value.dtype,model.dtype,model.device)
+    previous=getattr(core,'_pair_pool',None)
+    match=(previous is not None and previous[0]==signature and torch.equal(previous[1],value))
+    reference=value.contiguous().clone() if not match else None
+    core._pair_pool=None
+    hits=[]
+    def once(pixels,positions,**kwargs):
+        if (len(hits) or kwargs!={'return_dict':True} or str(pixels.device)!='mps:0'
+                or pixels.dtype!=model.dtype or tuple(pixels.shape)!=signature[1]):
+            raise RuntimeError('unexpected invocation of pair-vision feature hook')
+        hits.append(True)
+        if match:
+            core._pair_pool=previous
+            return SimpleNamespace(pooler_output=previous[2])
+        obj=original(pixels,positions,**kwargs)
+        pooled=obj.pooler_output
+        if (type(pooled) is tuple and len(pooled)==1 and pooled[0].numel()<=2_000_000
+                and pooled[0].device==model.device and pooled[0].dtype==model.dtype):
+            core._pair_pool=(signature,reference,tuple(t.detach().clone() for t in pooled))
+        return obj
+    core.get_image_features=once
+    try:
+        yield match
+        if len(hits)!=1:raise RuntimeError('unexpected image path')
+    except BaseException:
+        core._pair_pool=None
+        raise
+    finally:
+        del core.get_image_features
+
+
 def _compare_pair(torch, processor, model, budget, req):
     started = time.monotonic()
     if (not isinstance(req, dict) or set(req) != {'op', 'png', 'prompt'} or req['op'] != 'compare_pair'
@@ -523,8 +571,9 @@ def _compare_pair(torch, processor, model, budget, req):
             raise RuntimeError('本地 WeMM 图片比较上下文或图片网格无效')
         budget.begin()
         with _model_ops(model.device):
-            inputs = inputs.to(device=model.device, dtype=model.dtype)
-            logits = model(**inputs, use_cache=False, logits_to_keep=1).logits
+            with _reuse_pair_features(torch, model, inputs, grid) as reused_features:
+                inputs = inputs.to(device=model.device, dtype=model.dtype)
+                logits = model(**inputs, use_cache=False, logits_to_keep=1).logits
             if str(model.device) == 'mps:0' and logits.device != model.device:
                 raise RuntimeError('本地 WeMM 比较结果设备不匹配')
             a, b = logits[0, -1, labels].float().tolist()
@@ -532,6 +581,8 @@ def _compare_pair(torch, processor, model, budget, req):
             raise RuntimeError('本地 WeMM 图片比较返回非有限或无效分数')
     stats = dict(mode='image_pair', input_tokens=shape[1], grid=grid,
                  elapsed_s=round(time.monotonic() - started, 3), **budget.stats())
+    if str(model.device) == 'mps:0':
+        stats['vision_hit'] = reused_features
     return {'score': a - b, 'stats': stats}
 
 
@@ -759,6 +810,8 @@ def _serve(send, *, snapshot=None, timings=None):
         for line in sys.stdin:
             stage = '推理'
             req = json.loads(line)
+            if device == 'mps:0' and (not isinstance(req, dict) or req.get('op') != 'compare_pair'):
+                model.model._pair_pool = None
             if warm and (not active or isinstance(req, dict) and req.get('op') == 'end_task'):
                 op = 'end_task' if active else 'begin_task'
                 if not active:

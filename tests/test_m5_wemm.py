@@ -67,7 +67,7 @@ class Client(unittest.TestCase):
                 self.assertEqual(client.compare_pair(b'fixture', 'pair'), 1.5)
             self.assertEqual(client.last_stats['mps_driver_bytes'], _MEM['mps_driver_bytes'])
             self.assertNotIn('peak_reserved_mib', client.last_stats)
-            self.assertIn('MPS', accel.report(self.event)['wemm'])
+            self.assertEqual(accel.report(self.event)['wemm'], 'Apple M5 · mps:0 · BF16')
 
     def test_auto_only_typed_fallback_after_teardown(self):
         self.replies(_ready(), _ERROR, _ready(False), dict(text='cpu', stats=_CPU))
