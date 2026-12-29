@@ -42,7 +42,32 @@ def online():
             '便携版请使用完整安装包更新。')
 
 
-def _read(host, path, limit):
+class _APILimited(Failure):
+    """Only a reported GitHub REST quota, never a TLS, integrity or access denial."""
+
+
+_api_retry_at = 0.
+
+
+def _check_quota(response):
+    global _api_retry_at
+    if response.status not in (403, 429):
+        return
+    retry = response.getheader('Retry-After', '') or ''
+    limited = response.getheader('X-RateLimit-Remaining') == '0'
+    if not limited and response.status != 429 and not re.fullmatch(r'[0-9]{1,8}', retry):
+        raise Failure('GitHub API 拒绝访问，请检查网络或稍后重试。')
+    reset = response.getheader('X-RateLimit-Reset', '') or ''
+    wait = int(retry) if re.fullmatch(r'[0-9]{1,8}', retry) else 60
+    if limited and re.fullmatch(r'[0-9]{1,12}', reset):
+        wait = max(wait, int(reset) - time.time() + 1)
+    _api_retry_at = max(_api_retry_at, time.monotonic() + max(1, wait))
+    raise _APILimited('GitHub API 请求额度已用完，请稍后重试。')
+
+
+def _read(host, path, limit, *, want=None):
+    from . import update_git as git
+
     online()
     # No redirect handler, proxies, cookies, netrc or environment-provided URLs.
     patterns = {
@@ -50,7 +75,21 @@ def _read(host, path, limit):
         'raw.githubusercontent.com': REPO + r'/[a-f0-9]{40}/pyproject\.toml',
         'codeload.github.com': REPO + r'/zip/[a-f0-9]{40}',
     }
-    require(host in patterns and re.fullmatch(patterns[host], path))
+    headers = {'User-Agent': 'highlight-agent-updater', 'Accept-Encoding': 'identity'}
+    body, mime = None, None
+    if host == 'github.com':
+        if want is None:
+            require(path == git.REFS)
+            mime = git.ADVERT
+        else:
+            require(path == git.UPLOAD and type(want) is str and SHA.fullmatch(want))
+            body = git.request_body(want)
+            mime = git.RESULT
+            headers.update({'Accept': mime, 'Content-Type': 'application/x-git-upload-pack-request'})
+    else:
+        require(want is None and host in patterns and re.fullmatch(patterns[host], path))
+    if host == 'api.github.com' and time.monotonic() < _api_retry_at:
+        raise _APILimited('GitHub API 请求额度已用完，请稍后重试。')
     options = {}
     if sys.platform in ('win32', 'darwin'):
         # Match the desktop downloader: packaged roots, no per-shell CA or key-log overrides.
@@ -64,10 +103,14 @@ def _read(host, path, limit):
     conn = http.client.HTTPSConnection(host, timeout=15, **options)
     until = time.monotonic() + 180
     try:
-        conn.request('GET', path, headers={'User-Agent':'highlight-agent-updater', 'Accept-Encoding':'identity'})
+        conn.request('POST' if body else 'GET', path, body=body, headers=headers)
         response = conn.getresponse()
+        if host == 'api.github.com':
+            _check_quota(response)
         require(response.status not in (403, 429), 'GitHub 暂时限制访问，请稍后重试。')
         require(response.status == 200 and response.getheader('Content-Encoding', 'identity') == 'identity')
+        if mime is not None:
+            require(response.getheader('Content-Type') == mime)
         size = response.getheader('Content-Length')
         require(size is None or (size.isdecimal() and 0 < int(size) <= limit))
         buf = bytearray()
@@ -102,15 +145,23 @@ class Release:
 
 
 def discover(current):
+    from . import update_git as git
+
     online()
-    ref = json.loads(_read('api.github.com', API + '/commits/main', 4 * MIB))
-    commit, tree = ref['sha'], ref['commit']['tree']['sha']
-    require(SHA.fullmatch(commit) and SHA.fullmatch(tree)
-            and ref['url'] == 'https://api.github.com' + API + '/commits/' + commit)
+    try:
+        ref = json.loads(_read('api.github.com', API + '/commits/main', 4 * MIB))
+    except _APILimited:
+        commit, tree = git.main_commit(_read), None
+    else:
+        commit, tree = ref['sha'], ref['commit']['tree']['sha']
+        require(SHA.fullmatch(commit) and SHA.fullmatch(tree)
+                and ref['url'] == 'https://api.github.com' + API + '/commits/' + commit)
     spec = _read('raw.githubusercontent.com', REPO + '/' + commit + '/pyproject.toml', 65536)
     info = tomllib.loads(spec.decode('utf-8'))['project']
     require(info['name'] == 'highlight-agent')
     if newer(current, info['version']):
+        if tree is None:
+            tree = git.commit_tree(_read, commit)
         return Release(info['version'], commit, tree, spec)
     return None
 
@@ -164,8 +215,12 @@ def _files(release):
     require(SHA.fullmatch(release.tree) and SHA.fullmatch(release.commit))
     tree = json.loads(_read('api.github.com', API + '/git/trees/' + release.tree + '?recursive=1', 4 * MIB))
     require(tree['truncated'] is False and tree['sha'] == release.tree and len(tree['tree']) <= 4096)
+    return _approved_files(tree['tree'])
+
+
+def _approved_files(entries):
     files, names = {}, set()
-    for entry in tree['tree']:
+    for entry in entries:
         name = entry['path']
         _safe(name)
         require(name.lower() not in names)
@@ -186,25 +241,39 @@ def _files(release):
     return files
 
 
-def unpack(data, commit, files):
+def _entries(archive, commit):
     prefix = 'highlight-agent-' + commit + '/'
-    payload, seen, total = {}, set(), 0
+    seen, total = set(), 0
+    require(len(archive.infolist()) <= 4096 and archive.comment in (b'', commit.encode('ascii')))
+    for info in archive.infolist():
+        require(info.filename == info.orig_filename and info.filename.startswith(prefix))
+        name = info.filename[len(prefix):].removesuffix('/')
+        mode = stat.S_IFMT(info.external_attr >> 16)
+        require(mode in (0, stat.S_IFDIR if info.is_dir() else stat.S_IFREG)
+                and not info.flag_bits & 1 and info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED))
+        total += info.file_size
+        require(total <= 160 * MIB and name.lower() not in seen)
+        seen.add(name.lower())
+        if name:
+            _safe(name)
+        if info.is_dir():
+            require(info.file_size == 0)
+            continue
+        require(name)
+        yield name, info
+
+
+def unpack(data, commit, files, *, tree=None):
+    from . import update_git as git
+
+    payload = {}
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        require(len(archive.infolist()) <= 4096 and archive.comment in (b'', commit.encode('ascii')))
-        for info in archive.infolist():
-            require(info.filename == info.orig_filename and info.filename.startswith(prefix))
-            name = info.filename[len(prefix):].removesuffix('/')
-            mode = stat.S_IFMT(info.external_attr >> 16)
-            require(mode in (0, stat.S_IFDIR if info.is_dir() else stat.S_IFREG)
-                    and not info.flag_bits & 1 and info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED))
-            total += info.file_size
-            require(total <= 160 * MIB and name.lower() not in seen)
-            seen.add(name.lower())
-            if name:
-                _safe(name)
-            if info.is_dir():
-                continue
-            require(name and (not name.startswith(PACKAGE) or name in files))
+        entries = list(_entries(archive, commit))
+        if files is None:
+            require(type(tree) is str and SHA.fullmatch(tree))
+            files = _approved_files(git.archive_tree(archive, entries, tree))
+        for name, info in entries:
+            require(not name.startswith(PACKAGE) or name in files)
             if name not in files:
                 continue
             entry = files[name]
@@ -219,10 +288,13 @@ def unpack(data, commit, files):
 
 def download(release, progress):
     check_project(release)
-    files = _files(release)
+    try:
+        files = _files(release)
+    except _APILimited:
+        files = None  # Reconstruct from the ZIP and match the independent, pinned tree ID.
     progress('downloading', '正在从 GitHub 下载…')
     data = _read('codeload.github.com', REPO + '/zip/' + release.commit, 96 * MIB)
     progress('verifying', '正在核对提交、文件和依赖…')
-    payload = unpack(data, release.commit, files)
+    payload = unpack(data, release.commit, files, tree=release.tree)
     require(payload['pyproject.toml'] == release.spec)
     return payload, hashlib.sha256(data).hexdigest()

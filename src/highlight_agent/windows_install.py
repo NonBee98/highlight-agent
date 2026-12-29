@@ -23,7 +23,7 @@ from .paths import data_root
 _PACKAGE = '''__init__ __main__ ai_bundle app bootstrap clip_notes editor_wheels entrypoints highlight_cli
 installer_cli installer_runtime installer_source job_cancellation mac_check manual_physics
 media_tools mobile_restore model_fetch model_guide native_bundle native_bundle_lock paths
-processing_jobs project_folder runtime_setup update_install update_restart update_service
+processing_jobs project_folder runtime_setup update_git update_install update_restart update_service
 update_source upload_cache weight_manager weight_win win_media windows_install
 workspace_drafts workspace_sessions workspace_store'''
 _AGENT = '''__init__ acceleration assessment_runtime config core device_ui hardware_video
