@@ -30,12 +30,12 @@ def _scene_seams(measured, manual):
     return tuple(sorted(barriers))
 
 
-def _check_scene_anchors(result, edl, prepared, *, submitted=None):
+def _check_scene_anchors(result, edl, prepared, *, submitted=None, wemm_selection='original'):
     from .scene_anchor import validate_selection
 
     bounds = {c['idx']: (c['start'], c['end']) for c in prepared['clips']}
     seams = _scene_seams(prepared, prepared.get('manual') is True)
-    validate_selection(result, bounds, seams, checked=edl, submitted=submitted)
+    validate_selection(result, bounds, seams, checked=edl, submitted=submitted, wemm_selection=wemm_selection)
 
 
 def _selection_input(result, measured, folder):
@@ -62,7 +62,8 @@ def _check_submission(value, binding):
 
 
 def _scene_events(ui, key, local_model, prepared, state, tid, track_id, cancel, progress, *,
-                  overwrite_track=False, wemm_batch=True, cloud=None, target_clips=None, target_duration=None):
+                  overwrite_track=False, wemm_batch=True, cloud=None, target_clips=None, target_duration=None,
+                  wemm_selection='original'):
     from .scene_backend import CloudBindingError
 
     manual = bool(prepared and prepared.get('manual'))
@@ -89,7 +90,7 @@ def _scene_events(ui, key, local_model, prepared, state, tid, track_id, cancel, 
     name = WEMM if key == "f" else ui._SCENE_CLOUD
     origin = ('手动切片' if all(s == 'manual' for s, _ in prepared.get('selected', ()))
               else '当前轨道切片') if manual else '预切片'
-    logs.append(f"选片 · {name}")
+    logs.append(f"选片 · {name}" + (" · 扩展版" if mode == "wemm" and wemm_selection == "extended" else ""))
     events = getattr(cancel, 'model_events', None) or queue.Queue()
     if mode == 'wemm':
         cancel.wemm_events = events
@@ -136,7 +137,8 @@ def _scene_events(ui, key, local_model, prepared, state, tid, track_id, cancel, 
                 events.put(("record", f"运行记录：runs/{os.path.basename(folder)}/"))
             receipts = []
             result = _analyze_scene_clips(ui, mode, folder, prepared, measured, manual, cancel, report,
-                                          current, wemm_batch, cloud, on_verified=receipts.append)
+                                          current, wemm_batch, cloud, on_verified=receipts.append,
+                                          wemm_selection=wemm_selection)
             if mode == 'wemm':
                 from .scene_anchor import require_receipt
                 error = 'WeMM 选片结果与原切片校验不符，未修改轨道。'
@@ -147,7 +149,7 @@ def _scene_events(ui, key, local_model, prepared, state, tid, track_id, cancel, 
             edl = _annotate_selected_clips(result, measured, manual, cancel)
             if mode == "wemm":
                 error = "WeMM 选片结果与原切片校验不符，未修改轨道。"
-            _record_scene_evidence(mode, result, edl, measured, events)
+            _record_scene_evidence(mode, result, edl, measured, events, wemm_selection=wemm_selection)
             # 先校验全部模型结果（含不会入选的片段），再按上限选取完整切片。
             from .scene_ui import limit_selection
             error = "选片上限无效，已保留原轨道。"
@@ -173,12 +175,13 @@ def _scene_events(ui, key, local_model, prepared, state, tid, track_id, cancel, 
     value = yield from _drain_scene_progress(events, cancel, logs, progress, completed, failure)
     if value is not None:
         yield from _commit_scene_selection(ui, value, current, failure, mode, manual, origin, prepared, state,
-                                           tid, track_id, overwrite_track, logs, progress, cancel, binding=binding)
+                                           tid, track_id, overwrite_track, logs, progress, cancel, binding=binding,
+                                           wemm_selection=wemm_selection)
         return
 
 
 def _analyze_scene_clips(ui, mode, folder, prepared, measured, manual, cancel, report, current, wemm_batch, cloud,
-                         *, on_verified=None):
+                         *, on_verified=None, wemm_selection='original'):
     from .scene_backend import BoundSceneCloud, analyze
 
     video = prepared["video"]
@@ -188,6 +191,7 @@ def _analyze_scene_clips(ui, mode, folder, prepared, measured, manual, cancel, r
                    cancel_event=cancel, progress=report)
     if mode == "wemm":
         options["wemm_batch"] = wemm_batch
+        options["wemm_selection"] = wemm_selection
         if on_verified is not None:
             options["on_verified"] = on_verified
     else:
@@ -321,7 +325,7 @@ def _include_observation_history(updated, prior):
 
 
 def _commit_scene_selection(ui, value, current, failure, mode, manual, origin, prepared, state, tid, track_id,
-                            overwrite_track, logs, progress, cancel, *, binding):
+                            overwrite_track, logs, progress, cancel, *, binding, wemm_selection='original'):
     result, edl, folder, measured = value
     if not current():
         yield failure("原项目或轨道已变化，未写入结果。")
@@ -329,7 +333,7 @@ def _commit_scene_selection(ui, value, current, failure, mode, manual, origin, p
     try:
         _, duration_limit = _check_submission(value, binding)
         if mode == "wemm":
-            _check_scene_anchors(result, None, measured, submitted=edl)
+            _check_scene_anchors(result, None, measured, submitted=edl, wemm_selection=wemm_selection)
         staged, prior = _stage_observations(ui, state, tid, track_id, measured, result['reviews'])
     except (ValueError, TypeError, KeyError, OverflowError):
         yield failure("选片结果与本轮审核或上限校验不符，未修改轨道。")
@@ -382,7 +386,11 @@ def _commit_scene_selection(ui, value, current, failure, mode, manual, origin, p
                  f"{len(prepared['clips'])} 个{origin} · 识别 {len(result['scenes'])} 个场景",
                  summary, f"场景概述：{result['summary']}"))
     if mode == "wemm":
-        selected = "、".join(f"#{c['seg_ids'][0]}" for c in edl)
+        if wemm_selection == 'extended':
+            selected = '、'.join('+'.join(f"#{i}（主片）" if i == c['main_id'] else f'#{i}'
+                                         for i in c['seg_ids']) for c in edl)
+        else:
+            selected = "、".join(f"#{c['seg_ids'][0]}" for c in edl)
         logs.append(f"入选：{selected}")
     if progress is not None:
         progress(1., status)
@@ -391,9 +399,9 @@ def _commit_scene_selection(ui, value, current, failure, mode, manual, origin, p
     return
 
 
-def _record_scene_evidence(mode, result, edl, measured, events):
+def _record_scene_evidence(mode, result, edl, measured, events, *, wemm_selection='original'):
     if mode == "wemm":
-        _check_scene_anchors(result, edl, measured)
+        _check_scene_anchors(result, edl, measured, wemm_selection=wemm_selection)
         pairs = sum(a["pairs"] for a in result["anchors"])
         possible = sum(a["possible_pairs"] for a in result["anchors"])
         events.put(("ranking", f"主片比较：{pairs}/{possible} 对（不含补片）"))

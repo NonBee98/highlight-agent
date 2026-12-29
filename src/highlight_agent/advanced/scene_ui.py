@@ -9,7 +9,7 @@ from html import escape
 from typing import NamedTuple
 
 from ..agent.project_state import (SCENE_GRADES as GRADES, SCENE_LEVELS as LEVELS, STORED_SCENE_GRADES,
-                                  _TASK_ID, _TRACK_ID, scene_timing)
+                                  _TASK_ID, _TRACK_ID, checked_main_id, scene_timing)
 from .shot_tags import SCENE_TYPE
 
 
@@ -49,6 +49,8 @@ def check_annotations(clip):
         raise ValueError('画面数无效')
     if annotated(clip) and any(type(i) is not int or i <= 0 for i in clip.get('seg_ids', [])):
         raise ValueError('切片编号无效')
+    if 'main_id' in clip:
+        checked_main_id(clip)
 
 
 def _stamp(path):
@@ -360,6 +362,8 @@ def checked_edl(result, prepared):
         out.append(dict(start=a, end=b, source='scene', title=scene, seg_ids=list(ids),
                         tags={'scene_type': scene}, description=description, views=row['views'],
                         grades=check_grades(row['grades'], complete=True), physical=fixed))
+        if result.get('wemm_selection') == 'extended':
+            out[-1]['main_id'] = checked_main_id(row)
         last = ids[-1]
     return out
 

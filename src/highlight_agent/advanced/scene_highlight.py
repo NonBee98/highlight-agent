@@ -608,7 +608,7 @@ def _pick(session, scene, rows, source, seams):
                 tags={'scene_type': kind}, physical=physical, source='scene', **material)
 
 
-def _anchor_pick(session, scene, anchor, rows, source, seams):
+def _anchor_pick(session, scene, anchor, rows, source, seams, *, extended=False):
     """比选只产生推荐。只把通过完整性门槛的主片交给原单片审核，不提供替补或合并选项。"""
     sid, main = anchor['scene_id'], anchor['main']
     if not rows:
@@ -634,6 +634,10 @@ def _anchor_pick(session, scene, anchor, rows, source, seams):
         if segment is None and len(rows) > 1:
             session.warnings.append(f'事件{sid}主片{main}未通过单片审核，其他片不自动替补，请复核')
 
+    if extended and segment is not None:
+        from .scene_anchor import extended_segment
+        _require(segment['seg_ids'] == [main], '本次审核没有保留唯一主片')
+        segment = extended_segment(anchor, {r['idx']: r for r in rows}, source, seams)
     advice = {s['other']: s['choice'] for s in anchor['supplements']}
     for row in rows:
         if row is candidate:
@@ -641,6 +645,9 @@ def _anchor_pick(session, scene, anchor, rows, source, seams):
         idx = row['idx']
         choice = advice.get(idx)
         reason = f'同组主片为原片{main}'
+        if extended and segment is not None and idx in segment['seg_ids']:
+            row.update(decision='补入', reason=f'{reason}，补片换位比较通过')
+            continue
         if segment is None:
             reason += '，主片未入选，不自动替补'
         if choice in ('add', 'review'):
@@ -654,12 +661,21 @@ def _anchor_pick(session, scene, anchor, rows, source, seams):
     return segment
 
 
-def _anchored(session, compare, source, seams, summary, scenes, reviews, groups):
+def _anchored(session, compare, source, seams, summary, scenes, reviews, groups, *, extended=False):
     from .scene_anchor import DecisionTrace, compare_groups
 
     trace = getattr(compare, 'trace', None)
     if isinstance(trace, DecisionTrace):
         session.trace = trace
+    elif extended:
+        # 独立调用 run_scene 时，和后端比较器一样只登记真实回调的答复，不从结论补票。
+        session.trace = DecisionTrace()
+        callback = compare
+
+        def compare(top, bottom, prompt, phase):
+            margin = callback(top, bottom, prompt, phase)
+            session.trace.record(phase, top, bottom, prompt, margin)
+            return margin
 
     def contiguous(left, right):
         return _contiguous([source[left], source[right]], seams)
@@ -669,7 +685,7 @@ def _anchored(session, compare, source, seams, summary, scenes, reviews, groups)
     anchors, done = compare_groups(
         session, compare, candidates, contiguous, remaining,
         targets={s['scene_id']: s['description'] for s in scenes},
-        facts={r['idx']: r['description'] for r in reviews})
+        facts={r['idx']: r['description'] for r in reviews}, extended=extended)
     total = done + remaining
     for p in range(0, len(reviews), 8):
         batch = reviews[p:p+8]
@@ -683,7 +699,7 @@ def _anchored(session, compare, source, seams, summary, scenes, reviews, groups)
     edl = []
     for scene, anchor in zip(scenes, anchors):
         sid = scene['scene_id']
-        segment = _anchor_pick(session, scene, anchor, groups[sid], source, seams)
+        segment = _anchor_pick(session, scene, anchor, groups[sid], source, seams, extended=extended)
         if segment is not None:
             edl.append(segment)
         done += 1
@@ -694,13 +710,16 @@ def _anchored(session, compare, source, seams, summary, scenes, reviews, groups)
         session.warnings.append('没有可直接入选的主片，请复核，保留原轨道')
     result = dict(summary=summary, scene_count=len(scenes), scenes=scenes, reviews=reviews,
                   edl=edl, warnings=session.warnings, anchors=anchors)
+    if extended:
+        result['wemm_selection'] = 'extended'
     if session.trace is not None:
         session.trace.seal(result)
     return result
 
 
-def run_scene(clips, ask, *, seams=(), progress=None, cancel_event=None, compare=None, ask_batch=None):
-    """总览定场数，逐片匹配。compare 为空沿用原取舍；否则先比选主片，补片仅供复核。
+def run_scene(clips, ask, *, seams=(), progress=None, cancel_event=None, compare=None, ask_batch=None,
+              wemm_selection='original'):
+    """总览定场数，逐片匹配。compare 为空沿用原取舍；WeMM 仅在显式 extended 时采用已核验补片。
 
     compare(上方原片号, 下方原片号, 提示, 'rank' 或 'supplement') 返回有限浮点差值 A-B。
     ask_batch(prompts, ids=..., max_new_tokens=...) 仅供第二阶段两片同问，按序返回两条文本；
@@ -708,6 +727,8 @@ def run_scene(clips, ask, *, seams=(), progress=None, cancel_event=None, compare
     """
     session = _Session(ask, progress, cancel_event)
     session.check()
+    _require(wemm_selection in ('original', 'extended'), 'WeMM 选片版本无效')
+    _require(wemm_selection != 'extended' or compare is not None, '扩展版需要 WeMM 片对比较器')
     if compare is not None:
         _require(callable(compare), '场景比较器无效')
     if ask_batch is not None:
@@ -723,7 +744,8 @@ def run_scene(clips, ask, *, seams=(), progress=None, cancel_event=None, compare
         else:
             groups[row['scene_id']].append(row)
     if compare is not None:
-        return _anchored(session, compare, source, seams, summary, scenes, reviews, groups)
+        return _anchored(session, compare, source, seams, summary, scenes, reviews, groups,
+                         extended=wemm_selection == 'extended')
     total = len(reviews) + len(scenes)
     session.report(3, 0, total, '评估内容完整性和综合表现')
     for p in range(0, len(reviews), 8):

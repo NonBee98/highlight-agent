@@ -46,7 +46,7 @@ def on_export_edl(ui, state):
         if ui._scene_card(c):
             clips[-1].pop("score")
             clips[-1].pop("scores")
-            clips[-1].update({k: c[k] for k in ("seg_ids", "views", "physical", "grades") if k in c})
+            clips[-1].update({k: c[k] for k in ("seg_ids", "main_id", "views", "physical", "grades") if k in c})
     video_base = os.path.basename(task.get("video_path") or "")
     payload = {"track": act["name"], "video": video_base, "clips": clips}
     import time as _time

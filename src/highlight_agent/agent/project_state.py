@@ -41,7 +41,7 @@ _RESERVED = re.compile(
     r"compilation|task_id|track_id)(?:$|[_.-])", re.IGNORECASE,
 )
 _CLIP = ('start', 'end', 'title', 'score', 'description', 'source', 'reason', 'scores', 'tags',
-         'seg_ids', 'physical', 'grades', 'views', 'auto_lines')
+         'seg_ids', 'physical', 'grades', 'views', 'auto_lines', 'main_id')
 _TRACK = {'id', 'kind', 'name', 'clips'}
 _TASK = {'id', 'name', 'duration', 'fps', 'tracks', 'active_track'}
 _VIEW = {'task_id', 'track_id', 't', 'zoom', 'scroll', 'rate', 'loop', 'sel', 'selSet', 'kfSel', 'mem'}
@@ -168,6 +168,16 @@ def _segment(value, *, scene):
     return _number(value, 1 if scene else 0, 2**53 - 1, integer=True)
 
 
+def checked_main_id(clip):
+    """仅保存选片来源，不据此恢复下一轮的审核授权。"""
+    ids, main = clip.get('seg_ids'), clip['main_id']
+    _require(clip.get('source') == 'scene' and type(main) is int and main > 0
+             and type(ids) is list and 1 <= len(ids) <= 3 and main in ids
+             and all(type(i) is int and i > 0 and abs(i - main) <= 1 for i in ids)
+             and all(a + 1 == b for a, b in zip(ids, ids[1:])), '扩展片段的主片或成员无效')
+    return main
+
+
 def checked_line_ids(values):
     items = _list(values, 128)
     _require(all(type(v) is str and re.fullmatch(r'[0-9a-f]{64}', v) for v in items), '描述记录无效')
@@ -204,6 +214,8 @@ def _clips(values, duration, *, server=False):
         if 'seg_ids' in c:
             scene = bool(c.get('physical') or c.get('grades') or c.get('source') == 'scene')
             c['seg_ids'] = [_segment(i, scene=scene) for i in _list(c['seg_ids'], _MAX_CLIPS)]
+        if 'main_id' in c:
+            checked_main_id(c)
         result.append(c)
     return result
 

@@ -27,10 +27,11 @@ class Clip:
     grades: dict | None = None
     views: int | None = None
     auto_lines: list | None = None
+    main_id: int | None = None
 
     def to_dict(self):
         data = asdict(self)
-        for k in ("physical", "grades", "views", "auto_lines"):
+        for k in ("physical", "grades", "views", "auto_lines", "main_id"):
             if data[k] is None:
                 del data[k]
         return data
@@ -49,7 +50,7 @@ class Clip:
                     tags=d.get("tags") if isinstance(d.get("tags"), dict) else {},
                     seg_ids=list(d.get("seg_ids") or []),
                     physical=d.get("physical"), grades=d.get("grades"), views=d.get("views"),
-                    auto_lines=d.get('auto_lines'))
+                    auto_lines=d.get('auto_lines'), main_id=d.get('main_id'))
 
 
 @dataclass

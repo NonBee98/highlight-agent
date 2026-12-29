@@ -508,8 +508,7 @@ class _PairCallback:
                 raise ValueError('片对比较需要有限浮点差值')
             row['stats'] = _pair_stats(self.client)
             row['margin'] = margin
-            if phase in ('rank', 'tiebreak'):
-                self.trace.pairs.append((phase, top_idx, bottom_idx, margin))
+            self.trace.record(phase, top_idx, bottom_idx, prompt, margin)
         except BaseException as exc:
             row['error'] = type(exc).__name__
             raise
@@ -648,10 +647,12 @@ def _run_logged_scene(clips, by_id, video, root, client, compare, log, mode, wem
 
 
 def analyze(video, clips, *, mode, run_dir, seams=(), cancel_event=None, progress=None,
-            runtime=None, cloud=None, wemm_batch=True, on_verified=None):
+            runtime=None, cloud=None, wemm_batch=True, on_verified=None, wemm_selection='original'):
     """同一 run_scene，单次任务独占一个运行时。注入的已进入运行时由调用方关闭。"""
     if mode not in ('wemm', 'cloud'):
         raise ValueError('场景选片模式必须是 wemm 或 cloud')
+    if mode == 'wemm' and wemm_selection not in ('original', 'extended'):
+        raise ValueError('WeMM 选片版本无效')
     _check(cancel_event)
     video = Path(video).resolve(strict=True)
     if not video.is_file() or not clips:
@@ -676,6 +677,10 @@ def analyze(video, clips, *, mode, run_dir, seams=(), cancel_event=None, progres
         log = stack.enter_context((root / 'calls.jsonl').open('x', encoding='utf-8')) if diagnostics else None
         client, compare = _resolve_scene_client(
             stack, mode, runtime, cloud, video, ranges, root, cancel_event, run_scene, diagnostics)
+        if mode == 'wemm' and wemm_selection == 'extended':
+            if compare is None:
+                raise RuntimeError('扩展版需要 WeMM 片对比较能力')
+            options['wemm_selection'] = wemm_selection
         evidence_bounds = ranges.copy()
         evidence_clips = [dict(idx=c['idx'], start=c['start'], end=c['end'], physical=dict(c['physical']))
                           for c in clips] if compare is not None else None
@@ -685,7 +690,7 @@ def analyze(video, clips, *, mode, run_dir, seams=(), cancel_event=None, progres
     if mode == 'wemm' and compare is not None:
         # 仅实际启用片对比较的本地会话需要决选证据；显式旧客户端没有比较器。
         from .scene_anchor import receipt_for, validate_selection
-        validate_selection(result, evidence_bounds, evidence_seams)
+        validate_selection(result, evidence_bounds, evidence_seams, wemm_selection=wemm_selection)
         compare.trace.verify(result)
         if any(row['physical'] != {k: clip['physical'][k] for k in ('blur', 'motion', 'shake')}
                for row, clip in zip(result['reviews'], evidence_clips, strict=True)):

@@ -112,7 +112,7 @@ SETTINGS_JS = r"""
     var step = key === 'ArrowRight' || key === 'ArrowDown' ? 1 :
                key === 'ArrowLeft' || key === 'ArrowUp' ? -1 : 0;
     if (!step) return;
-    var group = t.closest('#assess_mode, #merge_encoder, #advanced_mode');
+    var group = t.closest('#assess_mode, #merge_encoder, #advanced_mode, #wemm_selection');
     if (!group || !popup.contains(group)) return;
     var options = qa('input[type="radio"]', group).filter(function (input) {
       return !input.disabled && !input.closest('[aria-disabled="true"], [hidden], [inert]') &&

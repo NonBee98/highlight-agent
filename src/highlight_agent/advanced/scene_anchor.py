@@ -165,9 +165,36 @@ class DecisionTrace:
     """一次实际比较器的已答票。只收标量，不引用可变结果或保存提示/原答。"""
     def __init__(self):
         self.pairs = []
+        self.supplements = []
         self.letters = []
         self.audits = []
         self.sealed = None
+
+    def record(self, phase, top, bottom, prompt, margin):
+        if self.sealed is not None:
+            raise ValueError('已封存的片对回执不可追加')
+        if phase == 'supplement':
+            # 同一上下布局有两种相反菜单，不能只凭片号和差值辨别顺序。
+            self.supplements.append((top, bottom, hashlib.sha256(prompt.encode('utf-8')).digest(), margin))
+        else:
+            self.pairs.append((phase, top, bottom, margin))
+
+    def _check_supplements(self, anchors):
+        calls = iter(self.supplements)
+
+        for anchor in anchors:
+            for vote in anchor['supplements']:
+                margins = []
+                for top, bottom, prompt in _supplement_questions(anchor['main'], vote['other']):
+                    actual = next(calls, ())
+                    if actual[:3] != (top, bottom, hashlib.sha256(prompt.encode('utf-8')).digest()):
+                        raise ValueError('补片片对、菜单或顺序与实际调用不符')
+                    margins.append(actual[3])
+                expected = dict(_supplement_vote(vote['other'], margins), margins=margins)
+                if fingerprint(vote) != fingerprint(expected):
+                    raise ValueError('补片证据与实际四次比较不符')
+        if next(calls, None) is not None:
+            raise ValueError('存在未核对的补片调用')
 
     def seal(self, result):
         if self.sealed is not None:
@@ -196,6 +223,8 @@ class DecisionTrace:
                 audits.append((anchor['scene_id'], main, kept))
         if next(votes, None) is not None or next(letters, None) is not None or tuple(audits) != tuple(self.audits):
             raise ValueError('主片比选或终审未与实际调用逐项对应')
+        if result.get('wemm_selection') == 'extended':
+            self._check_supplements(result['anchors'])
         self.sealed = _selection_stamp(result)
 
     def verify(self, result):
@@ -218,15 +247,18 @@ def require_receipt(receipts, result, clips, seams):
         raise ValueError('本次分析回执与待用结果不一致')
 
 
-def validate_selection(result, bounds, seams, *, checked=None, submitted=None):
+def validate_selection(result, bounds, seams, *, checked=None, submitted=None, wemm_selection='original'):
     """重放本地片对路线的完整回执。bounds 来自调用方，不从模型输出推断。"""
     try:
-        _validate_selection(result, bounds, seams, checked, submitted)
-    except (KeyError, TypeError, IndexError, OverflowError) as exc:
+        if (wemm_selection not in ('original', 'extended')
+                or result.get('wemm_selection', 'original') != wemm_selection):
+            raise ValueError('选片结果与本轮 WeMM 版本不符')
+        _validate_selection(result, bounds, seams, checked, submitted, wemm_selection == 'extended')
+    except (KeyError, TypeError, IndexError, OverflowError, AttributeError) as exc:
         raise ValueError('主片比选记录不完整') from exc
 
 
-def _validate_selection(result, bounds, seams, checked, submitted):
+def _validate_selection(result, bounds, seams, checked, submitted, extended):
     scenes, reviews, anchors, edl = (result[key] for key in ('scenes', 'reviews', 'anchors', 'edl'))
     if (not all(type(items) is list for items in (scenes, reviews, anchors, edl))
             or not scenes or len(anchors) != len(scenes) or len(reviews) != len(bounds)
@@ -245,7 +277,7 @@ def _validate_selection(result, bounds, seams, checked, submitted):
         sid, decision = row['scene_id'], row['decision']
         if (type(idx) is not int or idx < 1 or type(row['idx']) is not int or row['idx'] != idx
                 or type(sid) is not int or (sid != 0 and sid not in groups)
-                or decision not in ('保留', '待复核', '删除', '未入选')):
+                or (decision not in ('保留', '待复核', '删除', '未入选') and not (extended and decision == '补入'))):
             raise ValueError('原片编号、事件或审核无效')
         if type(row['description']) is not str or not row['description'].strip():
             raise ValueError('缺少逐片观察')
@@ -271,6 +303,8 @@ def _validate_selection(result, bounds, seams, checked, submitted):
 
     if len(approved) != len(edl):
         raise ValueError('主片记录或最终审核不完整')
+    if extended:
+        return _validate_extended(anchors, approved, observed, bounds, seams, edl, checked, submitted)
     selected = []
     previous = 0
     for row in edl:
@@ -291,6 +325,100 @@ def _validate_selection(result, bounds, seams, checked, submitted):
         remaining = iter(selected)
         if any(_single_clip(row, bounds) not in remaining for row in submitted):
             raise ValueError('写轨成员不是已核验的主片子列')
+
+
+def supplement_neighbors(anchor, contiguous):
+    """只检查主片本身的两个直接邻居。决选路线未问补片，不能从排名推断。"""
+    main = anchor['main']
+    if main is None or 'runoff' in anchor:
+        return []
+    return [i for i in (main - 1, main + 1) if i in anchor['members']
+            and contiguous(min(main, i), max(main, i))]
+
+
+def _verified_additions(anchor, source, seams):
+    from .scene_highlight import _contiguous
+
+    def contiguous(left, right):
+        return _contiguous([source[left], source[right]], seams)
+
+    expected = supplement_neighbors(anchor, contiguous)
+    votes = anchor['supplements']
+    if type(votes) is not list or len(votes) != len(expected):
+        raise ValueError('补片与可比较的原片不符')
+    additions = []
+    for other, vote in zip(expected, votes, strict=True):
+        margins = vote['margins']
+        actual = dict(_supplement_vote(other, margins), margins=margins)
+        if (type(vote) is not dict or type(vote['other']) is not int or type(vote['deltas']) is not list
+                or any(type(v) is not float for v in vote['deltas']) or vote != actual):
+            raise ValueError('补片取舍与相邻关系或换位证据不符')
+        if vote['choice'] == 'add':
+            additions.append(other)
+    return additions
+
+
+def extended_segment(anchor, observed, source, seams):
+    """从原子片重建整个区间；只继承真正主片的评档，不虚构合并后的终审。"""
+    from .scene_physics import combine
+
+    additions = _verified_additions(anchor, source, seams)
+    main = anchor['main']
+    if main is None or observed[main]['decision'] != '保留':
+        return None
+    core = observed[main]
+    if core['grades']['完整性'] not in ('良好', '非常好'):
+        raise ValueError('扩展版主片完整性未通过')
+    ids = sorted([main, *additions])
+    items = [source[i] for i in ids]
+    description = core['description']
+    if additions:
+        description = '\n'.join(f"{'主片' if i == main else '补片'}{i}：{observed[i]['description']}" for i in ids)
+    return dict(seg_ids=ids, main_id=main, scene_id=anchor['scene_id'], source='scene',
+                start=items[0]['start'], end=items[-1]['end'], physical=combine(items),
+                grades=core['grades'].copy(), tags={'scene_type': core['scene_type']},
+                views=sum(observed[i]['views'] for i in ids), description=description)
+
+
+def _validate_extended(anchors, approved, observed, bounds, seams, edl, checked, submitted):
+    from .scene_highlight import _inputs
+
+    clips = [dict(idx=i, start=a, end=b, physical=observed[i]['physical']) for i, (a, b) in sorted(bounds.items())]
+    source, seams = _inputs(clips, seams)
+    expected, additions = [], set()
+    for anchor in anchors:
+        sid, main = anchor['scene_id'], anchor['main']
+        if sid in approved and approved[sid] != main:
+            raise ValueError('通过审核的并非本事件主片')
+        row = extended_segment(anchor, observed, source, seams)
+        if row is not None:
+            expected.append(row)
+            additions.update(i for i in row['seg_ids'] if i != main)
+    if additions != {i for i, review in observed.items() if review['decision'] == '补入'}:
+        raise ValueError('补片标记与主片审核或补片证据不符')
+    expected.sort(key=lambda item: item['seg_ids'][0])
+    if (fingerprint(edl) != fingerprint(expected)
+            or any(type(row['seg_ids']) is not list for row in edl)):
+        raise ValueError('扩展剪辑表与已核验的主片、补片或边界不符')
+
+    # 手写备注与固定属性行可能在前端附加；成员、主片、边界和评档仍须逐段对应。
+    def identity(row):
+        # Clip.from_dict 把秒数统一成浮点；按精确数值核对，拒绝 bool，不给容差。
+        a, b = row['start'], row['end']
+        if (type(row['seg_ids']) is not list or type(a) not in (int, float) or type(b) not in (int, float)
+                or type(row['grades']) is not dict):
+            raise ValueError('补片成员或剪点无效')
+        grades = {k: v for k, v in row['grades'].items() if v != ''}
+        metadata = [row[k] for k in ('main_id', 'seg_ids', 'source', 'physical', 'tags', 'views')]
+        return a, b, fingerprint([*metadata, grades])
+
+    selected = [identity(row) for row in expected]
+    if checked is not None and [identity(row) for row in checked] != selected:
+        raise ValueError('核验后的扩展剪辑表不符')
+    if submitted is not None:
+        remaining = iter(selected)
+        if any(identity(row) not in remaining for row in submitted):
+            raise ValueError('写轨片段不是已核验的完整扩展子列')
 
 
 def _single_clip(row, bounds):
@@ -332,21 +460,36 @@ def _runoff(session, tied, target, facts, margin):
     return votes
 
 
-def _supplement(main, other, margin):
+def _supplement_questions(main, other):
     side = '之前' if other < main else '之后'
-    deltas = []
     for top, bottom, pos, alt in ((main, other, 'A', 'B'), (other, main, 'B', 'A')):
         prompt = (_INTRO + f'主片是{pos}，另一段{alt}在它{side}。比较两种方案。'
                   '只有另一段补上主片缺失的同一动作的关键起因或明确结果，才应加上它。'
                   '主体相同、换角度、重复过程、静态延续或不确定时只留主片。')
-        votes = []
         for a, b in (('只用主片', '加上另一段'), ('加上另一段', '只用主片')):
             question = prompt + f'方案A：{a}。方案B：{b}。只回答方案字母A或B。'
-            votes.append(margin(top, bottom, question, 'supplement'))
-        delta = votes[1] - votes[0]
-        if not math.isfinite(delta):
+            yield top, bottom, question
+
+
+def _supplement(main, other, margin, *, extended=False):
+    margins = []
+    for top, bottom, question in _supplement_questions(main, other):
+        margins.append(margin(top, bottom, question, 'supplement'))
+        if len(margins) % 2 == 0 and not math.isfinite(margins[-1] - margins[-2]):
             raise ValueError('补片换位差值无效，保留原轨道')
-        deltas.append(delta)
+    vote = _supplement_vote(other, margins)
+    if extended:
+        vote['margins'] = margins
+    return vote
+
+
+def _supplement_vote(other, margins):
+    if (type(margins) is not list or len(margins) != 4
+            or any(type(v) is not float or not math.isfinite(v) for v in margins)):
+        raise ValueError('补片缺少四次有效比较')
+    deltas = [margins[1] - margins[0], margins[3] - margins[2]]
+    if not all(map(math.isfinite, deltas)):
+        raise ValueError('补片换位差值无效')
     choice = 'add' if min(deltas) > 0 else ('alone' if max(deltas) < 0 else 'review')
     return dict(other=other, choice=choice, deltas=deltas)
 
@@ -354,7 +497,7 @@ def _supplement(main, other, margin):
 _ADVICE = {'add': '建议补入，待复核', 'alone': '建议只用主片', 'review': '补片证据不足，待复核'}
 
 
-def compare_groups(session, compare, candidates, contiguous, remaining, *, targets, facts):
+def compare_groups(session, compare, candidates, contiguous, remaining, *, targets, facts, extended=False):
     """先冻结所有事件的主片，再检查紧邻补片。remaining 是后续评档、审核的进度单位。"""
     anchors = [dict(scene_id=sid, members=ids, supplements=[]) for sid, ids in candidates]
     sizes = [len(a['members']) for a in anchors]
@@ -405,7 +548,8 @@ def compare_groups(session, compare, candidates, contiguous, remaining, *, targe
                        f"实比{anchor['pairs']}对，全量{anchor['possible_pairs']}对 · {status}")
 
     done += 1
-    session.report(3, done, total, '全部事件主片已冻结，再检查紧邻补片；建议仅供复核，不自动合并')
+    rule = '主片审核通过后才可补入' if extended else '建议仅供复核，不自动合并'
+    session.report(3, done, total, '全部事件主片已冻结，再检查紧邻补片；' + rule)
     for anchor in anchors:
         if not anchor['pairs']:
             continue
@@ -414,12 +558,11 @@ def compare_groups(session, compare, candidates, contiguous, remaining, *, targe
         if 'runoff' in anchor:
             notes.append(f'最高分并列，模型决选原片{main}')
         elif main is not None:
-            for other in (main - 1, main + 1):
-                if other not in anchor['members'] or not contiguous(min(main, other), max(main, other)):
-                    continue
-                advice = _supplement(main, other, margin)
+            for other in supplement_neighbors(anchor, contiguous):
+                advice = _supplement(main, other, margin, extended=extended)
                 anchor['supplements'].append(advice)
-                notes.append(f"原片{other}：{_ADVICE[advice['choice']]}")
+                note = '建议补入，待主片审核' if extended and advice['choice'] == 'add' else _ADVICE[advice['choice']]
+                notes.append(f"原片{other}：{note}")
         message = '；'.join(notes) or ('未定主片，不评补片' if main is None else '没有同组无缝紧邻补片')
         done += 1
         session.report(3, done, total, f'事件{sid} · {message}')

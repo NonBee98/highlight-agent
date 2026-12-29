@@ -95,7 +95,10 @@ def connect_preferences(ui):
     ui.route_outputs = [ui.route_mode, ui.b_box, ui.cd_box, ui.d_box, *ui.legacy_controls,
                      ui.route_details if ui.SCENE_LAB else ui.route_desc, ui.local_model, ui.provider, ui.api_key_in, ui.model_row, ui.cloud_shown]
     if ui.SCENE_LAB:
-        ui.route_outputs.extend([ui.route_summary, ui.wemm_batch])
+        ui.route_outputs.extend([ui.route_summary, ui.wemm_batch, ui.wemm_selection])
+        ui.wemm_selection.input(ui._save_wemm_selection, [ui.wemm_selection], None, trigger_mode="always_last",
+                                concurrency_id="wemm_selection", concurrency_limit=1, show_progress="hidden",
+                                api_visibility="private")
         ui.wemm_batch.input(ui._save_wemm_batch, [ui.wemm_batch], None, trigger_mode="always_last",
                          concurrency_id="wemm_batch", concurrency_limit=1, show_progress="hidden",
                          api_visibility="private")
@@ -222,7 +225,7 @@ def connect_advanced_processing(ui):
     outputs = [*dict.fromkeys(ui.outs.values()), ui.job_ticket]
     handler = ui.wrap(ui.start_handler)
     if ui.SCENE_LAB:
-        inputs.extend([ui.provider, ui.model_sel, ui.advanced_overwrite_track, ui.wemm_batch])
+        inputs.extend([ui.provider, ui.model_sel, ui.advanced_overwrite_track, ui.wemm_batch, ui.wemm_selection])
         revision = gr.Textbox(elem_id='workspace_revision', elem_classes=['tl-hidden'],
                               container=False, show_label=False, interactive=False)
         outputs.append(revision)

@@ -6,6 +6,7 @@ from .editor_preferences import (
     _prep_slider,
     _saved_merge_thresholds,
     _saved_prep_target,
+    _saved_wemm_selection,
     _undo_limit_value,
 )
 from .editor_sessions import _local_editor
@@ -238,6 +239,12 @@ def build_advanced_settings(ui):
                     label="本地模型", elem_id="local_model", choices=ui._LOCAL_CHOICES,
                     interactive=True, allow_custom_value=False, filterable=False,
                     visible=ui._INITIAL_ROUTE["local"], **ui._saved_local_model(ui._UI_SETTINGS))
+                if ui.SCENE_LAB:
+                    ui.wemm_selection = gr.Radio(
+                        [("原版", "original"), ("扩展版", "extended")],
+                        label="WeMM 选片", info="扩展版可补入主片前后各一段。", elem_id="wemm_selection",
+                        elem_classes=["settings-choice"], interactive=False, visible=ui._INITIAL_ROUTE["local"],
+                        value=_saved_wemm_selection(ui._UI_SETTINGS))
                 with gr.Row(elem_classes=["cloud-pair"]):
                     ui.initial_owner = config.current_provider()
                     ui.initial_model = ui._provider_model(ui.initial_owner)

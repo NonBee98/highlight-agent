@@ -187,6 +187,15 @@ def _save_setting(ui, key, value):
     ui._save_settings({key: value})
 
 
+def _saved_wemm_selection(settings):
+    return "extended" if settings.get("wemm_selection") == "extended" else "original"
+
+
+def _save_wemm_selection(ui, value):
+    if type(value) is str and value in ("original", "extended"):
+        ui._save_setting("wemm_selection", value)
+
+
 def _save_wemm_batch(ui, value):
     if type(value) is bool:
         ui._save_setting("wemm_batch", value)
@@ -383,6 +392,7 @@ def _route_visibility(ui, view):
     cloud = view["cloud"]
     if ui.SCENE_LAB:
         options = {ui.wemm_batch: gr.update(visible=view["local"]),
+                   ui.wemm_selection: gr.update(visible=view["local"]),
                    ui.route_details: gr.update(visible=view["local"]),
                    ui.route_summary: gr.update(value=view["summary"], visible=bool(view["summary"]))}
     else:
@@ -422,11 +432,11 @@ def _scene_callbacks(select, start):
 
     def run_agent(video, route, interval, target_clips, target_duration, prep_state, tl_state, local_model,
                   auto_clips, auto_duration, provider_label, cloud_model, overwrite_track, wemm_batch,
-                  progress=gr.Progress(), request: gr.Request = None):
+                  wemm_selection="original", progress=gr.Progress(), request: gr.Request = None):
         yield from start(video, route, interval, target_clips, target_duration, False, prep_state, tl_state,
                          local_model, progress=progress, auto_clips=auto_clips, auto_duration=auto_duration,
                          provider_label=provider_label, cloud_model=cloud_model, overwrite_track=overwrite_track,
-                         wemm_batch=wemm_batch, request=request)
+                         wemm_batch=wemm_batch, wemm_selection=wemm_selection, request=request)
 
     return _select_route, run_agent
 
@@ -448,6 +458,7 @@ def _restore_route(ui):
     if ui.SCENE_LAB:
         updates[ui.advanced_mode] = gr.update(value=view["label"], interactive=True)
         updates[ui.wemm_batch].update(value=settings.get("wemm_batch") is not False, interactive=True)
+        updates[ui.wemm_selection].update(value=_saved_wemm_selection(settings), interactive=True)
     else:
         updates[ui.auto]["value"] = view["automatic"]
     for control in ui.overwrite_controls:

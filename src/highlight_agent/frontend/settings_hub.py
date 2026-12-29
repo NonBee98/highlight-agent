@@ -23,7 +23,7 @@ HUB_JS = r"""
         ['.quality-filters .label-wrap', 'filter', '质量筛选', '黑屏、静止、模糊、晃动与去重', '重复 过滤 剔除']
       ]],
       ['route', '高级处理', [
-        ['#advanced_mode, #local_model, #advanced_provider', 'layers', '处理方式', '本地小模型与云端服务商', '选片 API 密钥 WeMM'],
+        ['#advanced_mode, #local_model, #advanced_provider', 'layers', '处理方式', '本地小模型与云端服务商', '选片 API 密钥 WeMM 原版 扩展版 补片'],
         ['#advanced_overwrite_track', 'track', '轨道写入', '替换当前轨全部切片', '覆盖 编辑轨'],
         ['#auto_clips', 'limits', '选片上限', '片段数量与总时长', '自动 目标 数量上限 时长上限'],
         ['.quality-filters .label-wrap', 'speed', '性能', '批量生成', 'WeMM 本地']

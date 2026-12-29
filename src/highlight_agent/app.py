@@ -191,6 +191,7 @@ _load_settings = _bind(editor_preferences._load_settings)
 _save_settings = _bind(editor_preferences._save_settings)
 _save_setting = _bind(editor_preferences._save_setting)
 _save_wemm_batch = _bind(editor_preferences._save_wemm_batch)
+_save_wemm_selection = _bind(editor_preferences._save_wemm_selection)
 _model_proxy_panel = _bind(editor_preferences._model_proxy_panel)
 _load_device = _bind(editor_preferences._load_device)
 _save_device = _bind(editor_preferences._save_device)
@@ -403,7 +404,7 @@ def run_agent(video, route, interval, target_clips, target_duration,
               auto, prep_state, tl_state=None, local_model=WEMM, progress=gr.Progress(),
               auto_clips=SCENE_LAB, auto_duration=SCENE_LAB, provider_label=None, cloud_model=None,
               overwrite_track=False, wemm_batch=True,
-              request: gr.Request = None):
+              request: gr.Request = None, *, wemm_selection="original"):
     # 旧调用在两个自动开关后直接传覆盖、批量和可选的 request。
     if type(provider_label) is bool:
         if isinstance(overwrite_track, gr.Request):
@@ -412,6 +413,9 @@ def run_agent(video, route, interval, target_clips, target_duration,
         provider_label = cloud_model = None
     if SCENE_LAB:
         auto = False
+        if ROUTE_KEY.get(route) == "f" and wemm_selection not in ("original", "extended"):
+            yield {"log": "⚠️ 请选择 WeMM 选片版本。"}
+            return
     if ROUTE_KEY.get(route) in ("d", "e", "f"):
         if auto_clips is True:
             target_clips = None
@@ -426,7 +430,7 @@ def run_agent(video, route, interval, target_clips, target_duration,
     yield from _run_agent_impl(video, route, interval, target_clips, target_duration,
                                auto, prep_state, tl_state, progress=progress,
                                local_model=local_model, public=True, overwrite_track=overwrite_track is True,
-                               wemm_batch=wemm_batch is not False, request=request,
+                               wemm_batch=wemm_batch is not False, request=request, wemm_selection=wemm_selection,
                                provider_label=provider_label, cloud_model=cloud_model)
 
 

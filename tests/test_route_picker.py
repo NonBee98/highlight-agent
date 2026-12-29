@@ -67,7 +67,7 @@ class RoutePicker(unittest.TestCase):
         self.assertEqual(self.events['run_agent'].inputs,
                          [ui.video, ui.route, ui.interval, ui.target_clips, ui.target_duration,
                           ui.prep_state, ui.tl_state, ui.local_model, ui.auto_clips, ui.auto_duration,
-                          ui.provider, ui.model_sel, ui.advanced_overwrite_track, ui.wemm_batch])
+                          ui.provider, ui.model_sel, ui.advanced_overwrite_track, ui.wemm_batch, ui.wemm_selection])
         self.assertTrue({ui.route, radio}.isdisjoint(select.outputs))
         listeners = [f for f in ui.app.fns.values() if (radio._id, 'input') in f.targets]
         self.assertTrue(all(f.api_visibility == 'private' or f is select for f in listeners))

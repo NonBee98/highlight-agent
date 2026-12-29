@@ -379,6 +379,11 @@ class EditorBlocks(gr.Blocks):
         call = super().preprocess_data
         page = current_page()
         ui = self.workspace_pages.ui
+        # 1.6.4 的高级处理请求只缺最后一个版本字段。不能套用当前页面的扩展版偏好。
+        if (block_fn.inputs and block_fn.name == 'run_agent'
+                and block_fn.inputs[-1] is getattr(ui, 'wemm_selection', None)
+                and len(inputs) == len(block_fn.inputs) - 1):
+            inputs = [*inputs, 'original']
         if not page or ui.video not in block_fn.inputs:
             return await call(block_fn, inputs, state, *args, **kwargs)
         i = block_fn.inputs.index(ui.video)

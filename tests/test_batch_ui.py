@@ -60,7 +60,7 @@ class BatchUI(unittest.TestCase):
             parent = parent.parent
         self.assertIsNotNone(parent)
         self.assertEqual(self.events['_save_wemm_batch'].targets, [(box._id, 'input')])
-        self.assertEqual(self.events['run_agent'].inputs[-2:], [ui.advanced_overwrite_track, box])
+        self.assertEqual(self.events['run_agent'].inputs[-3:], [ui.advanced_overwrite_track, box, ui.wemm_selection])
         for name in ('_select_route', '_restore_route'):
             self.assertEqual(self.events[name].outputs.count(box), 1)
         for name in ('run_preprocess', 'on_clip_assess', '_warm_route'):
@@ -117,6 +117,54 @@ class BatchUI(unittest.TestCase):
         save(True)
         self.assertIs(ui._load_settings()['wemm_batch'], True)
 
+    def test_selection_only_saved_on_explicit_local_choice(self):
+        ui, control = self.ui, self.ui.wemm_selection
+        self.assertEqual(control.choices, [('原版', 'original'), ('扩展版', 'extended')])
+        self.assertEqual(control.value, 'original')
+        save = self.events['_save_wemm_selection']
+        self.assertEqual(save.targets, [(control._id, 'input')])
+        self.assertEqual(save.api_visibility, 'private')
+        for name in ('run_preprocess', 'on_clip_assess', '_warm_route'):
+            self.assertNotIn(control, self.events[name].inputs)
+        for bad in (None, True, 1, '扩展版', 'EXTENDED', [], {}):
+            ui._save_settings({'wemm_selection': bad})
+            self.assertEqual(ui._restore_route()[control]['value'], 'original')
+        save.fn('extended')
+        save.fn(True)
+        self.assertEqual(ui._load_settings(), {'wemm_selection': 'extended'})
+        previous = ui._restore_route()[ui.route_mode]
+        for route in ('d', 'e', 'f'):
+            updates = self.events['_select_route'].fn(route, previous)
+            self.assertIs(updates[control]['visible'], route == 'f')
+            self.assertNotIn('value', updates[control])
+            previous = updates[ui.route_mode]
+            self.assertEqual(ui._restore_route()[control]['value'], 'extended')
+        with patch.object(ui, '_run_agent_impl', return_value=iter(())) as job:
+            list(ui.run_agent(None, 'f', 0, 4, 30, False, None))
+            self.assertEqual(job.call_args.kwargs['wemm_selection'], 'original')
+            job.reset_mock()
+            self.assertIn('版本', next(ui.run_agent(None, 'f', 0, 4, 30, False, None, wemm_selection='x'))['log'])
+            job.assert_not_called()
+        save.fn('original')
+        self.assertEqual(ui._restore_route()[control]['value'], 'original')
+
+    def test_old_gradio_payload_ignores_saved_extended_preference(self):
+        from gradio.state_holder import SessionState
+        ui, click = self.ui, self.events['run_agent']
+        self.events['_save_wemm_selection'].fn('extended')
+        inputs = [None if c.stateful else c.value for c in click.inputs[:-1]]
+
+        async def legacy_call():
+            session = SessionState(ui.app)
+            frame = await ui.app.process_api(click, inputs, state=session)
+            while frame['is_generating']:
+                frame = await ui.app.process_api(click, inputs, state=session, iterator=frame['iterator'])
+
+        with patch.object(ui, '_run_agent_impl', return_value=iter(())) as job:
+            asyncio.run(legacy_call())
+            job.assert_called_once()
+            self.assertEqual(job.call_args.kwargs['wemm_selection'], 'original')
+
     def test_click_freezes_batch_for_cold_and_warm_but_not_cloud(self):
         from gradio.helpers import special_args
         from highlight_agent.advanced import scene_backend
@@ -141,20 +189,24 @@ class BatchUI(unittest.TestCase):
                     session.return_value = nullcontext(client)
                     analyze.reset_mock()
                     inputs = {ui.video: video, ui.tl_state: state, ui.local_model: ui.WEMM, ui.route: route,
-                              ui.advanced_overwrite_track: not value, ui.wemm_batch: value}
+                              ui.advanced_overwrite_track: not value, ui.wemm_batch: value,
+                              ui.wemm_selection: 'extended' if value else 'original'}
                     args, *_ = special_args(click.fn, [inputs.get(c, c.value) for c in click.inputs])
                     with patch.object(ui, '_WIN_WARM', warm), patch.object(ui, '_NATIVE_DESKTOP', True):
                         stream = click.fn(*args)
                         next(stream)
                         self.events['_save_wemm_batch'].fn(not value)
+                        self.events['_save_wemm_selection'].fn('original' if value else 'extended')
                         list(stream)
                     analyze.assert_called_once()
                     options = analyze.call_args.kwargs
                     if route == 'f':
                         self.assertIs(options['wemm_batch'], value)
+                        self.assertEqual(options['wemm_selection'], inputs[ui.wemm_selection])
                         self.assertIs(options.get('runtime'), client if warm else None)
                     else:
                         self.assertNotIn('wemm_batch', options)
+                        self.assertNotIn('wemm_selection', options)
                         self.assertEqual(options['mode'], 'cloud')
                         session.assert_not_called()
 

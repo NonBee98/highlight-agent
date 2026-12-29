@@ -132,7 +132,8 @@ class CloudBinding(unittest.TestCase):
 
     def test_interleaved_pages_keep_click_account_model_and_route(self):
         ui = self.ui
-        self.assertEqual(self.click.inputs[-4:], [ui.provider, ui.model_sel, ui.advanced_overwrite_track, ui.wemm_batch])
+        self.assertEqual(self.click.inputs[-5:], [ui.provider, ui.model_sel, ui.advanced_overwrite_track,
+                                                  ui.wemm_batch, ui.wemm_selection])
         self.assertNotIn(ui.api_key_in, self.click.inputs)
         self.assertEqual(ui.model_sel.value, 'page-default')
         self.assertEqual(ui._model_choices('kimi')['value'], 'page-default')

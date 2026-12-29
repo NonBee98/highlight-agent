@@ -112,7 +112,7 @@ def _run_simple_route(ui, key, video, params, log_lines, progress=None,
 def _run_agent_impl(ui, video, route, interval, target_clips, target_duration,
                     auto, prep_state, tl_state=None, progress=gr.Progress(), *,
                     local_model=WEMM, public=False, overwrite_track=False, wemm_batch=True, request=None,
-                    provider_label=None, cloud_model=None):
+                    provider_label=None, cloud_model=None, wemm_selection="original"):
     local = ui.ROUTE_KEY.get(route) == "f" and local_model in LOCAL_MODELS
     worker = ui._agent_events
     if ui.SCENE_LAB:
@@ -126,7 +126,7 @@ def _run_agent_impl(ui, video, route, interval, target_clips, target_duration,
             owner = ui.PROVIDER_KEYS.get(provider_label) if isinstance(provider_label, str) else None
             cloud = BoundSceneCloud(owner, cloud_model, api_key=ui._page_api_key(owner, request))
         worker = functools.partial(ui._agent_events, overwrite_track=overwrite_track, wemm_batch=wemm_batch,
-                                   cloud=cloud)
+                                   cloud=cloud, wemm_selection=wemm_selection if local else "original")
     yield from ui._job_stream(tl_state, public, "start_btn", worker,
                            video, route, interval, target_clips, target_duration,
                            auto, prep_state, local_model, progress=progress,
@@ -157,13 +157,14 @@ def _local_events(agent, events, cancel_ev, model):
 def _agent_events(ui, video, route, interval, target_clips, target_duration, auto,
                   prep_state, local_model=WEMM, *, tl_state, progress, start_task_id, start_track_id,
                   cancel_ev, segments, task_video=None, scene_prep=None, overwrite_track=False, wemm_batch=True,
-                  cloud=None):
+                  cloud=None, wemm_selection="original"):
     key = ui.ROUTE_KEY.get(route)
     if ui.SCENE_LAB:
         yield from ui._scene_events(key, local_model, scene_prep, tl_state,
                                  start_task_id, start_track_id, cancel_ev, progress,
                                  target_clips=target_clips, target_duration=target_duration,
-                                 overwrite_track=overwrite_track, wemm_batch=wemm_batch, cloud=cloud)
+                                 overwrite_track=overwrite_track, wemm_batch=wemm_batch, cloud=cloud,
+                                 wemm_selection=wemm_selection)
         return
     if not key:
         yield {"log": "❌ 请重新选择高级处理方式"}
