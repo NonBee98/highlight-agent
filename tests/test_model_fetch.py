@@ -40,7 +40,6 @@ class ModelFetch(unittest.TestCase):
             self.enterContext(patch.object(runtime, '_PYTHON', self.python))
         self.target = self.home / 'assets/shot_features.onnx'
         self.target.parent.mkdir()
-        self.enterContext(patch.object(shot_features, '_MODEL', self.target))
         self.cancel = Event()
         self.events = []
         self.urls = []
@@ -87,7 +86,6 @@ class ModelFetch(unittest.TestCase):
         self.enterContext(patch.object(wm, '_MOBILE', spec))
         self.bodies[spec.url] = raw
         sha = hashlib.sha256(data).hexdigest()
-        self.enterContext(patch.object(shot_features, '_SHA', sha))
         self.enterContext(patch.object(mobile_restore, '_MODEL_SHA', sha))
         self.convert = self.enterContext(patch.object(mobile_restore, 'restore', return_value=data))
         return data
@@ -119,7 +117,7 @@ class ModelFetch(unittest.TestCase):
         self.assertFalse(any(f == 1. or '100%' in text for f, text, _ in self.events))
 
     def test_inventory_bad_keys_and_unauthorized_jobs_do_nothing(self):
-        self.assertIn('缺少权重', fetch.status('mobile'))
+        self.assertIn('CPUBone-Nano 已就位', fetch.status('mobile'))
         self.assertEqual(fetch.status('mobile'), fetch.mobile_status())
         for key in ('viclip', 'wemm'):
             self.assertIn('缺少', fetch.status(key))
@@ -131,7 +129,8 @@ class ModelFetch(unittest.TestCase):
             self.assertIn('未自动下载', self.ensure('viclip', session))
         for flag in ('HIGHLIGHT_PORTABLE', 'HIGHLIGHT_OFFLINE', 'HF_HUB_OFFLINE'):
             with patch.dict(os.environ, {flag: '1'}):
-                self.assertIn('便携' if flag == 'HIGHLIGHT_PORTABLE' else '离线', self.ensure('mobile'))
+                self.assertIsNone(self.ensure('mobile'))
+                self.assertIn('已就位', fetch.status('mobile'))
         self.assertFalse(self.root.exists())
         self.assertFalse(list(self.target.parent.iterdir()))
         self.wait.assert_not_called()
@@ -229,15 +228,41 @@ class ModelFetch(unittest.TestCase):
         self.assertFalse(self.urls)
         self.assert_incomplete()
 
+    def test_bundled_encoder_skips_download_and_conversion(self):
+        with patch.object(wm, 'install', side_effect=AssertionError('legacy writer')), \
+                patch.object(mobile_restore, 'restore', side_effect=AssertionError('legacy graph')):
+            self.target.write_bytes(b'stale legacy cache')
+            self.assertIsNone(self.ensure('mobile'))
+            self.assertIn('CPUBone-Nano 已就位', fetch.install('mobile', self.manual, self.cancel))
+            self.assertEqual([f for f, _, _ in self.events], [1.])
+            self.assertFalse(self.urls)
+            self.wait.assert_not_called()
+            self.assertEqual(self.target.read_bytes(), b'stale legacy cache')
+
+    def test_bundled_encoder_rejects_moved_corrupt_and_oversized_model(self):
+        for attr, invalid, cause in [('_MODEL', self.target, '缺失'), ('_SHA', '0' * 64, '校验失败'),
+                                     ('_MAX_MODEL_BYTES', 32, '校验失败')]:
+            with self.subTest(field=attr), patch.object(shot_features, attr, invalid):
+                self.assertIn(cause, self.ensure('mobile'))
+                self.assertIn(cause, fetch.status('mobile'))
+                self.assertIn(cause, fetch.install('mobile', self.manual, self.cancel))
+                self.assert_incomplete()
+        self.assertFalse(self.urls)
+        self.assertFalse(self.target.exists())
+
+    def legacy_install(self):
+        # Only the old native Windows writer still converts MobileNet archives.
+        return wm.install('mobile', self.manual, self.cancel)
+
+    @unittest.skipUnless(os.name == 'nt', 'legacy archive writer is Windows-only')
     def test_mobile_conversion_readback_and_reuse_no_torch(self):
         data = self.mobile()
-        self.assertIsNone(self.ensure('mobile'))
-        self.assert_progress('MobileNet', True)
+        self.assertIn('校验通过', self.legacy_install())
         self.assertTrue(any('转换' in t and wm._MOBILE.name in t for _, t, _ in self.events))
         self.assertEqual(self.target.read_bytes(), data)
-        self.assertIn('已就位', fetch.mobile_status())
+        self.assertIn('已就位', wm.status('mobile'))
         self.events.clear()
-        self.assertIn('校验通过', fetch.install('mobile', self.manual, self.cancel))
+        self.assertIn('校验通过', self.legacy_install())
         self.assertEqual(self.events[-1][0], 1.)
         with patch.dict(os.environ, HIGHLIGHT_PORTABLE='1', HIGHLIGHT_OFFLINE='1'):
             self.assertIsNone(self.ensure('mobile'))
@@ -259,8 +284,8 @@ class ModelFetch(unittest.TestCase):
         # Bypass fetch.active for the competitor: exercise the OS-level lock,
         # while the real launcher pins assets and the installed media binaries.
         with media_tools.media_path(self.home):
-            self.assertIn('缺少权重', fetch.mobile_status())
-            worker = Thread(target=lambda: results.append(fetch.install('mobile', self.manual, self.cancel)))
+            self.assertIn('缺少权重', wm.status('mobile'))
+            worker = Thread(target=lambda: results.append(self.legacy_install()))
             worker.start()
             try:
                 self.assertTrue(entered.wait(2), results)
@@ -272,39 +297,41 @@ class ModelFetch(unittest.TestCase):
                 worker.join(5)
             self.assertFalse(worker.is_alive())
             self.assertIn('校验通过', results[0])
-            self.assertIn('已就位', fetch.mobile_status())
+            self.assertIn('已就位', wm.status('mobile'))
             self.assertEqual(self.urls, [wm._MOBILE.url])
             self.assertEqual(list(self.target.parent.iterdir()), [self.target])
             self.assertEqual(self.target.read_bytes(), data)
 
+    @unittest.skipUnless(os.name == 'nt', 'legacy archive writer is Windows-only')
     def test_mobile_rejects_bad_graph_bytes_conversion_and_links(self):
         data = self.mobile()
         with patch.object(mobile_restore, '_GRAPH_SHA', '0' * 64):
-            self.assertIn('校验失败', self.ensure('mobile'))
+            self.assertIn('校验失败', self.legacy_install())
         self.assertFalse(self.urls)
         raw = self.bodies[wm._MOBILE.url]
         self.bodies[wm._MOBILE.url] = b'x' * len(raw)
-        self.assertIn('校验失败', self.ensure('mobile'))
+        self.assertIn('校验失败', self.legacy_install())
         self.convert.assert_not_called()
         self.bodies[wm._MOBILE.url] = raw
         self.convert.return_value = b'!' * len(data)
-        self.assertIn('校验失败', self.ensure('mobile'))
+        self.assertIn('校验失败', self.legacy_install())
         self.assertFalse(list(self.target.parent.iterdir()))
         external = self.home / 'external'
         external.write_bytes(data)
         os.link(external, self.target)
-        self.assertIn('不安全', self.ensure('mobile'))
+        self.assertIn('不安全', self.legacy_install())
         self.assertEqual(self.target.read_bytes(), data)
         self.assertEqual(len(self.urls), 2)
         self.assert_incomplete()
 
+    @unittest.skipUnless(os.name == 'nt', 'legacy archive writer is Windows-only')
     def test_late_mobile_collision_never_clobbers(self):
         data = self.mobile()
         def compete(raw):
             self.target.write_bytes(b'other writer')
             return data
         self.convert.side_effect = compete
-        self.assertIn('未覆盖', self.ensure('mobile'))
+        self.assertIn('未覆盖', self.legacy_install())
         self.assertEqual(list(self.target.parent.iterdir()), [self.target])
         self.assertEqual(self.target.read_bytes(), b'other writer')
         self.assert_incomplete()
@@ -325,13 +352,17 @@ class ModelFetch(unittest.TestCase):
                 return lock(fd, write)
             self.enterContext(patch.object(wm, '_lock', regular_lock))
             exclusive = wm._locked_directory(folder, write=True)
-        self.assertIn('缺少权重', fetch.mobile_status())
+        if os.name == 'nt':
+            self.assertIn('缺少权重', wm.status('mobile'))
         self.assertFalse(list(folder.iterdir()))
         with exclusive:
-            self.assertIn('正在', self.ensure('mobile'))
             if os.name == 'nt':
+                self.assertIn('正在', self.legacy_install())
                 with self.assertRaises(OSError):
                     folder.rename(self.home / 'moved')
+            else:
+                with self.assertRaisesRegex(wm.WeightError, '正在'), wm._locked_directory(folder):
+                    self.fail('second reader while exclusive')
         self.assertFalse(list(folder.iterdir()))
         if os.name == 'nt':
             foreign = folder / '.mobile-install.lock'
@@ -345,7 +376,11 @@ class ModelFetch(unittest.TestCase):
             self.addCleanup(folder.rmdir)
         else:
             folder.symlink_to(other, target_is_directory=True)
-        self.assertIn('不安全', self.ensure('mobile'))
+        if os.name == 'nt':
+            self.assertIn('不安全', self.legacy_install())
+        else:
+            with self.assertRaisesRegex(wm.WeightError, '不安全'), wm._locked_directory(folder):
+                self.fail('redirected model root')
         self.assertFalse(list(other.iterdir()))
         self.assertFalse(self.urls)
         self.assert_incomplete()
@@ -412,26 +447,35 @@ class ModelFetch(unittest.TestCase):
             self.assertIn('已有', fetch.install('mobile', self.manual, Event()))
             self.assertIn('已有', fetch.ensure('mobile', Event(), self.report, session='other'))
             self.assertFalse(self.urls)
+            verify = fetch._check_bundled
+            def cancel_check(cancel=None):
+                with fetch.guard:
+                    fetch.active['settings'].set()
+                return verify(cancel)
+            with patch.object(fetch, '_check_bundled', cancel_check):
+                self.assertIn('取消', fetch.install('mobile', self.manual, self.cancel))
+            self.assertIs(fetch.active['settings'], self.cancel)
+        if os.name == 'nt':
+            self.cancel.clear()
             def cancel(fraction, text):
                 self.manual(fraction, text)
                 if '转换' in text:
-                    with fetch.guard:
-                        fetch.active['settings'].set()
-            self.assertIn('取消', fetch.install('mobile', cancel, self.cancel))
-            self.assertIs(fetch.active['settings'], self.cancel)
+                    self.cancel.set()
+            self.assertIn('取消', wm.install('mobile', cancel, self.cancel))
         self.convert.assert_not_called()
         self.assertFalse(list(self.target.parent.iterdir()))
         self.assert_incomplete()
 
     def test_concurrent_sessions_do_not_cancel_or_repeat_transfer(self):
-        self.mobile()
+        self.runtime()
+        spec, = self.snapshot('viclip')
         started, release = Event(), Event()
         results = []
         def pause(fraction, text, milestone):
-            if '转换' in text:
+            if '校验写入' in text:
                 started.set()
                 release.wait(5)
-        worker = Thread(target=lambda: results.append(fetch.ensure('mobile', self.cancel, pause, session='one')))
+        worker = Thread(target=lambda: results.append(fetch.ensure('viclip', self.cancel, pause, session='one')))
         worker.start()
         try:
             self.assertTrue(started.wait(5))
@@ -446,8 +490,8 @@ class ModelFetch(unittest.TestCase):
             worker.join(5)
         self.assertFalse(worker.is_alive())
         self.assertEqual(results, [None])
-        self.assertIsNone(self.ensure('mobile', 'two'))
-        self.assertEqual(self.urls, [wm._MOBILE.url])
+        self.assertIsNone(self.ensure('viclip', 'two'))
+        self.assertEqual(self.urls, [spec.url])
 
 
 if __name__ == '__main__':

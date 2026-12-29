@@ -121,6 +121,20 @@ class FileTests(unittest.TestCase):
         self.assertFalse((self.home / 'assets').exists())
 
     @unittest.skipUnless(os.name == 'nt', 'requires Win32 file handles')
+    def test_weight_publication_is_create_only_after_draft_overwrite_support(self):
+        from highlight_agent import weight_win
+        folder = self.home / '模型 空间'
+        folder.mkdir()
+        target = folder / '片段权重.bin'
+        with weight_win.directory(folder, True):
+            with weight_win.staging(folder / 'first', target) as stream:
+                stream.write(b'first')
+            with self.assertRaises(FileExistsError), weight_win.staging(folder / 'second', target) as stream:
+                stream.write(b'second')
+        self.assertEqual(list(folder.iterdir()), [target])
+        self.assertEqual(target.read_bytes(), b'first')
+
+    @unittest.skipUnless(os.name == 'nt', 'requires Win32 file handles')
     def test_mobile_status_and_private_staging(self):
         from highlight_agent import weight_win
         assets = self.home / 'assets'

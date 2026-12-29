@@ -16,7 +16,7 @@ import shutil
 import stat
 
 from . import weight_manager as wm
-from .agent.project_store_windows import _close, _mkdir, _open, _parts, _private, _rename_new, _set
+from .agent.project_store_windows import _close, _mkdir, _open, _parts, _private, _rename, _set
 from .paths import data_root
 from .weight_manager import WeightError
 
@@ -131,7 +131,7 @@ def staging(tmp, target):
                 try:
                     with os.fdopen(fd, 'w+b', closefd=False) as dst:
                         yield dst
-                    _rename_new(fd, str(target.parent), target.name)
+                    _rename(fd, str(target.parent), target.name, replace=False)
                 except BaseException:
                     _set(fd, 4, wt.BOOL(True))  # FileDispositionInfo, only this handle
                     raise
@@ -186,7 +186,7 @@ def run(path, files, progress, cancel, embedded):
         for f, fd in staged.items():
             if os.fstat(fd).st_nlink != 1:
                 raise WeightError('临时文件已变化，已停止')
-            _rename_new(fd, str(path), f.name)
+            _rename(fd, str(path), f.name, replace=False)
             wm._check(cancel)
         rollback.pop_all()
     return missing

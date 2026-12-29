@@ -24,7 +24,6 @@ class LocalImport(unittest.TestCase):
         self.assets.mkdir()
         self.raw = self.assets / 'mobilenet_v3_small-047dcff4.pth'
         self.model = self.assets / 'shot_features.onnx'
-        self.enterContext(patch.object(shot_features, '_MODEL', self.model))
         self.transfer = self.enterContext(patch.object(wm, '_transfer', side_effect=AssertionError('download')))
         self.network = self.enterContext(patch('http.client.HTTPSConnection', side_effect=AssertionError('network')))
         self.convert = self.enterContext(patch.object(mobile_restore, 'restore', side_effect=AssertionError('convert')))
@@ -45,7 +44,6 @@ class LocalImport(unittest.TestCase):
         f = wm._MOBILE._replace(size=len(self.archive), sha=hashlib.sha256(self.archive).hexdigest())
         self.enterContext(patch.object(wm, '_MOBILE', f))
         sha = hashlib.sha256(self.ready).hexdigest()
-        self.enterContext(patch.object(shot_features, '_SHA', sha))
         self.enterContext(patch.object(mobile_restore, '_MODEL_SHA', sha))
         self.convert.side_effect = None
         self.convert.return_value = self.ready
@@ -59,37 +57,76 @@ class LocalImport(unittest.TestCase):
     def manual(self, key='mobile'):
         return fetch.install(key, self.report, self.cancel)
 
-    def test_read_only_status_then_explicit_conversion_and_reuse(self):
+    def import_archive(self):
+        # The old archive importer is an explicit Windows-only low-level API.
+        token = wm._LOCAL_ONLY.set(True)
+        try:
+            return wm.install('mobile', self.report, self.cancel)
+        finally:
+            wm._LOCAL_ONLY.reset(token)
+
+    def test_mobile_uses_bundled_network_without_reading_local_archives(self):
+        self.raw.write_bytes(b'unrelated archive')
+        self.model.write_bytes(b'unrelated model')
+        with patch.object(wm, '_mobile_input', side_effect=AssertionError('legacy path')):
+            for flag in ('0', '1'):
+                with patch.dict(os.environ, HF_HUB_OFFLINE=flag, HIGHLIGHT_OFFLINE=flag):
+                    self.assertIn('CPUBone-Nano 已就位', fetch.status('mobile'))
+                    self.assertIsNone(self.ensure())
+                    self.assertIn('校验通过', self.manual())
+        self.assertEqual(self.raw.read_bytes(), b'unrelated archive')
+        self.assertEqual(self.model.read_bytes(), b'unrelated model')
+        self.convert.assert_not_called()
+        self.runtime.assert_not_called()
+
+    def test_invalid_bundle_never_falls_back_to_an_archive(self):
         self.fixture()
-        self.assertIn('离线导入', fetch.status('mobile'))
-        self.assertNotIn('已就位', fetch.mobile_status())
+        with patch.object(shot_features, '_SHA', '0' * 64):
+            self.assertIn('校验失败', fetch.mobile_status())
+            self.assertIn('校验失败', self.ensure())
+            self.assertIn('校验失败', self.manual())
         self.convert.assert_not_called()
         self.assertEqual(list(self.assets.iterdir()), [self.raw])
-        self.assertIn('导入完成', self.manual())
+        self.assertEqual(self.raw.read_bytes(), self.archive)
+        self.assertFalse(any(n == 1. for n, _, _ in self.events))
+
+    @unittest.skipUnless(os.name == 'nt', 'legacy archive writer is Windows-only')
+    def test_read_only_status_then_explicit_conversion_and_reuse(self):
+        self.fixture()
+        self.assertIn('离线导入', wm.status('mobile'))
+        self.assertNotIn('已就位', wm.status('mobile'))
+        self.convert.assert_not_called()
+        self.assertEqual(list(self.assets.iterdir()), [self.raw])
+        self.assertIn('导入完成', self.import_archive())
         self.convert.assert_called_once_with(self.archive)
         self.assertEqual(self.raw.read_bytes(), self.archive)
         self.assertEqual(self.model.read_bytes(), self.ready)
         self.assertTrue(any('转换' in text and self.raw.name in text for _, text, _ in self.events))
         self.assertFalse(any('下载' in text for _, text, _ in self.events))
         self.assertEqual(self.events[-1][0], 1.)
-        self.assertIn('已就位', fetch.status('mobile'))
+        self.assertIn('已就位', wm.status('mobile'))
+        self.assertIn('校验通过', self.import_archive())
         self.assertIsNone(self.ensure())
         self.convert.assert_called_once()
         self.runtime.assert_not_called()
 
+    @unittest.skipUnless(os.name == 'nt', 'legacy archive writer is Windows-only')
     def test_offline_and_online_jobs_prefer_manual_archive(self):
         self.fixture()
         for flag in ('1', '0'):
             with patch.dict(os.environ, HIGHLIGHT_OFFLINE=flag, HF_HUB_OFFLINE=flag):
                 self.events.clear()
                 self.assertIsNone(self.ensure())
-                self.assertEqual([n for n, _, keep in self.events if keep], [0., 1.])
-                self.assertIn('导入', self.events[0][1])
+                self.assertFalse(self.events)
+                self.assertFalse(self.model.exists())
+                self.assertIn('导入完成', self.import_archive())
+                self.assertEqual([self.events[0][0], self.events[-1][0]], [0., 1.])
                 self.assertEqual(self.model.read_bytes(), self.ready)
                 self.assertEqual(self.raw.read_bytes(), self.archive)
                 self.model.unlink()
         self.runtime.assert_not_called()
 
+    @unittest.skipUnless(os.name == 'nt', 'legacy archive writer is Windows-only')
     def test_original_size_and_hash_required_without_fallback(self):
         self.assertEqual(wm._MOBILE.name, self.raw.name)
         self.assertEqual(wm._MOBILE.size, 10_306_551)
@@ -98,19 +135,20 @@ class LocalImport(unittest.TestCase):
             for size, cause in ((1, '大小'), (wm._MOBILE.size + 1, '大小'), (wm._MOBILE.size, '校验失败')):
                 with self.raw.open('wb') as out:
                     out.truncate(size)
-                self.assertIn(cause, fetch.mobile_status())
-                self.assertIn(cause, self.manual())
-                self.assertIn(cause, self.ensure())
+                self.assertIn(cause, wm.status('mobile'))
+                self.assertIn(cause, self.import_archive())
+                self.assertIsNone(self.ensure())  # unrelated legacy files cannot poison CPUBone
                 self.assertEqual(self.raw.stat().st_size, size)
         self.convert.assert_not_called()
         self.assertEqual(list(self.assets.iterdir()), [self.raw])
         self.assertFalse(any(n == 1. for n, _, _ in self.events))
 
+    @unittest.skipUnless(os.name == 'nt', 'legacy archive writer is Windows-only')
     def test_reject_hard_links_and_reparse_or_symbolic_inputs(self):
         self.fixture()
         other = self.root / 'other'
         os.link(self.raw, other)
-        self.assertIn('不安全', self.manual())
+        self.assertIn('不安全', self.import_archive())
         self.raw.unlink()
         if os.name == 'nt':
             import _winapi
@@ -120,19 +158,21 @@ class LocalImport(unittest.TestCase):
             self.addCleanup(self.raw.rmdir)
         else:
             self.raw.symlink_to(other)
-        self.assertNotIn('已就位', fetch.mobile_status())
-        self.assertTrue(self.ensure())
-        self.assertNotIn('完成', self.manual())
+        self.assertNotIn('已就位', wm.status('mobile'))
+        self.assertIsNone(self.ensure())
+        self.assertIn('CPUBone-Nano 已就位', fetch.status('mobile'))
+        self.assertNotIn('完成', self.import_archive())
         self.convert.assert_not_called()
         self.assertFalse(self.model.exists())
         self.assertEqual(other.read_bytes(), self.archive)
 
+    @unittest.skipUnless(os.name == 'nt', 'legacy archive writer is Windows-only')
     def test_cancel_or_late_collision_keeps_the_input_and_other_writer(self):
         self.fixture()
         def cancel(f, text):
             if '转换' in text:
                 self.cancel.set()
-        self.assertIn('取消', fetch.install('mobile', cancel, self.cancel))
+        self.assertIn('取消', wm.install('mobile', cancel, self.cancel))
         self.convert.assert_not_called()
         self.assertEqual(list(self.assets.iterdir()), [self.raw])
         self.cancel.clear()
@@ -140,21 +180,21 @@ class LocalImport(unittest.TestCase):
             self.model.write_bytes(b'other')
             return self.ready
         self.convert.side_effect = compete
-        self.assertIn('未覆盖', self.manual())
+        self.assertIn('未覆盖', self.import_archive())
         self.assertEqual(self.model.read_bytes(), b'other')
         self.assertEqual(self.raw.read_bytes(), self.archive)
         self.assertEqual(set(self.assets.iterdir()), {self.raw, self.model})
         self.assertFalse(any(n == 1. for n, _, _ in self.events))
 
+    @unittest.skipUnless(os.name == 'nt', 'legacy archive writer is Windows-only')
     def test_disappearing_local_source_never_switches_to_network(self):
         self.fixture()
-        def remove(n, text, keep):
-            if keep and '开始导入' in text:
-                self.raw.rename(self.root / 'moved')
-        issue = fetch.ensure('mobile', self.cancel, remove, session='job')
-        self.assertIn('变化', issue)
-        self.assertIn('设置 → 通用 → 本地模型', issue)
+        self.assertIn('离线导入', wm.status('mobile'))
+        self.raw.rename(self.root / 'moved')
+        self.assertIn('变化', self.import_archive())
         self.assertFalse(list(self.assets.iterdir()))
+        self.convert.assert_not_called()
+        self.assertIsNone(self.ensure())
 
     def snapshot(self, key):
         folder = wm._path(key)
