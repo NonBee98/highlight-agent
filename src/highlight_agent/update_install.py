@@ -67,6 +67,12 @@ def _record_hash(data):
     return 'sha256=' + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b'=').decode('ascii')
 
 
+def _known_bytecode(key):
+    # pip records caches for each subpackage. Only a listed module's disposable cache is exempt.
+    match = re.fullmatch(r'(?P<sub>(?:[a-z_]+/)?)__pycache__/(?P<stem>[A-Za-z_]\w*)\.[\w-]+(?:\.opt-[0-9]+)?\.pyc', key)
+    return bool(match and PACKAGE + '/' + match['sub'] + match['stem'] + '.py' in _inventory())
+
+
 def seal(root, *, caches=False):
     """Bind relative names, directory identities and contents, including unlisted additions."""
     _directory(root)
@@ -81,7 +87,7 @@ def seal(root, *, caches=False):
             else:
                 _plain(path, False)
                 if caches and path.parent.name == '__pycache__' and path.name.endswith('.pyc'):
-                    require(re.fullmatch(r'(?:agent/)?__pycache__/[A-Za-z_]\w*\.[\w.-]+\.pyc', key), INVALID)
+                    require(_known_bytecode(key), INVALID)
                     continue
                 data = path.read_bytes()
                 result[key] = _record_hash(data), str(len(data))
@@ -108,7 +114,7 @@ def _verify_record(root, name, live):
         if path in launchers:
             external.append(row)
             continue
-        if re.fullmatch(r'highlight_agent/(?:agent/)?__pycache__/[\w.-]+\.pyc', path):
+        if path.startswith(PACKAGE + '/') and _known_bytecode(path.removeprefix(PACKAGE + '/')):
             continue
         require(path in keys and (path == record or live[path] == (digest, size)), CHANGED)
         keys.remove(path)
